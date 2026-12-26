@@ -6527,7 +6527,7 @@ diff --git a/src/hybrid/reinstall.rs b/src/hybrid/reinstall.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/hybrid/reinstall.rs
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,207 @@
 +//! Recreate the installed set from this installer. This path never registers
 +//! components, rewrites user preferences, activates cursors or starts a shell.
 +use super::*;
@@ -6660,6 +6660,7 @@ new file mode 100644
 +    }
 +    if desktop { doctor(&stage.root)?; }
 +    unchanged(ids, dir)?;
++    if ids.iter().any(|&i| index_is_layout(i)) { session_update::check_layout_parent()?; }
 +    for name in shared { stage.publish(dir, name)?; }
 +    for &i in ids {
 +        JOB.store(i, Relaxed);
@@ -6872,7 +6873,7 @@ new file mode 100644
 +    Ok(())
 +}
 +pub fn save_sources(hwnd:HWND){
-+    let p=env::current_exe().unwrap().with_file_name("Wisp-0.17.zip");
++    let p=env::current_exe().unwrap().with_file_name("Wisp-0.17.1.zip");
 +    let msg=if p.exists() && !matches_file(&p,bytes("Sources.zip")) {"Файл с таким именем уже существует.".into()}
 +        else {put(&p,bytes("Sources.zip")).map(|_|p.display().to_string()).unwrap_or_else(|e|e)};
 +    unsafe{MessageBoxW(hwnd,wide(&msg).as_ptr(),wide("Wisp").as_ptr(),MB_OK);}
@@ -7696,7 +7697,7 @@ diff --git a/src/retiring.rs b/src/retiring.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/retiring.rs
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,66 @@
 +//! An older image can remain mapped until its process exits. Only these
 +//! managed names may be retired and later removed by the login host.
 +use std::{fs, path::Path};
@@ -7715,6 +7716,16 @@ new file mode 100644
 +    image(name) && tag.len() == 16 && tag.bytes().all(|b| b.is_ascii_hexdigit())
 +}
 +
++// QueryFullProcessImageNameW may follow a renamed image while Toolhelp keeps
++// its original name. Only a login shell may act as a lifetime anchor, never
++// a different application, a similarly named path or a sibling directory.
++#[allow(dead_code)]
++pub fn login_image(dir: &Path, path: &Path) -> bool {
++    if path.parent() != Some(dir) { return false; }
++    let Some(name) = path.file_name().and_then(|s| s.to_str()) else { return false };
++    name == "rs-shell.exe" || (name.starts_with("rs-shell.exe.") && ours(name))
++}
++
 +pub fn clear(dir: &Path) {
 +    let Ok(items) = fs::read_dir(dir) else { return };
 +    for entry in items.flatten() {
@@ -7728,6 +7739,19 @@ new file mode 100644
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++
++    #[test]
++    fn running_login_images_stay_identifiable_during_reinstall() {
++        let d=Path::new(r"C:\Example\native");
++        for name in ["rs-shell.exe", "rs-shell.exe.retiring", "rs-shell.exe.wisp-000000010000003a.retiring"] {
++            assert!(login_image(d,&d.join(name)));
++            assert!(!login_image(d,&d.join("other").join(name)));
++        }
++        for file in ["rs-shell.exe.tmp", "rs-shell.exe.wisp-aaaaaaaaaaaaaaaa.retiring.bak",
++            "rs-shell.exe.wisp-00000001000x003a.retiring", "smooth.exe.retiring", "cute-borders.exe"] {
++            assert!(!login_image(d,&d.join(file)));
++        }
++    }
 +
 +    #[test]
 +    fn only_managed_images_with_exact_retirement_names() {
@@ -7853,7 +7877,7 @@ diff --git a/src/session_update.rs b/src/session_update.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/session_update.rs
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,166 @@
 +//! Per-user folder routing and an in-session upgrade of our own layout process.
 +use super::*;
 +use winrust_common::{reg,proc};
@@ -7902,7 +7926,17 @@ new file mode 100644
 +    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 +    let (mut me,mut other)=(0,0);
 +    if unsafe{ProcessIdToSessionId(std::process::id(),&mut me)}==0{return None;}
-+    proc::pids(name).into_iter().find(|&pid|unsafe{ProcessIdToSessionId(pid,&mut other)!=0}&&me==other&&proc::exe_path(pid).map(PathBuf::from)==Some(bin().join(name)))
++    let dir=bin();
++    let login = name == "rs-shell.exe";
++    proc::list().into_iter().find_map(|(pid,image)| {
++        if !(image.eq_ignore_ascii_case(name) || (login && retiring::login_image(&dir,&dir.join(image)))) {
++            return None;
++        }
++        if unsafe{ProcessIdToSessionId(pid,&mut other)}==0 || me!=other {return None;}
++        let path=PathBuf::from(proc::exe_path(pid)?);
++        let matched=if login {retiring::login_image(&dir,&path)} else {path==dir.join(name)};
++        matched.then_some(pid)
++    })
 +}
 +fn signal(name: &str) -> bool {
 +    unsafe {
@@ -7935,10 +7969,15 @@ new file mode 100644
 +
 +/// A reinstall must not terminate a process or interrupt an unrelated host.
 +pub fn pause_layout() -> Result<(), String> {
++    check_layout_parent()?;
++    stop_host(false)
++}
++
++pub fn check_layout_parent() -> Result<(), String> {
 +    if local(winrust_common::install::layout::HOST).is_some() && local("rs-shell.exe").is_none() {
 +        return Err(t!("Не найдена оболочка для перезапуска тайлинга", "The active layout host has no shell to restart it").into());
 +    }
-+    stop_host(false)
++    Ok(())
 +}
 +
 +fn stop_host(allow_legacy_exit: bool) -> Result<(), String> {
@@ -7958,7 +7997,7 @@ new file mode 100644
 +        } else {
 +            let graceful = signal(r"Local\WinRustSmooth.LayoutStop");
 +            if graceful { wake_layout(); }
-+            WaitForSingleObject(h, if graceful { 2200 } else { 0 }) == WAIT_OBJECT_0 ||
++            WaitForSingleObject(h, if graceful { 6500 } else { 0 }) == WAIT_OBJECT_0 ||
 +                (allow_legacy_exit && !graceful && TerminateProcess(h, 0) != 0 && WaitForSingleObject(h, 1200) == WAIT_OBJECT_0)
 +        };
 +        CloseHandle(h);

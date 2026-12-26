@@ -40,9 +40,9 @@ CuteBorders and Window Tiling are independent choices. They share one host only 
 
 Choose Desktop in Smooth Alt Tab to minimize application windows. Choose Restore windows to bring that group back. The shell, wallpaper and overlays stay visible.
 
-Reinstall prepares and verifies the currently installed components in a fresh staging directory. It replaces managed files individually without backups and keeps user settings, shortcuts and the active cursor scheme. If a replacement fails, some files may have already changed. The layout process restarts immediately. Sign out and back in to load the new taskbar and desktop.
+Reinstall prepares and verifies the currently installed components in a fresh staging directory. It replaces managed files individually without backups and keeps user settings, shortcuts and the active cursor scheme. If a replacement fails, some files may have already changed. The installer checks the running shell before replacement, including an older image still mapped in this session. The layout process restarts immediately. Sign out and back in to load the new taskbar and desktop.
 
 ## Components
 The two patches are applied to the original Git archives. Full source snapshots and license notices are included in the installer. Smooth and its changes are GPLv3, WinRust is MIT or Apache 2.0, CuteBorders is MIT. Wisp artwork and cursor resources are separate from these software licenses.
 
-[Инструкция на русском](README-0.17.txt)
+[Инструкция на русском](README-0.17.1.txt)
