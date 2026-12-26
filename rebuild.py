@@ -11,10 +11,10 @@ def run(*args,cwd=ROOT,out=False):
 def git(d,*args):
  return run('git','-c','http.sslBackend=openssl','-c','core.autocrlf=false',*args,cwd=d,out=True).decode().strip()
 LAYER=ROOT
-PROJECT="https://github.com/silenceremember/WinRustSmooth.git"
+PROJECT="https://github.com/silenceremember/Wisp.git"
 def integration(temp):
  global LAYER
- repo=Path(os.environ['LOCALAPPDATA'])/'WinRustSmooth/repos/WinRustSmooth.git'
+ repo=Path(os.environ['LOCALAPPDATA'])/'WinRustSmooth/repos/Wisp.git'
  repo.mkdir(exist_ok=True,parents=True)
  if not (repo/'HEAD').is_file():git(repo,'init','--bare','.')
  if git(repo,'rev-parse','--is-bare-repository')!='true':raise RuntimeError(repo)
@@ -24,7 +24,7 @@ def integration(temp):
  os.environ['WRS_REV']=rev
  print('WinRustSmooth',rev,flush=True)
  LAYER=temp/'integration'
- git(repo,'archive','--format=zip','--output='+str(temp/'layer.zip'),rev,'WinRust.patch','Smooth.patch','src/CuteBorders','src/Wisp','README-0.12.txt','brand.py')
+ git(repo,'archive','--format=zip','--output='+str(temp/'layer.zip'),rev,'WinRust.patch','Smooth.patch','src/CuteBorders','src/Wisp','README-0.13.txt','brand.py')
  with zipfile.ZipFile(temp/'layer.zip') as z:z.extractall(LAYER)
 def update(src,checkout=None,pinned=False):
  for name,(url,base) in REPOS.items():
@@ -79,7 +79,7 @@ def stage(src,artifacts):
    rel=f.relative_to(src)
    if not f.is_file() or set(rel.parts)&{'payload','target','.git','__pycache__'}:continue
    z.write(f,'src/'+rel.as_posix())
-  for f in ['README-0.12.txt','Smooth.patch','WinRust.patch','brand.py']:z.write(LAYER/f,f)
+  for f in ['README-0.13.txt','Smooth.patch','WinRust.patch','brand.py']:z.write(LAYER/f,f)
   body=Path(__file__).read_text('utf-8-sig')
   import re
   for n,(url,sha) in REPOS.items():
@@ -104,7 +104,7 @@ def build(src):
  cargo(w,'build','-p','plugin-launcher')
  exe=target/'release/plugin-launcher.exe'
  run(exe,'--verify')
- out=ROOT/'outputs'/('WinRustSmooth-'+'-'.join(s[:8] for u,s in REPOS.values())+'.exe')
+ out=ROOT/'outputs'/('Wisp-'+'-'.join(s[:8] for u,s in REPOS.values())+'.exe')
  out.parent.mkdir(exist_ok=True)
  shutil.copyfile(exe,out)
  print(out)

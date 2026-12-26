@@ -70,14 +70,44 @@ unsafe extern "system" fn collect(h:HWND, lp:LPARAM)->i32{
     }
     1
 }
-use std::{cell::RefCell,collections::HashSet};
+use std::{cell::{Cell,RefCell},collections::HashSet,path::Path};
+
+/// One service, two independent owners. Only a missing marker denotes a legacy
+/// installation. Partial or invalid contents must never enable a feature.
+#[derive(Default,Copy,Clone,PartialEq,Eq,Debug)]
+struct Components{borders:bool,tiling:bool}
+impl Components{
+    const LEGACY:Self=Self{borders:true,tiling:true};
+    fn decode(bytes:&[u8])->Option<Self>{
+        let [c @ b'0'..=b'3']=bytes else{return None;};
+        Some(Self{borders:*c&1!=0,tiling:*c&2!=0})
+    }
+    fn read(path:&Path,previous:Self)->Self{
+        match std::fs::read(path){
+            Ok(bytes)=>Self::decode(&bytes).unwrap_or(previous),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Self::LEGACY,
+            Err(_)=>previous,
+        }
+    }
+}
+#[derive(Copy,Clone)]
+enum Action{Grab(bool),Minimize(bool)}
+thread_local!{
+    static TILING:Cell<bool>=const{Cell::new(false)};
+    static ACTIONS:RefCell<Vec<(HWND,Action)>>=const{RefCell::new(vec![])};
+}
 use windows_sys::Win32::UI::Accessibility::*;
 thread_local! {static DIRTY:RefCell<HashSet<HWND>>=RefCell::new(HashSet::new());}
 unsafe extern "system" fn changed(_:HWINEVENTHOOK,ev:u32,h:HWND,obj:i32,child:i32,_:u32,_:u32){
     if h.is_null() || obj!=0 || child!=0 || (ev!=EVENT_SYSTEM_FOREGROUND && ev!=EVENT_OBJECT_DESTROY && GetAncestor(h,GA_ROOT)!=h){return;}
 
-    if ev==EVENT_SYSTEM_MOVESIZESTART || ev==EVENT_SYSTEM_MOVESIZEEND {
-        DRAG.with_borrow_mut(|v|v.push((h,ev==EVENT_SYSTEM_MOVESIZESTART)));
+    if TILING.get(){
+        let action=match ev{
+            EVENT_SYSTEM_MOVESIZESTART|EVENT_SYSTEM_MOVESIZEEND=>Some(Action::Grab(ev==EVENT_SYSTEM_MOVESIZESTART)),
+            EVENT_SYSTEM_MINIMIZESTART|EVENT_SYSTEM_MINIMIZEEND=>Some(Action::Minimize(ev==EVENT_SYSTEM_MINIMIZESTART)),
+            _=>None,
+        };
+        if let Some(action)=action{ACTIONS.with_borrow_mut(|v|v.push((h,action)));}
     }
     // A background window can be restored before receiving foreground activation.
     // A fullscreen transition can remove WS_THICKFRAME before we receive the last location event.
@@ -128,7 +158,12 @@ fn palette(yaml:&str)->Option<(u32,u32)>{
 }
 
 
-thread_local!{static DRAG:RefCell<Vec<(HWND,bool)>>=const{RefCell::new(vec![])};}
+unsafe fn release_keys(keys:&mut [&str;8],mode_key:&mut bool){
+    for (i,key) in keys.iter_mut().enumerate(){
+        if *key!="busy"{UnregisterHotKey(std::ptr::null_mut(),i as i32+1);*key="busy";}
+    }
+    if *mode_key{UnregisterHotKey(std::ptr::null_mut(),9);*mode_key=false;}
+}
 fn load(path:&std::path::Path)->(u32,u32){
     let old=std::fs::read_to_string(path).unwrap_or_default();
     if let Some(p)=palette(&old){
@@ -149,19 +184,23 @@ fn main(){
     let Some(pid)=std::env::args().nth(1).and_then(|v|v.parse::<u32>().ok()) else{return;};
     let root=std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("WinRustSmooth");
     let path=root.join("cute-borders.yaml");
-    let old=std::fs::read_to_string(&path).unwrap_or_default();
-    if old.is_empty() || old.replace("\r","").trim()=="active_border_color: \"#81e1cb\"\ninactive_border_color: \"#38465c\"" {
-        let _=std::fs::write(&path,DEFAULT);
-    }
-    let mut colors=load(&path);
+    let Ok(exe)=std::env::current_exe() else{return;};
+    let marker=exe.with_file_name("layout-components");
+    let mut enabled=Components::read(&marker,Components::default());
+    if enabled==Components::default(){return;}
+    TILING.set(enabled.tiling);
+    let mut colors=(DWMWA_COLOR_DEFAULT,DWMWA_COLOR_NONE);
     unsafe{
         let parent=OpenProcess(0x00100000,0,pid);
         if parent.is_null(){std::process::exit(2);}
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let event_name:Vec<u16>="Local\\WinRustSmooth.AppearanceChanged\0".encode_utf16().collect();
         let changed_event=CreateEventW(std::ptr::null(),0,0,event_name.as_ptr());
-        let handles=[parent,changed_event];
-        let count=if changed_event.is_null(){1}else{2};
+        let stop_event=CreateEventW(std::ptr::null(),0,0,windows_sys::core::w!("Local\\WinRustSmooth.LayoutStop"));
+        let mut handles=vec![parent];
+        if !stop_event.is_null(){handles.push(stop_event);}
+        if !changed_event.is_null(){handles.push(changed_event);}
+        let count=handles.len() as u32;
         let mut keys=["busy";8];
         let mut last_system=None;let mut last_theme=None;
         let mut mode_key=false;
@@ -173,16 +212,16 @@ fn main(){
         if hooks.iter().any(|h|h.is_null()){std::process::exit(3);}
         let mut state=tiles::Tiles::default();
         let mut check=Instant::now();
-        let mut next=Some(check);
+        let mut next=enabled.tiling.then_some(check);
+        let mut native_check=None;
         let mut settle=None;
         let mut borders=borders::Borders::default();
-        let mut look=borders::Look::read(&root,colors);
+        let mut look:Option<borders::Look>=None;
         let pacer=pacer();
         let mut waiting=None;
         let mut last_drag=None;
         let mut tint=tint::Tint::default();
         let mut shadows=shadows::Shadows::default();
-        let mut first=true;
         let notified=wall::refresh();
 
         let mut prev=RECT::default();
@@ -191,108 +230,191 @@ fn main(){
         loop {
             let now=Instant::now();
             if now>=check{
-                // Monitor work area changes can be confined to a non-primary screen.
-                let changed=work_areas();
-                if monitors!=changed{monitors=changed;next=Some(now);}
-                // During live upgrades the outgoing instance still owns this key for a moment.
-                if !mode_key { mode_key=RegisterHotKey(std::ptr::null_mut(),9,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_SPACE.into())!=0; }
-                if let Ok(mode)=std::fs::read_to_string(root.join("layout.mode")){
-                    if matches!(mode.trim(),"Dwindle"|"Master")&&state.master!=(mode.trim()=="Master"){state.toggle();next=Some(now);}
+                let requested=Components::read(&marker,enabled);
+                if requested==Components::default(){break;}
+                if requested!=enabled{
+                    if enabled.tiling && !requested.tiling{
+                        release_keys(&mut keys,&mut mode_key);
+                        state=tiles::Tiles::default();
+                        next=None;settle=None;native_check=None;
+                        ACTIONS.with_borrow_mut(Vec::clear);
+                        if let Some(style)=look{borders.drag(None,active,style);}
+                    }else if requested.tiling{next=Some(now);}
+                    if enabled.borders && !requested.borders{
+                        borders.reset();
+                        shadows=shadows::Shadows::default();
+                        look=None;
+                        last_system=None;
+                    }
+                    tint=tint::Tint::default();
+                    last_drag=None;
+                    enabled=requested;
+                    TILING.set(enabled.tiling);
                 }
-                let stamp=path.metadata().ok().and_then(|m|m.modified().ok());
-                let theme=root.join("appearance.ini");
-                let stamp2=theme.metadata().ok().and_then(|m|m.modified().ok());
-                let sys=system_accent();
-                if stamp!=last||stamp2!=last_theme||last_system!=Some(sys){
-                    colors=load(&path);
-                    if let Ok(cfg)=std::fs::read_to_string(&theme){
-                        let v:Vec<_>=cfg.split_whitespace().filter_map(|x|x.parse::<u32>().ok()).collect();
-                        if v.len()==8{
-                            colors.0=if v[0]&2!=0{v[2]&0xffffff}else{sys};
-                            if last_system.is_some_and(|prev|prev!=sys)&&v[0]&56!=56 {
-                                if let Ok(exe)=std::env::current_exe(){
-                                    let manager=if exe.with_file_name("WinRustSmooth.exe").exists(){"WinRustSmooth.exe"}else{"WinRust.exe"};
-                                    let _=std::process::Command::new(exe.with_file_name(manager)).arg("--recolor").spawn();
-                                }
+                if enabled.tiling{
+                    // Monitor work area changes can be confined to a non-primary screen.
+                    let changed=work_areas();
+                    if monitors!=changed{monitors=changed;next=Some(now);}
+                    // During live upgrades the outgoing instance still owns this key for a moment.
+                    if !mode_key { mode_key=RegisterHotKey(std::ptr::null_mut(),9,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_SPACE.into())!=0; }
+                    if let Ok(mode)=std::fs::read_to_string(root.join("layout.mode")){
+                        if matches!(mode.trim(),"Dwindle"|"Master")&&state.master!=(mode.trim()=="Master"){state.toggle();next=Some(now);}
+                    }
+                    for i in 0..8{
+                        let key=[VK_LEFT,VK_UP,VK_RIGHT,VK_DOWN][i%4];
+                        if keys[i]=="busy"{
+                            for (label,mods) in [("Win",MOD_WIN),("Ctrl+Alt",MOD_CONTROL|MOD_ALT)]{
+                                if RegisterHotKey(std::ptr::null_mut(),i as i32+1,mods|MOD_NOREPEAT|if i>=4{MOD_SHIFT}else{0},key.into())!=0{keys[i]=label;break;}
                             }
                         }
-                    }else if colors.0==hex_to_colorref("accent"){colors.0=sys;}
-                    last=stamp;last_theme=stamp2;last_system=Some(sys);
-
-                }
-                let current_look=borders::Look::read(&root,colors);
-                if first||look!=current_look{first=false;look=current_look;borders.refresh(active,look);}
-                shadows.set_dark(look.dark);
-                shadows.refresh(look.shadow);
-                state.set_motion(look.motion);
-                for i in 0..8{
-                    let key=[VK_LEFT,VK_UP,VK_RIGHT,VK_DOWN][i%4];
-                    if keys[i]=="busy"{
-                        for (label,mods) in [("Win",MOD_WIN),("Ctrl+Alt",MOD_CONTROL|MOD_ALT)]{
-                            if RegisterHotKey(std::ptr::null_mut(),i as i32+1,mods|MOD_NOREPEAT|if i>=4{MOD_SHIFT}else{0},key.into())!=0{keys[i]=label;break;}
-                        }
+                    }
+                    let mut work=RECT::default();
+                    if SystemParametersInfoW(SPI_GETWORKAREA,0,(&mut work as *mut RECT).cast(),0)!=0{
+                        if (work.left,work.top,work.right,work.bottom)!=(prev.left,prev.top,prev.right,prev.bottom){prev=work;next=Some(now);}
                     }
                 }
-                let mut work=RECT::default();
-                if SystemParametersInfoW(SPI_GETWORKAREA,0,(&mut work as *mut RECT).cast(),0)!=0{
-                    if (work.left,work.top,work.right,work.bottom)!=(prev.left,prev.top,prev.right,prev.bottom){prev=work;next=Some(now);}
+                if enabled.borders{
+                    if look.is_none(){
+                        let old=std::fs::read_to_string(&path).unwrap_or_default();
+                        if old.is_empty() || old.replace("\r","").trim()=="active_border_color: \"#81e1cb\"\ninactive_border_color: \"#38465c\"" {
+                            let _=std::fs::write(&path,DEFAULT);
+                        }
+                    }
+                    let stamp=path.metadata().ok().and_then(|m|m.modified().ok());
+                    let theme=root.join("appearance.ini");
+                    let stamp2=theme.metadata().ok().and_then(|m|m.modified().ok());
+                    let sys=system_accent();
+                    if stamp!=last||stamp2!=last_theme||last_system!=Some(sys){
+                        colors=load(&path);
+                        if let Ok(cfg)=std::fs::read_to_string(&theme){
+                            let v:Vec<_>=cfg.split_whitespace().filter_map(|x|x.parse::<u32>().ok()).collect();
+                            if v.len()==8{
+                                colors.0=if v[0]&2!=0{v[2]&0xffffff}else{sys};
+                                if last_system.is_some_and(|prev|prev!=sys)&&v[0]&56!=56 {
+                                    if let Ok(exe)=std::env::current_exe(){
+                                        let manager=if exe.with_file_name("WinRustSmooth.exe").exists(){"WinRustSmooth.exe"}else{"WinRust.exe"};
+                                        let _=std::process::Command::new(exe.with_file_name(manager)).arg("--recolor").spawn();
+                                    }
+                                }
+                            }
+                        }else if colors.0==hex_to_colorref("accent"){colors.0=sys;}
+                        last=stamp;last_theme=stamp2;last_system=Some(sys);
+
+                    }
+                    let current_look=borders::Look::read(&root,colors);
+                    if look!=Some(current_look){
+                        look=Some(current_look);
+                        borders.refresh(active,current_look);
+                    }
+                    shadows.set_dark(current_look.dark);
+                    shadows.refresh(current_look.shadow);
+                    if enabled.tiling{state.set_motion(current_look.motion);}
+                }else{
+                    state.set_motion(borders::motion_preferences(&root).0);
                 }
-                let mode=if state.master{"Master"}else{"Dwindle"};
-                let status=format!("WinRustSmooth 0.12\n{mode} · 12 px\nWallpaper reload {notified}\nWork area {} {} {} {}\nTiled windows {}\nAccent {:06x} / {:08x}\nNative DWM border\nCtrl+Alt+Space {mode_key}\nHotkeys {:?}",prev.left,prev.top,prev.right,prev.bottom,state.count(),colors.0,colors.1,keys);
+                let mode=if !enabled.tiling{"Off"}else if state.master{"Master"}else{"Dwindle"};
+                let visual=if enabled.borders{"Native DWM border"}else{"Borders off"};
+                let status=format!("Wisp 0.13\n{mode} · {} px\nWallpaper reload {notified}\nWork area {} {} {} {}\nTiled windows {}\nAccent {:06x} / {:08x}\n{visual}\nCtrl+Alt+Space {mode_key}\nHotkeys {:?}",
+                    if enabled.tiling{12}else{0},prev.left,prev.top,prev.right,prev.bottom,state.count(),colors.0,colors.1,keys);
                 if report!=status{let _=std::fs::write(root.join("layout-status.txt"),&status);report=status;}
                 check=now+Duration::from_millis(950);
             }
-            if next.is_some_and(|t|now>=t) || settle.is_some_and(|t|now>=t) {
+            if enabled.tiling && (next.is_some_and(|t|now>=t) || settle.is_some_and(|t|now>=t)
+                || native_check.is_some_and(|t|now>=t)) {
                 let finishing=settle.is_some_and(|t|now>=t);
+                if native_check.is_some_and(|t|now>=t){native_check=None;}
                 if finishing{settle=None;}
                 next=None;
                 if state.sync(finishing){settle=Some(now+Duration::from_millis(380));}
             }
             if waiting.is_none_or(|due|now>=due){
                 waiting=None;
-                if state.drag.is_some()||last_drag.is_some(){
-                    last_drag=state.swap_target();
-                    borders.drag(last_drag,active,look);
+                let moving=enabled.tiling && state.moving();
+                if moving && state.advance(){next=Some(Instant::now());}
+                if let Some(style)=look{
+                    if state.drag.is_some()||last_drag.is_some(){
+                        last_drag=state.swap_target();
+                        borders.drag(last_drag,active,style);
+                    }
+                    if last_drag.is_some()||tint.moving(){
+                        tint.update(last_drag,style.hover,style.motion,style.tint);
+                    }
+                    if moving && style.shadow>0{shadows.follow(style.shadow);}
+                    if borders.moving(){borders.advance(style);}
                 }
-                if last_drag.is_some()||tint.moving(){
-                    tint.update(last_drag,look.hover,look.motion,look.tint);
-                }
-                if state.moving(){state.advance();shadows.follow(look.shadow);}
-                if borders.moving(){borders.advance(look);}
-                if state.moving()||borders.moving()||state.drag.is_some()||tint.moving(){
+                if state.moving()||borders.moving()||(look.is_some()&&state.drag.is_some())||tint.moving(){
                     // A lost frame notification cannot leave a transition half finished.
                     let requested=pacer.as_ref().is_some_and(|p|p.try_send(()).is_ok());
                     waiting=Some(Instant::now()+Duration::from_millis(if requested{55}else{8}));
                 }
             }
-            let until=next.into_iter().chain(settle).chain(waiting).chain([check]).min().unwrap();
+            let until=next.into_iter().chain(native_check).chain(settle).chain(waiting).chain([check]).min().unwrap();
             let delay=until.saturating_duration_since(Instant::now()).as_millis() as u32;
             let ret=MsgWaitForMultipleObjectsEx(count,handles.as_ptr(),delay+1,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
             if ret==WAIT_OBJECT_0 || ret==WAIT_FAILED{break;}
-            if count==2 && ret==WAIT_OBJECT_0+1{check=Instant::now();}
+            if !stop_event.is_null() && ret==WAIT_OBJECT_0+1{break;}
+            if ret<WAIT_OBJECT_0+count{check=Instant::now();}
             let mut msg=std::mem::zeroed();
             while PeekMessageW(&mut msg,std::ptr::null_mut(),0,0,PM_REMOVE)!=0{
                 if msg.message==FRAME{waiting=None;continue;}
-                if msg.message==WM_HOTKEY{if msg.wParam==9{state.toggle();let _=std::fs::write(root.join("layout.mode"),if state.master{"Master"}else{"Dwindle"});}else{state.key(msg.wParam);}next=Some(Instant::now());}
+                if msg.message==WM_HOTKEY && enabled.tiling && (1..=9).contains(&msg.wParam){if msg.wParam==9{state.toggle();let _=std::fs::write(root.join("layout.mode"),if state.master{"Master"}else{"Dwindle"});}else{state.key(msg.wParam);}next=Some(Instant::now());}
                 else{TranslateMessage(&msg);DispatchMessageW(&msg);}
             }
 
-            for (h,start) in DRAG.with(|v|v.take()){if start{state.begin(h);}else if state.drag.is_some_and(|(win,_)|win==h){state.end();next=Some(Instant::now());}}
+            for (h,action) in ACTIONS.with(|v|v.take()){
+                match action{
+                    Action::Grab(true)=>state.begin(h),
+                    Action::Grab(false) if state.drag.is_some_and(|(win,_)|win==h)=>{
+                        state.end();
+                        next=Some(Instant::now());
+                    }
+                    Action::Minimize(entering)=>{
+                        // Native minimize and restore events can precede the new IsIconic state.
+                        // Reflow neighbours immediately, then verify once after the compositor settles.
+                        let at=Instant::now();
+                        state.minimize(h,entering,at);
+                        next=Some(at);
+                        native_check=Some(at+tiles::NATIVE_SETTLE);
+                    }
+                    _=>{}
+                }
+            }
             let current=GetForegroundWindow();
             let mut dirty=DIRTY.with(|v|v.take());
             if current!=active{dirty.insert(active);dirty.insert(current);active=current;}
-            if !dirty.is_empty()&&next.is_none(){next=Some(Instant::now()+Duration::from_millis(24));}
-            for h in dirty{borders.retarget(h,active,look);shadows.sync(h,look.shadow);}
+            if enabled.tiling && next.is_none() && dirty.iter().any(|&h|!state.animating(h)){
+                next=Some(Instant::now()+Duration::from_millis(16));
+            }
+            if let Some(style)=look{
+                for h in dirty{
+                    borders.retarget(h,active,style);
+                    if style.shadow>0{shadows.sync(h,style.shadow);}
+                }
+            }
         }
         for h in hooks{UnhookWinEvent(h);}
-        state.restore_corners(&[]);
+        release_keys(&mut keys,&mut mode_key);
+        drop(tint);
+        drop(shadows);
         borders.reset();
+        if !stop_event.is_null(){CloseHandle(stop_event);}
         if !changed_event.is_null(){CloseHandle(changed_event);}
         CloseHandle(parent);
     }
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn independent_components(){
+        for (code,borders,tiling) in [(b'0',false,false),(b'1',true,false),(b'2',false,true),(b'3',true,true)]{
+            assert_eq!(Components::decode(&[code]),Some(Components{borders,tiling}));
+        }
+        assert_eq!(Components::decode(b"3"),Some(Components::LEGACY));
+        for data in [b"".as_slice(),b"4",b"12",b"-1",b"3\n"]{
+            assert_eq!(Components::decode(data),None);
+        }
+        let absent=std::env::temp_dir().join(format!("WinRustSmooth-test-{}-missing",std::process::id()));
+        assert_eq!(Components::read(&absent,Components::default()),Components::LEGACY);
+    }
     #[test]fn palette_defaults(){assert_eq!(palette(DEFAULT).unwrap().1,DWMWA_COLOR_NONE);}
     #[test]fn bgr(){assert_eq!(hex_to_colorref("#112233"),0x332211);}
 }

@@ -249,7 +249,18 @@ diff --git a/crates/compose/src/painter.rs b/crates/compose/src/painter.rs
 diff --git a/crates/core/src/config.rs b/crates/core/src/config.rs
 --- a/crates/core/src/config.rs
 +++ b/crates/core/src/config.rs
-@@ -157,6 +157,10 @@
+@@ -138,6 +138,10 @@
+     pub name: String,
+     pub size: Size,
+     pub replace_taskbar: bool,
++    /// Wisp audio is deliberately session-only. Never resume playback at login.
++    #[serde(skip)]
++    pub keep_audio: bool,
++    pub explorer_acrylic: bool,
+     pub win_key: bool,
+     pub alt_tab: bool,
+     pub media_keys: bool,
+@@ -157,6 +161,10 @@
      pub glass: Glass,
      /// 0.3 (clear) – 0.95 (nearly solid).
      pub tint: f32,
@@ -260,7 +271,16 @@ diff --git a/crates/core/src/config.rs b/crates/core/src/config.rs
      /// `#rrggbb`; empty follows the wallpaper.
      pub accent: String,
      pub font: String,
-@@ -310,6 +314,10 @@
+@@ -293,6 +301,8 @@
+             name: String::new(),
+             size: Size::Normal,
+             replace_taskbar: true,
++            keep_audio: false,
++            explorer_acrylic: true,
+             win_key: true,
+             alt_tab: true,
+             media_keys: true,
+@@ -310,6 +320,10 @@
              theme: Theme::Auto,
              glass: Glass::Live,
              tint: 0.62,
@@ -271,7 +291,7 @@ diff --git a/crates/core/src/config.rs b/crates/core/src/config.rs
              accent: String::new(),
              font: String::new(),
              style: MotionStyle::Springy,
-@@ -431,6 +439,9 @@
+@@ -431,6 +445,9 @@
                  self.bar.order.insert(at.min(self.bar.order.len()), must);
              }
          }
@@ -781,6 +801,18 @@ diff --git a/crates/platform/src/wins.rs b/crates/platform/src/wins.rs
          }
      }
  }
+diff --git a/crates/shell/build.rs b/crates/shell/build.rs
+--- a/crates/shell/build.rs
++++ b/crates/shell/build.rs
+@@ -2,7 +2,7 @@
+ fn main() {
+     println!("cargo:rerun-if-changed=res");
+     let mut r = winresource::WindowsResource::new();
+-    r.set_icon("res/smooth.ico").set_manifest_file("res/smooth.manifest").set("ProductName", "Smooth").set("FileDescription", "Smooth").set("LegalCopyright", "Smooth contributors, GPL-3.0");
++    r.set_icon("res/smooth.ico").set_manifest_file("res/smooth.manifest").set("ProductName", "Wisp").set("FileDescription", "Wisp").set("LegalCopyright", "Smooth contributors, GPL-3.0");
+     if let Err(e) = r.compile() {
+         // The program works without it, for those who build without the resource compiler.
+         println!("cargo:warning=no icon: {e}");
 diff --git a/crates/shell/src/acts.rs b/crates/shell/src/acts.rs
 --- a/crates/shell/src/acts.rs
 +++ b/crates/shell/src/acts.rs
@@ -820,13 +852,13 @@ diff --git a/crates/shell/src/acts.rs b/crates/shell/src/acts.rs
 +            Act::LayoutMode(master) => {
 +                match smooth_platform::fusion::layout(master){
 +                    Ok(())=>{self.st.master=master;self.dirty|=topic::VIEW;}
-+                    Err(e)=>self.say("WinRustSmooth",&e.to_string()),
++                    Err(e)=>self.say("Wisp",&e.to_string()),
 +                }
 +            }
 +            Act::StyleChannel(i,value)=>{
 +                match smooth_platform::fusion::channel(i,value){
 +                    Ok(a)=>{self.st.appearance=a;self.look();self.restyle();self.dirty|=topic::VIEW;}
-+                    Err(e)=>self.say("WinRustSmooth",&e.to_string()),
++                    Err(e)=>self.say("Wisp",&e.to_string()),
 +                }
 +            }
              Act::Quit => self.quit(),
@@ -866,16 +898,20 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                  self.st.now = util::local_now();
                  self.dirty |= topic::CLOCK | topic::AGENDA;
                  self.power();
-@@ -566,7 +576,7 @@
+@@ -566,7 +576,11 @@
                  self.look_around();
                  self.after(Tick::Look, 2000);
              }
 -            Tick::Cover => taskbar::cover(),
-+            Tick::Cover => { if !self.run.hands_off { self.reserve(); if !taskbar::explorer_bars().is_empty(){ self.later(Tick::Cover, 700); } } },
++            Tick::Cover => { if !self.run.hands_off {
++                if !self.run.trial && smooth_platform::fusion::active() {
++                    crate::wisp::native_bar(self.st.cfg.general.replace_taskbar);
++                }
++                self.reserve(); if !taskbar::explorer_bars().is_empty(){ self.later(Tick::Cover, 700); } } },
              Tick::Tip => self.show_tip(),
              Tick::Unhover => {
                  if self.soft {
-@@ -604,6 +614,14 @@
+@@ -604,6 +618,14 @@
                  if matches!(self.panel(), Some(What::Quick(Quick::Wifi | Quick::Bluetooth))) {
                      let _ = self.to.net.send(net::Cmd::Scan);
                      self.after(Tick::Rescan, 10_000);
@@ -890,7 +926,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                  }
              }
              Tick::Weather => {
-@@ -690,6 +708,30 @@
+@@ -690,6 +712,37 @@
                      let _ = self.to.clips.send(());
                  }
              }
@@ -909,10 +945,17 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
 +                        80..=86=>{
 +                            match smooth_platform::fusion::channel((key-80)as usize,(n<=0xffffff).then_some(n)){
 +                                Ok(ch)=>{self.st.appearance=ch;self.look();self.restyle();self.dirty|=topic::VIEW;}
-+                                Err(e)=>self.say("WinRustSmooth",&e.to_string()),
++                                Err(e)=>self.say("Wisp",&e.to_string()),
 +                            }
 +                        }
-+                        1..=54 if n<=100=>self.set(|c|{let _=crate::preferences::edit(c,key,n as u8);}),
++                        55 if n<=1 && !self.run.trial && !self.run.hands_off=>{
++                            if crate::wisp::keep_audio(n != 0) {
++                                self.st.cfg.general.keep_audio = n != 0;
++                            } else {
++                                self.say("Wisp", "Could not change the silent audio stream. Check the default output.");
++                            }
++                        }
++                        1..=54 | 56..=57 if n<=100=>self.set(|c|{let _=crate::preferences::edit(c,key,n as u8);}),
 +                        _=>{}
 +                    }
 +                    crate::preferences::publish(&self.st.cfg,self.st.master);
@@ -921,7 +964,18 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
              Ev::Settings(what) => {
                  // SPI_SETDESKWALLPAPER
                  if what == 0x14 {
-@@ -875,6 +917,7 @@
+@@ -722,7 +775,9 @@
+             Ev::Explorer => {
+                 // A new taskbar knows nothing about the old one, nor about our strips.
+                 if !self.run.trial {
+-                    taskbar::cover_again();
++                    if smooth_platform::fusion::active() && !self.run.hands_off {
++                        crate::wisp::native_bar(self.st.cfg.general.replace_taskbar);
++                    } else {taskbar::cover_again();}
+                 }
+                 for s in &mut self.screens {
+                     s.forget_strip();
+@@ -875,6 +930,7 @@
                  }
              }
              Msg::Net(n) => {
@@ -929,7 +983,18 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                  if st.net != n {
                      st.net = n;
                      self.dirty |= topic::NET;
-@@ -1081,10 +1124,12 @@
+@@ -897,7 +953,9 @@
+             Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
+             Msg::Windows(wins::Change::Taskbar) => {
+                 if !self.run.trial {
+-                    taskbar::cover();
++                    if smooth_platform::fusion::active() && !self.run.hands_off {
++                        crate::wisp::native_bar(self.st.cfg.general.replace_taskbar);
++                    } else {taskbar::cover();}
+                     self.after(Tick::Cover, 300);
+                 }
+             }
+@@ -1081,10 +1139,12 @@
              Theme::Light => false,
              Theme::Auto => sys.dark,
          };
@@ -944,7 +1009,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          let accent = accent.unwrap_or(self.st.accent);
          self.motion = Motion {
              style: if cfg.look.style == MotionStyle::Calm { Style::Calm } else { Style::Springy },
-@@ -1096,13 +1141,26 @@
+@@ -1096,13 +1156,26 @@
              reduced: !sys.animations,
          };
          self.st.pal = Palette::new(dark, accent, cfg.look.tint);
@@ -973,16 +1038,20 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
      }
      pub fn restyle(&mut self) {
          let solid = self.solid();
-@@ -1199,7 +1257,7 @@
+@@ -1198,8 +1271,11 @@
+         } else {
              keys::stop();
          }
++        if on && !self.run.hands_off && smooth_platform::fusion::active() {
++            crate::wisp::native_bar(g.replace_taskbar);
++        }
          if on && g.replace_taskbar {
 -            taskbar::hide();
 +            // The session manager owns the handoff. No taskbar snapshot.
              self.after(Tick::Cover, 500);
              // Better before there is a tray host of ours in between, but not at any price.
              taskbar::finish(Duration::from_millis(300));
-@@ -1215,7 +1273,7 @@
+@@ -1215,7 +1291,7 @@
      fn reserve(&mut self) {
          let c = &self.st.cfg;
          wins::FOLLOW.store(c.bar.hide == Hide::Covered, Relaxed);
@@ -991,7 +1060,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          for s in &mut self.screens {
              s.reserve(&self.st, on);
          }
-@@ -1464,6 +1522,24 @@
+@@ -1464,6 +1540,24 @@
  
      /// Open a panel. `from`: what it belongs to; found out when not given.
      pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
@@ -1016,7 +1085,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          self.clear_tray_menu();
          self.close_menu();
          self.cancel(Tick::Unhover);
-@@ -1554,7 +1630,7 @@
+@@ -1554,7 +1648,7 @@
                          self.after(Tick::Rescan, 0);
                      }
                      Quick::Main => {
@@ -1025,7 +1094,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                      }
                      _ => {}
                  }
-@@ -1570,7 +1646,10 @@
+@@ -1570,7 +1664,10 @@
                  self.st.top.clear();
                  self.later(Tick::Stats, 0);
              }
@@ -1037,7 +1106,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                  let c = &self.st.cfg;
                  for (f, t) in [(Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github)] {
                      self.st.drafts.insert(f, TextBox::new(t));
-@@ -1929,6 +2008,15 @@
+@@ -1929,6 +2026,15 @@
          }
          self.unsaved.config = true;
          self.after(Tick::Save, 400);
@@ -1053,7 +1122,22 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          if was.look != now.look || was.general.language != now.general.language {
              if was.look.font != now.look.font {
                  self.gfx.shared.set_family(&now.look.font);
-@@ -2029,7 +2117,8 @@
+@@ -2022,6 +2128,14 @@
+         self.quit = true;
+     }
+     fn leave(&mut self) {
++        if smooth_platform::fusion::active() && !self.run.hands_off && !self.run.trial {
++            crate::wisp::native_bar(false);
++            if self.st.cfg.general.keep_audio {
++                crate::wisp::keep_audio(false);
++                self.st.cfg.general.keep_audio=false;
++                crate::preferences::publish(&self.st.cfg,self.st.master);
++            }
++        }
+         self.screen_time();
+         self.save();
+         audio::stop_listening();
+@@ -2029,7 +2143,8 @@
          tray::stop();
          self.screens.clear();
          if !self.run.trial {
@@ -1134,13 +1218,14 @@ diff --git a/crates/shell/src/layout.rs b/crates/shell/src/layout.rs
 diff --git a/crates/shell/src/main.rs b/crates/shell/src/main.rs
 --- a/crates/shell/src/main.rs
 +++ b/crates/shell/src/main.rs
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,6 @@
  #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 +mod preferences;
++mod wisp;
  mod acts;
  mod app;
  mod clips;
-@@ -56,7 +57,7 @@
+@@ -56,7 +58,7 @@
      let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
      smooth_core::i18n::set_polish(util::system_look().polish);
      match first {
@@ -1149,7 +1234,7 @@ diff --git a/crates/shell/src/main.rs b/crates/shell/src/main.rs
          "--render" => {
              if let Err(e) = render::run(&args[1..]) {
                  eprintln!("{e}");
-@@ -102,7 +103,7 @@
+@@ -102,7 +104,7 @@
      if !trial {
          // A copy that did not end properly may have left the taskbar hidden.
          taskbar::give_back(PATIENCE);
@@ -1242,10 +1327,10 @@ diff --git a/crates/shell/src/preferences.rs b/crates/shell/src/preferences.rs
 new file mode 100644
 --- /dev/null
 +++ b/crates/shell/src/preferences.rs
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,154 @@
 +//! Versioned snapshot of display preferences. No account names, paths or credentials.
 +use smooth_core::config::*;
-+pub const N:usize=55;
++pub const N:usize=58;
 +pub fn read(c:&Config,master:bool)->[u8;N]{
 +    [
 +        master as u8,
@@ -1302,7 +1387,10 @@ new file mode 100644
 +        c.general.alt_tab as u8,
 +        c.general.media_keys as u8,
 +        c.general.clips_key as u8,
-+        Lang::ALL.iter().position(|v|*v==c.general.language).unwrap_or(0)as u8
++        Lang::ALL.iter().position(|v|*v==c.general.language).unwrap_or(0)as u8,
++        c.general.keep_audio as u8,
++        c.general.replace_taskbar as u8,
++        c.general.explorer_acrylic as u8
 +    ]
 +}
 +pub fn edit(c:&mut Config,key:u8,n:u8)->bool{
@@ -1360,6 +1448,9 @@ new file mode 100644
 +        51 if n<=1=>c.general.alt_tab=n!=0,
 +        52 if n<=1=>c.general.media_keys=n!=0,
 +        53 if n<=1=>c.general.clips_key=n!=0,
++        55 if n<=1=>c.general.keep_audio=n!=0,
++        56 if n<=1=>c.general.replace_taskbar=n!=0,
++        57 if n<=1=>c.general.explorer_acrylic=n!=0,
 +        54=>if let Some(v)=Lang::ALL.get(n as usize){c.general.language=*v;}else{return false},
 +        _=>return false,
 +    }
@@ -1373,7 +1464,7 @@ new file mode 100644
 +#[cfg(test)]mod tests{
 +    use super::*;
 +    #[test]fn round_trip(){
-+        let width=[2, 101, 101, 2, 101, 3, 101, 3, 2, 3, 2, 2, 3, 2, 3, 2, 2, 2, 2, 4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 5, 4, 2, 2, 2, 2, 2, 4, 2, 2, 2, 2, 2, 2, 3];
++        let width=[2, 101, 101, 2, 101, 3, 101, 3, 2, 3, 2, 2, 3, 2, 3, 2, 2, 2, 2, 4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 5, 4, 2, 2, 2, 2, 2, 4, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2];
 +        for key in 1..N{
 +            let mut cfg=Config::default();
 +            for n in 0..width[key]{
@@ -1623,7 +1714,7 @@ diff --git a/crates/shell/src/ui.rs b/crates/shell/src/ui.rs
              _ => false,
          }
      }
-@@ -392,15 +393,31 @@
+@@ -392,15 +393,40 @@
          Drawn::Icon(b, o) => p.image_fit(b, r, *o),
          Drawn::Letter(n) => letter(p, c, n, r),
          Drawn::Dot(col) => p.fill(r, r.h / 2.0, *col),
@@ -1658,9 +1749,18 @@ diff --git a/crates/shell/src/ui.rs b/crates/shell/src/ui.rs
 +    }
 +}
 +
-+/// Use the Start silhouette everywhere the shell shows its identity.
++/// The launcher keeps its four panes. The application uses the original
++/// Wisp symbol, decoded once per UI thread and shared by the welcome panes.
 +pub fn brand_mark(p: &Painter, c: &Palette, r: Rect) {
-+    start_mark(p, c.accent, c.text, r);
++    thread_local! {
++        static WISP: Option<Rc<Bitmap>> = smooth_platform::image::decode(
++            include_bytes!("../res/wisp.png"), 256
++        ).ok().map(|v| Bitmap::new(v.w, v.h, v.bgra));
++    }
++    WISP.with(|icon| match icon {
++        Some(b) => p.image_fit(b, r, 1.0),
++        None => start_mark(p, c.accent, c.text, r),
++    });
  }
  
  /// `1,5 GB` style, short.
@@ -1985,7 +2085,7 @@ diff --git a/crates/shell/src/views/settings.rs b/crates/shell/src/views/setting
      mark(ui, top.cut_left(22.0).center(20.0, 20.0));
      top.cut_left(10.0);
 -    ui.text(smooth_core::APP, top, 15.0, 600, c.text);
-+    ui.text(if smooth_platform::fusion::active(){"WinRustSmooth"}else{smooth_core::APP}, top, 15.0, 600, c.text);
++    ui.text(if smooth_platform::fusion::active(){"Wisp"}else{smooth_core::APP}, top, 15.0, 600, c.text);
      nav.cut_top(6.0);
      for x in Page::ALL {
          let r = nav.cut_top(40.0).inset(0.0, 1.5);
@@ -2053,7 +2153,7 @@ diff --git a/crates/shell/src/views/settings.rs b/crates/shell/src/views/setting
 +                l.layout_mode(st.master);
 +                l.button("Accent and Wisp","Panel, borders and pointer","Appearance",Act::Open(What::Settings(Page::Look)));
 +                l.button("System settings","Display, devices and applications","WinRust",Act::Url("ms-settings:".into()));
-+                l.button("Updates","WinRust, Smooth and WinRustSmooth","Check GitHub",Act::GitUpdates);
++                l.button("Updates","WinRust, Smooth and Wisp","Check GitHub",Act::GitUpdates);
 +            }
              l.section(tr("Basics"));
              l.pick(tr("Language"), "", picks!(cfg.general.language, general.language; tr("Automatic") => Lang::Auto, "English" => Lang::En, "Polski" => Lang::Pl));
@@ -2138,3 +2238,69 @@ diff --git a/crates/shell/src/win.rs b/crates/shell/src/win.rs
              WM_MOUSEMOVE => {
                  if WATCHED.replace(me) != me {
                      let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+diff --git a/crates/shell/src/wisp.rs b/crates/shell/src/wisp.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/shell/src/wisp.rs
+@@ -0,0 +1,61 @@
++//! Wisp services. Both helpers live inside the shell, only while enabled.
++use std::cell::{Cell,RefCell};
++use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
++thread_local! {
++    static COVERED: RefCell<Vec<(HWND,u32)>> = const {RefCell::new(Vec::new())};
++    static PLAYING: Cell<bool> = const {Cell::new(false)};
++}
++/// Hide only an existing Explorer bar. Do not start Explorer, touch appbar
++/// settings or restore other applications' hidden windows on close.
++pub fn native_bar(hide:bool){
++    COVERED.with_borrow_mut(|owned|unsafe{
++        owned.retain(|&(h,pid)|{
++            let mut now=0;
++            GetWindowThreadProcessId(h,Some(&mut now));
++            if pid!=now || now==0 {return false;}
++            if !hide {let _=ShowWindowAsync(h,SW_SHOWNOACTIVATE);}
++            hide
++        });
++        if hide {
++            for h in smooth_platform::taskbar::explorer_bars(){
++                if !IsWindowVisible(h).as_bool(){continue;}
++                let mut pid=0;
++                GetWindowThreadProcessId(h,Some(&mut pid));
++                if pid!=0 && ShowWindowAsync(h,SW_HIDE).as_bool() && !owned.contains(&(h,pid)){owned.push((h,pid));}
++            }
++        }
++    })
++}
++#[link(name="winmm")]
++unsafe extern "system" {
++    fn PlaySoundW(sound:*const u8,module:*mut std::ffi::c_void,flags:u32)->i32;
++}
++/// One second of stereo PCM. WinMM retains the pointer during asynchronous
++/// playback. The buffer has process lifetime and is allocated only on demand.
++fn silence()->&'static [u8] {
++    static PCM:std::sync::OnceLock<Vec<u8>>=std::sync::OnceLock::new();
++    PCM.get_or_init(|| {
++        let bytes=48_000u32*4;
++        let mut v=Vec::with_capacity(bytes as usize+44);
++        v.extend(b"RIFF"); v.extend((bytes+36).to_le_bytes()); v.extend(b"WAVEfmt ");
++        v.extend(16u32.to_le_bytes());v.extend(1u16.to_le_bytes());v.extend(2u16.to_le_bytes());
++        v.extend(48_000u32.to_le_bytes());v.extend(bytes.to_le_bytes());
++        v.extend(4u16.to_le_bytes());v.extend(16u16.to_le_bytes());v.extend(b"data");
++        v.extend(bytes.to_le_bytes());v.resize(bytes as usize+44,0);v
++    })
++}
++pub fn keep_audio(on:bool)->bool {
++    if PLAYING.get()==on{return true;}
++    let (p,flags)=if on{(silence().as_ptr(),0x0f)}else{(std::ptr::null(),0)};
++    if unsafe{PlaySoundW(p,std::ptr::null_mut(),flags)}==0{return false;}
++    PLAYING.set(on);true
++}
++#[cfg(test)]mod tests{
++    #[test]fn keep_alive_is_silence_without_playback(){
++        let v=super::silence();
++        assert_eq!(v.len(),192044);
++        assert_eq!(&v[36..40],b"data");
++        assert!(v[44..].iter().all(|&s|s==0));
++        assert!(!super::PLAYING.get());
++    }
++}

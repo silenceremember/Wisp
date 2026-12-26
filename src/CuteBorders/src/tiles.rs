@@ -23,6 +23,9 @@ unsafe fn monitor(h:HWND)->Option<(isize,Rect,Rect,i32)>{
 }
 // This process is per-monitor DPI aware. Work area, DWM bounds and gaps are all physical pixels.
 const GAP:i32=12;
+// IsIconic and visible bounds may lag the WinEvent. Never animate the actual
+// minimize or restore with SetWindowPos: those transitions belong to Windows.
+pub const NATIVE_SETTLE:Duration=Duration::from_millis(220);
 fn native(rect:Rect,screen:Rect,zoomed:bool,iconic:bool)->bool{
     iconic||zoomed||(rect[0]<=screen[0]&&rect[1]<=screen[1]&&rect[2]>=screen[2]&&rect[3]>=screen[3])
 }
@@ -34,8 +37,10 @@ unsafe fn candidate(h:HWND)->bool{
        ext&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TOPMOST)!=0 || GetWindowTextLengthW(h)==0{return false;}
     let mut name=[0u16;80];
     let n=GetClassNameW(h,name.as_mut_ptr(),80);
-    let class=String::from_utf16_lossy(&name[..n.max(0) as usize]);
-    if class.starts_with("SmoothShell")||matches!(class.as_str(),"Progman"|"WorkerW"|"#32770"|"Shell_TrayWnd"|"Windows.UI.Core.CoreWindow"|"WinRust"|"rs_launcher"){return false;}
+    let class=&name[..n.max(0) as usize];
+    if class.iter().copied().take(11).eq("SmoothShell".encode_utf16())
+        || ["Progman","WorkerW","#32770","Shell_TrayWnd","Windows.UI.Core.CoreWindow","WinRust","rs_launcher"]
+            .iter().any(|s|class.len()==s.len()&&class.iter().copied().eq(s.encode_utf16())){return false;}
     let mut off=0u32;
     DwmGetWindowAttribute(h,DWMWA_CLOAKED as u32,(&mut off as *mut u32).cast(),4);
     if off!=0{return false;}
@@ -51,14 +56,6 @@ unsafe extern "system" fn enumerate(h:HWND,p:isize)->i32{
 fn margin(f:Rect,o:Rect)->Rect{
     std::array::from_fn(|i|if i<2{o[i].saturating_sub(f[i]).clamp(-24,0)}else{o[i].saturating_sub(f[i]).clamp(0,24)})
 }
-unsafe fn corner(h:HWND)->Option<i32>{
-    let mut c=0i32;
-    (DwmGetWindowAttribute(h,DWMWA_WINDOW_CORNER_PREFERENCE as u32,(&mut c as *mut i32).cast(),4)>=0).then_some(c)
-}
-unsafe fn set_corner(h:HWND,c:i32)->bool{
-    DwmSetWindowAttribute(h,DWMWA_WINDOW_CORNER_PREFERENCE as u32,(&c as *const i32).cast(),4)>=0
-}
-
 /// Submit one layout frame together, without taking focus or rearranging the Z order.
 unsafe fn place(frame:&[(HWND,Rect)]){
     if frame.is_empty(){return;}
@@ -80,7 +77,16 @@ unsafe fn place(frame:&[(HWND,Rect)]){
 }
 
 #[derive(Default)]
-struct Group{ratio:i32,shares:layout::Shares,cuts:Vec<layout::Cut>}
+struct Group{ratio:i32,shares:layout::Shares,cuts:Vec<layout::Cut>,members:usize}
+impl Group{
+    // Use one spring per screen so two sides of a split always move together.
+    // The shell's retreat is critically damped when a tile leaves, and its
+    // selection spring follows the divider as a tile returns or the user drops it.
+    fn reflow(&mut self,members:usize,motion:Motion)->Option<Spring>{
+        let old=std::mem::replace(&mut self.members,members);
+        if members<old{motion.sink()}else{motion.follow()}
+    }
+}
 struct Transition{
     edge:Rect,pid:u32,from:Rect,to:Rect,sent:Rect,start:Instant,
     spring:Option<Spring>,velocity:[f32;4],
@@ -102,6 +108,11 @@ impl Transition{
     fn sample(&self,now:Instant)->(Rect,[f32;4]){
         let Some(s)=self.spring else{return (self.to,[0.;4]);};
         let t=now.saturating_duration_since(self.start).as_secs_f32();
+        // A delayed compositor tick may skip the first crossing completely.
+        // Beyond half a spring cycle every edge has already reached its target.
+        if s.zeta<1. && t*s.omega*(1.-s.zeta*s.zeta).sqrt()>=std::f32::consts::PI{
+            return (self.to,[0.;4]);
+        }
         let mut v=[0.;4];
         let frame=std::array::from_fn(|i|{
             let (a,b)=(self.from[i],self.to[i]);
@@ -145,30 +156,34 @@ pub struct Tiles{
     transitions:HashMap<HWND,Transition>,motion:Motion,pending:Vec<(HWND,Rect)>,
     order:Vec<(HWND,u32)>, groups:HashMap<isize,Group>, last:HashMap<HWND,Rect>, mins:HashMap<HWND,[i32;2]>,
     submitted:HashMap<HWND,Instant>,
-    corners:HashMap<HWND,(u32,i32)>,
+    minimizing:HashMap<HWND,(u32,Instant)>,
     pub master:bool,pub drag:Option<(HWND,Rect)>,drag_start:Option<Grab>,
     monitors:HashMap<HWND,isize>,
 }
 impl Tiles{
-    pub unsafe fn restore_corners(&mut self,open:&[HWND]){
-        self.corners.retain(|&h,&mut (id,before)|{
-            if pid(h)!=id{return false;}
-            if open.contains(&h){return true;}
-            if corner(h)==Some(DWMWCP_ROUND){set_corner(h,before);}
-            false
-        });
-    }
     pub fn count(&self)->usize{self.last.len()}
     pub fn moving(&self)->bool{!self.transitions.is_empty()}
+    pub fn animating(&self,h:HWND)->bool{self.transitions.contains_key(&h)}
+    pub unsafe fn minimize(&mut self,h:HWND,entering:bool,at:Instant){
+        self.transitions.remove(&h);
+        self.submitted.remove(&h);
+        if self.drag.is_some_and(|(win,_)|h==win){self.drag=None;self.drag_start=None;}
+        if entering && self.last.contains_key(&h){
+            self.minimizing.insert(h,(pid(h),at+NATIVE_SETTLE));
+        }else{
+            self.minimizing.remove(&h);
+        }
+    }
     pub fn set_motion(&mut self,motion:Motion){
         self.motion=motion;
         if motion.reduced{for t in self.transitions.values_mut(){t.spring=None;}}
     }
-    pub unsafe fn advance(&mut self){
+    pub unsafe fn advance(&mut self)->bool{
         let now=Instant::now();
+        let mut changed=false;
         self.pending.clear();
         self.transitions.retain(|&h,t|{
-            if pid(h)!=t.pid||!candidate(h){return false;}
+            if pid(h)!=t.pid||!candidate(h){changed=true;return false;}
             let (r,_)=t.sample(now);
             if r!=t.sent{
                 let raw:Rect=std::array::from_fn(|i|r[i].saturating_add(t.edge[i]));
@@ -180,8 +195,9 @@ impl Tiles{
             r!=t.to
         });
         place(&self.pending);
+        changed
     }
-    unsafe fn slide(&mut self,h:HWND,r:Rect,start:Instant){
+    unsafe fn slide(&mut self,h:HWND,r:Rect,start:Instant,spring:Option<Spring>){
         if self.transitions.get(&h).is_some_and(|t|t.to==r){return;}
         let Some((f,raw))=frame(h) else{return;};
         let edge=margin(f,raw);
@@ -192,7 +208,7 @@ impl Tiles{
             return;
         }
         if self.mins.get(&h).is_some_and(|m|f[0]==r[0]&&f[1]==r[1] && (0..2).all(|i|size(f)[i]==size(r)[i].max(m[i]))){return;}
-        let spring=if (0..4).all(|i|f[i].abs_diff(r[i])<=2){None}else{self.motion.follow()};
+        let spring=if (0..4).all(|i|f[i].abs_diff(r[i])<=2){None}else{spring};
         self.transitions.insert(h,Transition::new(f,r,edge,pid(h),start,spring,prev.as_ref()));
     }
 
@@ -276,8 +292,12 @@ impl Tiles{
             self.drag=None;self.drag_start=None;
         }
         let mut open=Vec::<HWND>::new();
-        EnumWindows(Some(enumerate),(&mut open as *mut Vec<HWND>) as isize);
-        self.restore_corners(&open);
+        if EnumWindows(Some(enumerate),(&mut open as *mut Vec<HWND>) as isize)==0{return false;}
+        if !self.minimizing.is_empty(){
+            let now=Instant::now();
+            self.minimizing.retain(|&h,&mut (id,until)|now<until && pid(h)==id);
+            open.retain(|h|!self.minimizing.contains_key(h));
+        }
         // Preserve each slot while Windows animates or hides its owner, but never tile those handles.
         self.order.retain(|&(h,id)|IsWindow(h)!=0 && pid(h)==id);
         self.monitors.retain(|h,_|open.contains(h));
@@ -309,6 +329,7 @@ impl Tiles{
         for(m,wins) in by_screen {
             let Some((_,_,work,gap))=monitor(wins[0]) else{continue;};
             let g=self.groups.entry(m).or_default();
+            let spring=g.reflow(wins.len(),self.motion);
             if settle && !membership_changed{
                 for &h in &wins {
                     if self.transitions.contains_key(&h){retry=true;continue;}
@@ -332,14 +353,9 @@ impl Tiles{
                 }
                 if self.last.insert(h,r)!=Some(r){
                     self.submitted.remove(&h);
-                    if let Some(before)=corner(h){
-                        if before!=DWMWCP_ROUND && set_corner(h,DWMWCP_ROUND){
-                            self.corners.insert(h,(pid(h),before));
-                        }
-                    }
                     retry=true;
                 }
-                self.slide(h,r,start);
+                self.slide(h,r,start,spring);
             }
         }
         retry
@@ -347,6 +363,24 @@ impl Tiles{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn minimizing_and_returning_share_a_screen_spring(){
+        let m=Motion::default();
+        let mut group=Group::default();
+        assert_eq!(group.reflow(3,m),m.follow());
+        assert_eq!(group.reflow(2,m),m.sink());
+        assert_eq!(group.reflow(3,m),m.follow());
+        assert_eq!(group.reflow(2,Motion{reduced:true,..m}),None);
+        assert_eq!(group.reflow(3,Motion{reduced:true,..m}),None);
+    }
+    #[test]fn a_skipped_frame_never_brings_back_a_finished_split(){
+        let now=Instant::now();
+        let from=[12,12,950,1050];
+        let to=[12,12,3790,1050];
+        let tr=Transition::new(from,to,[0;4],1,now,Motion::default().follow(),None);
+        for t in [260,380,500,640,950]{
+            assert_eq!(tr.sample(now+Duration::from_millis(t)),(to,[0.;4]));
+        }
+    }
     #[test]fn smooth_follow_springs_stop_at_the_exact_slot(){
         use smooth_motion::{Speed,Style};
         let a=[-1820,44,-995,764];let b=[-1340,14,-12,985];

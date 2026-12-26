@@ -29,6 +29,15 @@ fn motion(s:&str, reduced:bool)->Motion{
     Motion{speed:match p.next(){Some("relaxed")=>Speed::Relaxed, Some("snappy")=>Speed::Snappy,_=>Speed::Normal},
         style:if p.next()==Some("calm"){Style::Calm}else{Style::Springy}, reduced}
 }
+pub unsafe fn motion_preferences(root:&Path)->(Motion,bool){
+        let mut animations=1i32;
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,(&mut animations as *mut i32).cast(),0);
+        let mut hc=HIGHCONTRASTW::default();
+        hc.cbSize=std::mem::size_of::<HIGHCONTRASTW>()as u32;
+        let high_contrast=SystemParametersInfoW(SPI_GETHIGHCONTRAST,hc.cbSize,(&mut hc as *mut HIGHCONTRASTW).cast(),0)!=0&&hc.dwFlags&HCF_HIGHCONTRASTON!=0;
+        let text=std::fs::read_to_string(root.join("smooth.motion")).unwrap_or_default();
+        (motion(&text,animations==0||high_contrast),high_contrast)
+}
 impl Look {
     pub unsafe fn read(root:&Path, colors:(u32,u32))->Self {
         let text=|p:&str|std::fs::read_to_string(root.join(p)).unwrap_or_default();
@@ -39,11 +48,7 @@ impl Look {
         let line=values.next().flatten().unwrap_or(mix(base,0xffffff,0.09));
         let cfg=text("appearance.ini");
         let manual=cfg.split_whitespace().next().and_then(|s|s.parse::<u32>().ok()).is_some_and(|mask|mask&2!=0);
-        let mut animations=1i32;
-        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,(&mut animations as *mut i32).cast(),0);
-        let mut hc=HIGHCONTRASTW::default();
-        hc.cbSize=std::mem::size_of::<HIGHCONTRASTW>()as u32;
-        let high_contrast=SystemParametersInfoW(SPI_GETHIGHCONTRAST,hc.cbSize,(&mut hc as *mut HIGHCONTRASTW).cast(),0)!=0&&hc.dwFlags&HCF_HIGHCONTRASTON!=0;
+        let (motion,high_contrast)=motion_preferences(root);
         let key:Vec<u16>=r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize".encode_utf16().chain([0]).collect();
         let field:Vec<u16>="EnableTransparency\0".encode_utf16().collect();
         let mut val=1u32;
@@ -56,7 +61,7 @@ impl Look {
         let active=if manual||colors.0>0xffffff{colors.0}else{mix(line,colors.0,0.82)};
         let strength=text("smooth.shadow").trim().parse::<u8>().ok().filter(|v|*v<=100).unwrap_or(50);
         Self{active,tint,shadow:if high_contrast{0}else{strength},dark:!light,passive:colors.1,base:line,hover:if colors.0>0xffffff{line}else{mix(colors.0,tone,0.36)},
-             motion:motion(&text("smooth.motion"),animations==0||high_contrast),high_contrast}
+             motion,high_contrast}
     }
     fn pick(self,h:HWND,active:HWND,target:Option<HWND>)->u32{
         if target==Some(h){self.hover}else if active==h{self.active}else{self.passive}
@@ -69,7 +74,23 @@ fn sample(from:u32,to:u32,base:u32,t:f32)->u32{
     let f=t*t*(3.-2.*t);
     mix(shade(from,base),shade(to,base),f)
 }
+unsafe fn corner(h:HWND)->Option<i32>{
+    let mut c=0i32;
+    (DwmGetWindowAttribute(h,DWMWA_WINDOW_CORNER_PREFERENCE as u32,(&mut c as *mut i32).cast(),4)>=0).then_some(c)
+}
+unsafe fn set_corner(h:HWND,c:i32)->bool{
+    DwmSetWindowAttribute(h,DWMWA_WINDOW_CORNER_PREFERENCE as u32,(&c as *const i32).cast(),4)>=0
+}
+
+// Corners belong to the visual module, including in a session without tiling.
+// If the application changes its own preference, leave that decision in place.
+unsafe fn round_window(h:HWND)->Option<i32>{
+    if GetWindowLongW(h,GWL_STYLE) as u32 & WS_THICKFRAME==0{return None;}
+    let original=corner(h)?;
+    (original!=DWMWCP_ROUND && set_corner(h,DWMWCP_ROUND)).then_some(original)
+}
 struct Rim{
+    corner:Option<i32>,
     owner:u32,original:u32,shown:u32,from:u32,to:u32,start:Instant,duration:Duration,
 }
 unsafe fn owner(h:HWND)->u32{
@@ -117,10 +138,15 @@ impl Borders{
     unsafe fn release(&mut self,h:HWND){
         self.live.remove(&h);
         if let Some(r)=self.rims.remove(&h){
-            if owner(h)==r.owner&&can_reset(r.original,r.shown,color(h)){apply(h,r.original);}
+            if owner(h)!=r.owner{return;}
+            if can_reset(r.original,r.shown,color(h)){apply(h,r.original);}
+            if let Some(before)=r.corner{
+                if corner(h)==Some(DWMWCP_ROUND){set_corner(h,before);}
+            }
         }
     }
     pub unsafe fn reset(&mut self){
+        self.target=None;
         for h in self.rims.keys().copied().collect::<Vec<_>>(){self.release(h);}
     }
     pub unsafe fn refresh(&mut self,active:HWND,look:Look){
@@ -144,7 +170,7 @@ impl Borders{
         let now=Instant::now();
         let r=self.rims.entry(h).or_insert_with(||{
             let original=color(h).unwrap_or(DWMWA_COLOR_DEFAULT);
-            Rim{owner:id,original,shown:original,from:original,to:original,start:now,duration:Duration::ZERO}
+            Rim{corner:round_window(h),owner:id,original,shown:original,from:original,to:original,start:now,duration:Duration::ZERO}
         });
         if r.to==goal && !(look.motion.reduced&&self.live.contains(&h)){return;}
         r.from=r.shown;
