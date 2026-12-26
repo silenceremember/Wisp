@@ -3,7 +3,7 @@ import argparse,os,shutil,subprocess,sys,tempfile,zipfile
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
 REPOS={
- 'WinRust':('https://github.com/HuhDept/WinRust.git','378c9f0878f1dfc08c6d52c1b1cfafbf8fe9e2c3'),
+ 'WinRust':('https://github.com/HuhDept/WinRust.git','f16c629c7c07f26a5c10e94b5cde0d185fff016c'),
  'Smooth':('https://github.com/fursonek/smooth.git','54532c464760170e32c128003fa35e560bff170e')}
 APPS='rs-shell rust-explorer rust-settings rtaskmgr-win32 wintools photoview wiztree rs-du rust-shortcuts rs-wallpaper'.split()
 def run(*args,cwd=ROOT,out=False):
