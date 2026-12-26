@@ -96,7 +96,7 @@ def build(src):
  cargo(src/'Smooth','build','-p','smooth-shell',locked=False)
  cargo(src/'CuteBorders','build')
  cargo(src/'CuteBorders','test')
- cargo(src/'Smooth','test','-p','smooth-platform','--lib','fusion::')
+ cargo(src/'Smooth','test','-p','smooth-platform','--lib','--','fusion::','sharing::')
  cargo(w,'test','-p','rs-shell','--bin','rs-shell')
  stage(src,lambda _:target/'release')
  cargo(w,'test','-p','plugin-launcher','--test','install-selection','--test','installer-desktop')

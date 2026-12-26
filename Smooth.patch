@@ -1,3 +1,15 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -29,7 +29,7 @@
+   "ApplicationModel", "Data_Xml_Dom", "Devices_Bluetooth", "Devices_Enumeration", "Devices_Radios",
+   "Foundation", "Foundation_Collections", "Foundation_Numerics",
+   "Graphics", "Graphics_DirectX", "Graphics_DirectX_Direct3D11", "Graphics_Effects", "Graphics_Imaging",
+-  "Management_Deployment", "Media", "Media_Control", "Networking_Connectivity",
++  "Management_Deployment", "Media", "Media_Control", "Networking_Connectivity", "Networking_NetworkOperators",
+   "Storage", "Storage_FileProperties", "Storage_Search", "Storage_Streams",
+   "System", "System_Power", "UI", "UI_Composition", "UI_Composition_Desktop",
+   "UI_Notifications", "UI_Notifications_Management",
 diff --git a/crates/platform/Cargo.toml b/crates/platform/Cargo.toml
 --- a/crates/platform/Cargo.toml
 +++ b/crates/platform/Cargo.toml
@@ -94,7 +106,7 @@ diff --git a/crates/platform/src/fusion.rs b/crates/platform/src/fusion.rs
 new file mode 100644
 --- /dev/null
 +++ b/crates/platform/src/fusion.rs
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,171 @@
 +//! Only WinRust handles file lookup, directory navigation and the system shortcuts below.
 +use crate::files::Hit;
 +use std::{path::Path,process::Command,sync::OnceLock};
@@ -118,7 +130,6 @@ new file mode 100644
 +    match vk {
 +        0x45=>{explorer(&[]);}
 +        0x44=>winrust_common::desktop::toggle_shortcut(),
-+        0x49=>{run("rust-settings.exe",&[]);}
 +        0x1b=>{run("rtaskmgr-win32.exe",&[]);}
 +        0x52=>unsafe{
 +            if let Ok(h)=FindWindowW(windows::core::w!("rs_launcher"),None){
@@ -216,6 +227,57 @@ new file mode 100644
 +    let c=items.next()?.parse::<u32>().ok()?;
 +    Some(c.swap_bytes()>>8)
 +}
++
++// Both applications share the same per-user settings. Re-read before changing a single channel.
++fn prefs(name:&str)->std::io::Result<std::path::PathBuf>{
++    let base=std::env::var_os("LOCALAPPDATA").ok_or_else(||std::io::Error::other("Missing profile directory"))?;
++    Ok(std::path::PathBuf::from(base).join("WinRustSmooth").join(name))
++}
++fn save(name:&str,data:&str)->std::io::Result<()>{
++    let file=prefs(name)?;
++    let tmp=file.with_extension(format!("{}.tmp",std::process::id()));
++    std::fs::write(&tmp,data)?;
++    std::fs::rename(tmp,file)
++}
++fn parse_channels(text:&str)->Option<[u32;8]>{
++    let a:[u32;8]=text.split_whitespace().map(str::parse).collect::<Result<Vec<_>,_>>().ok()?.try_into().ok()?;
++    (a[0]<64 && a[1..=6].iter().all(|&v|v<=0xffffff)&&a[7]<2).then_some(a)
++}
++pub fn appearance()->[u32;8]{
++    let value=prefs("appearance.ini").ok().and_then(|p|std::fs::read_to_string(p).ok()).and_then(|s|parse_channels(&s));
++    value.unwrap_or([8,0xf7a6cb,0xf7a6cb,0xf7a6cb,0x443231,0xf7a6cb,0xf7a6cb,1])
++}
++pub fn master()->bool{prefs("layout.mode").ok().and_then(|p|std::fs::read_to_string(p).ok()).is_some_and(|s|s.trim()=="Master")}
++pub fn layout(master:bool)->std::io::Result<()>{save("layout.mode",if master{"Master"}else{"Dwindle"})}
++fn change(mut a:[u32;8],i:usize,c:Option<u32>)->std::io::Result<[u32;8]>{
++    if i==6{a[7]^=1;}
++    else if i<6{
++        if let Some(c)=c{a[0]|=1<<i;a[i+1]=c.swap_bytes()>>8;}else{a[0]&=!(1<<i);}
++    }else{return Err(std::io::Error::other("Unknown colour channel"));}
++    Ok(a)
++}
++pub fn channel(i:usize,c:Option<u32>)->std::io::Result<[u32;8]>{
++    let text=std::fs::read_to_string(prefs("appearance.ini")?)?;
++    let a=change(parse_channels(&text).ok_or_else(||std::io::Error::other("Invalid appearance settings"))?,i,c)?;
++    save("appearance.ini",&a.map(|v|v.to_string()).join(" "))?;
++    if i>=3{
++        let e=std::env::current_exe()?;
++        let file=if e.with_file_name("WinRustSmooth.exe").is_file(){"WinRustSmooth.exe"}else{"WinRust.exe"};
++        if !run(file,&["--recolor"]){return Err(std::io::Error::other("Cannot refresh Wisp"));}
++    }
++    Ok(a)
++}
++#[cfg(test)] mod appearance_tests{
++    use super::*;
++    #[test] fn independent_preferences(){
++        let original=parse_channels("8 1 2 3 4 5 6 1").unwrap();
++        let a=change(original,1,Some(0x112233)).unwrap();
++        assert_eq!(a,[10,1,0x332211,3,4,5,6,1]);
++        assert_eq!(change(a,1,None).unwrap()[0],8);
++        assert_eq!(change(a,6,None).unwrap(),[10,1,0x332211,3,4,5,6,0]);
++        assert!(parse_channels("8 broken 2 3 4 5 6 0").is_none());
++    }
++}
 diff --git a/crates/platform/src/keys.rs b/crates/platform/src/keys.rs
 --- a/crates/platform/src/keys.rs
 +++ b/crates/platform/src/keys.rs
@@ -256,6 +318,58 @@ diff --git a/crates/platform/src/lib.rs b/crates/platform/src/lib.rs
  pub mod image;
  pub mod keys;
  pub mod media;
+diff --git a/crates/platform/src/net.rs b/crates/platform/src/net.rs
+--- a/crates/platform/src/net.rs
++++ b/crates/platform/src/net.rs
+@@ -1,5 +1,7 @@
+ //! Connection, Wi-Fi networks, Bluetooth.
+ use crate::Post;
++#[path="../../../../WinRust/plugins/rust-settings/src/sharing.rs"] mod sharing;
++pub use sharing::Hotspot;
+ use std::sync::mpsc::{channel, Sender};
+ use std::time::Duration;
+ use windows::core::*;
+@@ -29,6 +31,9 @@
+ }
+ #[derive(Clone, Debug, PartialEq, Default)]
+ pub struct Net {
++    pub sharing:Hotspot,
++    pub sharing_error:Option<String>,
++    pub sharing_reply:u64,
+     pub online: bool,
+     /// Name of the connection; the network's name on Wi-Fi.
+     pub name: String,
+@@ -47,6 +52,7 @@
+ }
+ #[derive(Clone, Debug)]
+ pub enum Cmd {
++    Sharing(bool),SharingStatus,
+     Refresh,
+     /// Look around for networks and devices.
+     Scan,
+@@ -264,7 +270,14 @@
+         let mut cmd = Cmd::Refresh;
+         loop {
+             let scan = matches!(cmd, Cmd::Scan);
++            let sharing=matches!(cmd,Cmd::Sharing(_) | Cmd::SharingStatus | Cmd::Refresh | Cmd::Scan);
+             match cmd {
++                Cmd::Sharing(on)=>{
++                    net.sharing_reply=net.sharing_reply.wrapping_add(1);
++                    net.sharing_error=sharing::manager().ok_or_else(||"No connection to share".to_string())
++                        .and_then(|m|sharing::set(&m,on)).err();
++                    later(&own,900,Cmd::SharingStatus);
++                }
+                 Cmd::WifiPower(on) => power(RadioKind::WiFi, on),
+                 Cmd::BluetoothPower(on) => power(RadioKind::Bluetooth, on),
+                 Cmd::Connect(ssid, pw) => {
+@@ -296,6 +309,7 @@
+                 },
+                 _ => {}
+             }
++            if sharing { net.sharing=sharing::query(); }
+             status(&mut net);
+             let on = |k| radio(k).map(|r| r.State().is_ok_and(|s| s == RadioState::On));
+             (net.wifi, net.bluetooth) = (on(RadioKind::WiFi), on(RadioKind::Bluetooth));
 diff --git a/crates/platform/src/taskbar.rs b/crates/platform/src/taskbar.rs
 --- a/crates/platform/src/taskbar.rs
 +++ b/crates/platform/src/taskbar.rs
@@ -311,8 +425,11 @@ diff --git a/crates/platform/src/util.rs b/crates/platform/src/util.rs
 diff --git a/crates/shell/src/acts.rs b/crates/shell/src/acts.rs
 --- a/crates/shell/src/acts.rs
 +++ b/crates/shell/src/acts.rs
-@@ -11,7 +11,7 @@
- use smooth_core::stash::StashKind;
+@@ -8,10 +8,9 @@
+ use smooth_core::edit::TextBox;
+ use smooth_core::i18n::tr;
+ use smooth_core::removal::Remove;
+-use smooth_core::stash::StashKind;
  use smooth_core::store::{OwnEvent, Todo};
  use smooth_core::{quickadd, Rect};
 -use smooth_platform::{apps, audio, clipboard, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
@@ -320,7 +437,7 @@ diff --git a/crates/shell/src/acts.rs b/crates/shell/src/acts.rs
  use std::time::{Duration, Instant};
  
  /// Where an action was started.
-@@ -31,6 +31,10 @@
+@@ -31,6 +30,10 @@
              self.close_menu();
          }
          match a {
@@ -331,8 +448,33 @@ diff --git a/crates/shell/src/acts.rs b/crates/shell/src/acts.rs
              Act::None | Act::Slide(_) => {}
              Act::Open(What::Menu(m)) => {
                  // A menu of the bar has nothing to do with the panel that is open next to it.
-@@ -389,18 +393,7 @@
-                 crate::pick::colour(&self.link);
+@@ -384,23 +387,29 @@
+                     crate::update::fetch(&self.link, r, self.run.trial);
+                 }
+             }
+-            Act::ColorPicker => {
+-                self.close(false);
+-                crate::pick::colour(&self.link);
++            Act::Hotspot => {
++                if self.st.sharing_pending{return;}
++                if let Some(on)=self.st.net.sharing.next(){
++                    self.st.sharing_pending=self.to.net.send(net::Cmd::Sharing(on)).is_ok();
++                    self.dirty |= topic::NET;
++                }else if self.st.net.sharing==net::Hotspot::Unavailable{
++                    self.open(What::Settings(Page::General),Some(at.monitor),None);
++                }
++            }
++            Act::LayoutMode => {
++                match smooth_platform::fusion::layout(!self.st.master){
++                    Ok(())=>{self.st.master=!self.st.master;self.dirty|=topic::VIEW;}
++                    Err(e)=>self.say("WinRustSmooth",&e.to_string()),
++                }
++            }
++            Act::StyleChannel(i,value)=>{
++                match smooth_platform::fusion::channel(i,value){
++                    Ok(a)=>{self.st.appearance=a;self.look();self.restyle();self.dirty|=topic::VIEW;}
++                    Err(e)=>self.say("WinRustSmooth",&e.to_string()),
++                }
              }
              Act::Quit => self.quit(),
 -            Act::RestartExplorer => util::thread("explorer", || {
@@ -351,6 +493,28 @@ diff --git a/crates/shell/src/acts.rs b/crates/shell/src/acts.rs
          }
      }
  
+@@ -602,21 +611,6 @@
+         }
+     }
+ 
+-    /// The colour under the pointer, and the click that takes it.
+-    pub fn picked(&mut self, p: Option<(smooth_core::color::Color, i32, i32, bool)>) {
+-        self.shown.picker = None;
+-        self.dirty |= topic::VIEW;
+-        let Some((c, x, y, taken)) = p else { return };
+-        let hex = c.hex();
+-        if taken {
+-            self.copy(&hex);
+-            self.keep(StashKind::Text(hex.clone()));
+-            self.say(tr("Copied"), &hex);
+-        } else {
+-            self.cursor_tip(hex, x, y);
+-        }
+-    }
+-
+     /// To-dos ticked off before today have done their duty.
+     pub fn tidy(&mut self) {
+         let today = self.st.today();
 diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
 --- a/crates/shell/src/app.rs
 +++ b/crates/shell/src/app.rs
@@ -376,7 +540,38 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
              Tick::Tip => self.show_tip(),
              Tick::Unhover => {
                  if self.soft {
-@@ -1081,10 +1087,12 @@
+@@ -604,6 +610,14 @@
+                 if matches!(self.panel(), Some(What::Quick(Quick::Wifi | Quick::Bluetooth))) {
+                     let _ = self.to.net.send(net::Cmd::Scan);
+                     self.after(Tick::Rescan, 10_000);
++                }else if matches!(self.panel(),Some(What::Quick(Quick::Main)|What::Settings(Page::General))){
++                    let _=self.to.net.send(net::Cmd::SharingStatus);
++                    if smooth_platform::fusion::active(){
++                        self.st.master=smooth_platform::fusion::master();
++                        self.st.appearance=smooth_platform::fusion::appearance();
++                        self.dirty|=topic::VIEW;
++                    }
++                    self.after(Tick::Rescan, if self.st.sharing_pending||self.st.net.sharing==net::Hotspot::Switching{900}else{6000});
+                 }
+             }
+             Tick::Weather => {
+@@ -875,6 +889,7 @@
+                 }
+             }
+             Msg::Net(n) => {
++                if st.net.sharing_reply!=n.sharing_reply{st.sharing_pending=false;}
+                 if st.net != n {
+                     st.net = n;
+                     self.dirty |= topic::NET;
+@@ -1062,7 +1077,6 @@
+             Msg::ChosenIcon(id, path) => self.set(move |c| {
+                 c.bar.icons.insert(id.clone(), path.clone());
+             }),
+-            Msg::Picked(p) => self.picked(p),
+         }
+     }
+ 
+@@ -1081,10 +1095,12 @@
              Theme::Light => false,
              Theme::Auto => sys.dark,
          };
@@ -391,7 +586,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          let accent = accent.unwrap_or(self.st.accent);
          self.motion = Motion {
              style: if cfg.look.style == MotionStyle::Calm { Style::Calm } else { Style::Springy },
-@@ -1199,7 +1207,7 @@
+@@ -1199,7 +1215,7 @@
              keys::stop();
          }
          if on && g.replace_taskbar {
@@ -400,7 +595,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
              self.after(Tick::Cover, 500);
              // Better before there is a tray host of ours in between, but not at any price.
              taskbar::finish(Duration::from_millis(300));
-@@ -1215,7 +1223,7 @@
+@@ -1215,7 +1231,7 @@
      fn reserve(&mut self) {
          let c = &self.st.cfg;
          wins::FOLLOW.store(c.bar.hide == Hide::Covered, Relaxed);
@@ -409,7 +604,37 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          for s in &mut self.screens {
              s.reserve(&self.st, on);
          }
-@@ -2029,7 +2037,8 @@
+@@ -1375,7 +1391,7 @@
+                 away,
+                 revealed: self.revealed == Some(id),
+                 used: panel == Some(false) && !shot || panel.is_none() && menu,
+-                middle: panel == Some(true) || cargo || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
++                middle: panel == Some(true) || cargo,
+                 news: pointed || shot || self.news(full),
+             });
+             if s.side != side {
+@@ -1554,7 +1570,7 @@
+                         self.after(Tick::Rescan, 0);
+                     }
+                     Quick::Main => {
+-                        let _ = self.to.net.send(net::Cmd::Refresh);
++                        self.after(Tick::Rescan,0);
+                     }
+                     _ => {}
+                 }
+@@ -1570,7 +1586,10 @@
+                 self.st.top.clear();
+                 self.later(Tick::Stats, 0);
+             }
+-            What::Settings(_) => {
++            What::Settings(page) => {
++                if *page==Page::General{self.after(Tick::Rescan,0);}
++                self.st.appearance=smooth_platform::fusion::appearance();
++                self.st.master=smooth_platform::fusion::master();
+                 let c = &self.st.cfg;
+                 for (f, t) in [(Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github)] {
+                     self.st.drafts.insert(f, TextBox::new(t));
+@@ -2029,7 +2048,8 @@
          tray::stop();
          self.screens.clear();
          if !self.run.trial {
@@ -422,18 +647,54 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
 diff --git a/crates/shell/src/input.rs b/crates/shell/src/input.rs
 --- a/crates/shell/src/input.rs
 +++ b/crates/shell/src/input.rs
-@@ -975,6 +975,7 @@
+@@ -12,7 +12,7 @@
+ use smooth_core::edit::{Move, TextBox};
+ use smooth_core::i18n::tr;
+ use smooth_core::layout::{drop_index, move_item};
+-use smooth_core::{rect, Rect};
++use smooth_core::Rect;
+ use smooth_platform::{audio, clipboard, keys, util, wins};
+ use std::sync::atomic::Ordering::Relaxed;
+ use std::time::{Duration, Instant};
+@@ -975,6 +975,8 @@
                  }
              }
              Key::Search => toggle(self, What::Start),
++            Key::Bridge(0x49) => toggle(self,What::Settings(Page::General)),
 +            Key::Bridge(vk) => { self.close(false); util::thread("bridge-key",move || smooth_platform::fusion::key(vk)); }
              Key::Clips => toggle(self, What::Clips),
              Key::Quick => toggle(self, What::Quick(Quick::Main)),
              Key::Tray => {
+@@ -1164,15 +1166,7 @@
+         }
+     }
+ 
+-    /// Beside the pointer, far enough for its shadow not to change the colour being picked.
+-    pub fn cursor_tip(&mut self, text: String, x: i32, y: i32) {
+-        let id = util::monitor_at(x, y);
+-        let Some(s) = self.screens.iter().find(|s| s.m.id == id) else { return };
+-        let (ux, uy) = s.point(x - s.m.x, y - s.m.y);
+-        let side = if ux + 180.0 > s.ctx.w { -90.0 } else { 90.0 };
+-        self.shown.picker = Some(Panel { what: What::Tip(text), monitor: id, from: rect(ux + side - 20.0, uy + 10.0, 40.0, 20.0) });
+-        self.dirty |= topic::VIEW;
+-    }
++
+ }
+ 
+ fn first_tray<'a>(mut spots: impl Iterator<Item = (Place, &'a Act)>) -> Option<Place> {
 diff --git a/crates/shell/src/jobs.rs b/crates/shell/src/jobs.rs
 --- a/crates/shell/src/jobs.rs
 +++ b/crates/shell/src/jobs.rs
-@@ -283,17 +283,8 @@
+@@ -66,8 +66,6 @@
+     Wallpaper(Pixels, Option<Color>, Vec<(isize, Pixels)>),
+     Wallpapers(Vec<String>),
+     ChosenIcon(String, String),
+-    /// Colour under the pointer while picking; `true` when it was clicked.
+-    Picked(Option<(Color, i32, i32, bool)>),
+ }
+ 
+ /// A way back to the interface's thread, which it wakes up.
+@@ -283,17 +281,8 @@
          const MAX: usize = 8;
          // Something else may be typed in the meantime.
          let current = || QUERY.load(SeqCst) == turn;
@@ -474,6 +735,167 @@ diff --git a/crates/shell/src/main.rs b/crates/shell/src/main.rs
      }
      let before = std::panic::take_hook();
      std::panic::set_hook(Box::new(move |p| {
+diff --git a/crates/shell/src/overlay.rs b/crates/shell/src/overlay.rs
+--- a/crates/shell/src/overlay.rs
++++ b/crates/shell/src/overlay.rs
+@@ -112,8 +112,6 @@
+     pub panel: Option<Panel>,
+     pub menu: Option<Panel>,
+     pub tip: Option<Panel>,
+-    /// The colour preview outlives hover and the bar itself.
+-    pub picker: Option<Panel>,
+     /// An island under the pointer while it is being dragged, and the pointer's place.
+     pub held: Option<(Island, f32)>,
+     pub cargo: Option<Cargo>,
+@@ -295,7 +293,7 @@
+     pub fn refresh(&mut self, st: &State, motion: Motion, shown: &Shown, dirty: u32) -> Result<()> {
+         let sh = self.gfx.shared.clone();
+         let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
+-        let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or_else(|| mine(&shown.tip)));
++        let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.tip));
+         let grown = panel.as_ref().and_then(|p| Some((grows_from(st, &p.what)?, views::size(st, &sh, self.ctx, &p.what))));
+         let mut places = layout::islands(st, &sh, &mut self.ctx, grown);
+         // Adding a pin changes the width of the whole bar. Keep the switches under the pointer.
+diff --git a/crates/shell/src/pick.rs b/crates/shell/src/pick.rs
+--- a/crates/shell/src/pick.rs
++++ b/crates/shell/src/pick.rs
+@@ -1,16 +1,8 @@
+-//! Picking a file, and picking a colour from the screen.
+-use crate::jobs::{Link, Msg};
+-use smooth_core::color::Color;
+ use smooth_core::i18n::tr;
+-use std::sync::atomic::{AtomicI64, AtomicU8, Ordering::SeqCst};
+ use windows::core::*;
+-use windows::Win32::Foundation::*;
+-use windows::Win32::Graphics::Gdi::*;
+ use windows::Win32::System::Com::*;
+-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+ use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+ use windows::Win32::UI::Shell::*;
+-use windows::Win32::UI::WindowsAndMessaging::*;
+ 
+ /// Blocks, so call it on its own thread.
+ pub fn file() -> Option<String> {
+@@ -24,96 +16,3 @@
+         d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(smooth_platform::util::take)
+     }
+ }
+-
+-/// Where the pointer is while a colour is being picked: x above, y below.
+-static AT: AtomicI64 = AtomicI64::new(0);
+-static STATE: AtomicU8 = AtomicU8::new(IDLE);
+-const IDLE: u8 = 0;
+-const LOOKING: u8 = 1;
+-const TAKEN: u8 = 2;
+-const DROPPED: u8 = 3;
+-
+-fn under(x: i32, y: i32) -> Color {
+-    unsafe {
+-        let dc = GetDC(None);
+-        let c = GetPixel(dc, x, y).0;
+-        ReleaseDC(None, dc);
+-        smooth_core::color::rgb((c & 0xff) << 16 | (c & 0xff00) | (c >> 16 & 0xff))
+-    }
+-}
+-fn finish(state: u8) -> LRESULT {
+-    STATE.store(state, SeqCst);
+-    unsafe { PostQuitMessage(0) };
+-    LRESULT(1)
+-}
+-// Reading a pixel can take a whole frame, and every movement of the mouse waits for this
+-// function. So it only writes down where the pointer is.
+-unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+-    unsafe {
+-        if code == HC_ACTION as i32 && STATE.load(SeqCst) == LOOKING {
+-            let p = (*(l.0 as *const MSLLHOOKSTRUCT)).pt;
+-            AT.store((p.x as i64) << 32 | p.y as u32 as i64, SeqCst);
+-            match w.0 as u32 {
+-                // Both the press and the release are ours, so nothing under the pointer is clicked.
+-                WM_LBUTTONDOWN | WM_RBUTTONDOWN => return LRESULT(1),
+-                WM_LBUTTONUP => return finish(TAKEN),
+-                WM_RBUTTONUP => return finish(DROPPED),
+-                _ => {}
+-            }
+-        }
+-        CallNextHookEx(None, code, w, l)
+-    }
+-}
+-unsafe extern "system" fn keys(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+-    unsafe {
+-        if code == HC_ACTION as i32 && (*(l.0 as *const KBDLLHOOKSTRUCT)).vkCode == VK_ESCAPE.0 as u32 {
+-            return finish(DROPPED);
+-        }
+-        CallNextHookEx(None, code, w, l)
+-    }
+-}
+-
+-/// Follow the pointer until a click, Esc or the right button.
+-pub fn colour(link: &Link) {
+-    if STATE.compare_exchange(IDLE, LOOKING, SeqCst, SeqCst).is_err() {
+-        return;
+-    }
+-    let (x, y) = smooth_platform::util::cursor();
+-    AT.store((x as i64) << 32 | y as u32 as i64, SeqCst);
+-    smooth_platform::util::thread("colour hook", || unsafe {
+-        let hooks = [SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), None, 0), SetWindowsHookExW(WH_KEYBOARD_LL, Some(keys), None, 0)];
+-        if hooks.iter().all(|h| h.is_ok()) {
+-            let mut m = MSG::default();
+-            while GetMessageW(&mut m, None, 0, 0).as_bool() {}
+-        } else {
+-            STATE.store(DROPPED, SeqCst);
+-        }
+-        for h in hooks.into_iter().flatten() {
+-            let _ = UnhookWindowsHookEx(h);
+-        }
+-    });
+-    let link = link.clone();
+-    smooth_platform::util::thread("colour", move || {
+-        let mut last = None;
+-        loop {
+-            let state = STATE.load(SeqCst);
+-            let at = AT.load(SeqCst);
+-            let (x, y) = ((at >> 32) as i32, at as i32);
+-            if state == DROPPED {
+-                link.send(Msg::Picked(None));
+-                break;
+-            }
+-            // What is under a resting pointer may change as well.
+-            let now = (under(x, y), x, y, state == TAKEN);
+-            if last != Some(now) {
+-                last = Some(now);
+-                link.send(Msg::Picked(last));
+-            }
+-            if state == TAKEN {
+-                break;
+-            }
+-            std::thread::sleep(std::time::Duration::from_millis(12));
+-        }
+-        STATE.store(IDLE, SeqCst);
+-    });
+-}
+diff --git a/crates/shell/src/render.rs b/crates/shell/src/render.rs
+--- a/crates/shell/src/render.rs
++++ b/crates/shell/src/render.rs
+@@ -585,6 +585,7 @@
+     let wifi = |s: &str, signal, secure, known, connected| os::net::Wifi { ssid: s.into(), signal, secure, known, connected, profile: String::new() };
+     let bt = |n: &str, connected, battery| os::net::Bluetooth { name: n.into(), connected, battery };
+     st.net = os::net::Net {
++        sharing:os::net::Hotspot::Off,sharing_error:None,sharing_reply:0,
+         online: true,
+         name: "Lighthouse".into(),
+         wireless: true,
+diff --git a/crates/shell/src/search.rs b/crates/shell/src/search.rs
+--- a/crates/shell/src/search.rs
++++ b/crates/shell/src/search.rs
+@@ -132,7 +132,7 @@
+         ("Quick settings", g::SETTINGS, Act::Open(What::Quick(Quick::Main))),
+         ("Screenshot", g::PICTURE, Act::Url("ms-screenclip:".into())),
+         ("Clipboard", g::STASH, Act::Open(What::Clips)),
+-        ("Colour picker", g::PICKER, Act::ColorPicker),
++        ("Hotspot", g::HOTSPOT, Act::Open(What::Settings(Page::General))),
+         ("Task Manager", g::SPEED, Act::Url("taskmgr.exe".into())),
+         ("Weather", g::SUN, Act::Open(What::Weather)),
+     ];
 diff --git a/crates/shell/src/state.rs b/crates/shell/src/state.rs
 --- a/crates/shell/src/state.rs
 +++ b/crates/shell/src/state.rs
@@ -485,7 +907,27 @@ diff --git a/crates/shell/src/state.rs b/crates/shell/src/state.rs
      None,
      Open(What),
      Toggle(What),
-@@ -370,6 +371,7 @@
+@@ -217,7 +218,9 @@
+     /// Ask for a new version now.
+     LookForUpdate,
+     Update,
+-    ColorPicker,
++    Hotspot,
++    LayoutMode,
++    StyleChannel(usize,Option<u32>),
+     Quit,
+     RestartExplorer,
+ }
+@@ -364,12 +367,16 @@
+     pub sound: os::audio::Sound,
+     pub mixer: bool,
+     pub net: os::net::Net,
++    pub sharing_pending:bool,
++    pub appearance:[u32;8],
++    pub master:bool,
+     pub battery: Option<os::power::Battery>,
+     pub screens: Vec<os::power::Screen>,
+     pub mode: Option<os::power::Mode>,
      pub plans: Vec<os::power::Plan>,
      pub in_use: os::privacy::InUse,
  
@@ -493,7 +935,15 @@ diff --git a/crates/shell/src/state.rs b/crates/shell/src/state.rs
      pub stats: os::stats::Stats,
      pub cpu: VecDeque<f32>,
      pub traffic: VecDeque<(f32, f32)>,
-@@ -459,6 +461,7 @@
+@@ -454,11 +461,15 @@
+             sound: Default::default(),
+             mixer: false,
+             net: Default::default(),
++            sharing_pending:false,
++            appearance:os::fusion::appearance(),
++            master:os::fusion::master(),
+             battery: None,
+             screens: vec![],
              mode: None,
              plans: vec![],
              in_use: Default::default(),
@@ -501,6 +951,18 @@ diff --git a/crates/shell/src/state.rs b/crates/shell/src/state.rs
              stats: Default::default(),
              cpu: Default::default(),
              traffic: Default::default(),
+diff --git a/crates/shell/src/ui.rs b/crates/shell/src/ui.rs
+--- a/crates/shell/src/ui.rs
++++ b/crates/shell/src/ui.rs
+@@ -80,7 +80,7 @@
+     pub const SCREEN: char = '\u{E7F4}';
+     pub const PLACE: char = '\u{E707}';
+     pub const CAST: char = '\u{EC15}';
+-    pub const PICKER: char = '\u{EF3C}';
++    pub const HOTSPOT: char = '\u{E88A}';
+     pub const ACCESS: char = '\u{E776}';
+     pub const EDIT: char = '\u{E70F}';
+     pub const KEY: char = '\u{E8D7}';
 diff --git a/crates/shell/src/update.rs b/crates/shell/src/update.rs
 --- a/crates/shell/src/update.rs
 +++ b/crates/shell/src/update.rs
@@ -546,3 +1008,120 @@ diff --git a/crates/shell/src/views/bar.rs b/crates/shell/src/views/bar.rs
              if let Some(w) = &st.weather {
                  chunk(f, tr("Weather"), degrees(st, w.temp), Act::Toggle(What::Weather), &mut |f| {
                      f.text(sky_glyph(w.sky, w.day), 14.0, 400, c.text);
+diff --git a/crates/shell/src/views/mod.rs b/crates/shell/src/views/mod.rs
+--- a/crates/shell/src/views/mod.rs
++++ b/crates/shell/src/views/mod.rs
+@@ -97,7 +97,7 @@
+         What::Carried(_) => APPS | ICONS,
+         What::Menu(_) => VIEW,
+         What::Tip(_) => 0,
+-        What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE,
++        What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE | NET,
+     }
+ }
+ 
+diff --git a/crates/shell/src/views/quick.rs b/crates/shell/src/views/quick.rs
+--- a/crates/shell/src/views/quick.rs
++++ b/crates/shell/src/views/quick.rs
+@@ -129,7 +129,15 @@
+     ui.p.fill(r, 15.0, if lit { c.accent } else { c.card });
+     ui.p.icon(glyph, rect(r.x, r.y + 9.0, r.w, 24.0), 17.0, if lit { c.on_accent } else { c.text });
+     ui.center(label, rect(r.x + 3.0, r.bottom() - 25.0, r.w - 6.0, 16.0), 10.8, 400, if lit { c.on_accent } else { c.dim });
++    let hotspot=matches!(&act,Act::Hotspot);
++    let st=ui.st;
+     let s = ui.spot(r, label, 15.0, act);
++    if hotspot {
++        s.alt=Act::Open(What::Settings(Page::General));
++        s.tip=Some(if st.sharing_pending||st.net.sharing==smooth_platform::net::Hotspot::Switching{"Changing hotspot state"}
++            else if let Some(e)=st.net.sharing_error.as_deref(){e}
++            else if on.is_none(){"Hotspot unavailable"}else if lit{"Stop sharing Wi-Fi"}else{"Share internet over Wi-Fi"}.into());
++    }
+     if let Some(v) = on {
+         s.role = Role::Toggle(v);
+     }
+@@ -253,7 +261,7 @@
+             Act::Set(Rc::new(move |c| c.look.theme = if dark { smooth_core::config::Theme::Light } else { smooth_core::config::Theme::Dark }))
+         }),
+         (g::PICTURE, tr("Screenshot"), None, Act::Url("ms-screenclip:".into())),
+-        (g::PICKER, tr("Colour picker"), None, Act::ColorPicker),
++        (g::HOTSPOT, if st.sharing_pending||st.net.sharing==smooth_platform::net::Hotspot::Switching{"Switching"}else{"Hotspot"}, st.net.sharing.checked(), Act::Hotspot),
+         (g::NIGHT, tr("Night light"), None, Act::Url("ms-settings:nightlight".into())),
+         (g::CAST, tr("Cast"), None, Act::Url("ms-settings-connectabledevices:devicediscovery".into())),
+         (g::ACCESS, tr("Accessibility"), None, Act::Url("ms-settings:easeofaccess".into())),
+diff --git a/crates/shell/src/views/settings.rs b/crates/shell/src/views/settings.rs
+--- a/crates/shell/src/views/settings.rs
++++ b/crates/shell/src/views/settings.rs
+@@ -41,7 +41,7 @@
+     top.cut_left(8.0);
+     mark(ui, top.cut_left(22.0).center(20.0, 20.0));
+     top.cut_left(10.0);
+-    ui.text(smooth_core::APP, top, 15.0, 600, c.text);
++    ui.text(if smooth_platform::fusion::active(){"WinRustSmooth"}else{smooth_core::APP}, top, 15.0, 600, c.text);
+     nav.cut_top(6.0);
+     for x in Page::ALL {
+         let r = nav.cut_top(40.0).inset(0.0, 1.5);
+@@ -189,6 +189,21 @@
+     let cfg = &st.cfg;
+     match p {
+         Page::General => {
++            l.section("Network");
++            if let Some(on)=st.net.sharing.checked().filter(|_|!st.sharing_pending){
++                l.switch("Hotspot",st.net.sharing_error.as_deref().unwrap_or("Share internet over Wi-Fi"),on,Act::Hotspot);
++            }else{
++                let sub=if st.sharing_pending||st.net.sharing==smooth_platform::net::Hotspot::Switching{"Changing hotspot state"}else{"No connection available to share"};
++                l.button("Hotspot",sub,"Network",Act::Url("ms-settings:network-status".into()));
++            }
++            l.button("Wi-Fi and hotspot","Network name and password","Configure",Act::Url("ms-settings:network-status".into()));
++            if smooth_platform::fusion::active(){
++                l.section("Workspace");
++                l.button("Window layout","Ctrl   Alt   Space",if st.master{"Master"}else{"Dwindle"},Act::LayoutMode);
++                l.button("Accent and Wisp","Panel, borders and pointer","Appearance",Act::Open(What::Settings(Page::Look)));
++                l.button("System settings","Display, devices and applications","WinRust",Act::Url("ms-settings:".into()));
++                l.button("Updates","WinRust, Smooth and WinRustSmooth","Check GitHub",Act::GitUpdates);
++            }
+             l.section(tr("Basics"));
+             l.pick(tr("Language"), "", picks!(cfg.general.language, general.language; tr("Automatic") => Lang::Auto, "English" => Lang::En, "Polski" => Lang::Pl));
+             l.field(tr("What to call you"), "", Field::Name, st.user.split(' ').next().unwrap_or(""));
+@@ -212,7 +227,11 @@
+                 let r = rect(q.right() - 220.0, q.cy() - 15.0, 220.0, 30.0);
+                 l.ui.slider(r, (cfg.look.tint - 0.3) / 0.65, None, tr("Tint"), Slide::Tint);
+             }
+-            accent(l);
++            if smooth_platform::fusion::active(){
++                l.section("Shared colours");
++                for (i,label) in ["Panel and WinRust","Window borders","Installer","Pointer fill","Pointer outline","Loading indicator"].into_iter().enumerate(){channel(l,i,label);}
++                l.switch("Reverse spin","Wisp loading and background indicators",st.appearance[7]==1,Act::StyleChannel(6,None));
++            }else{accent(l);}
+             l.field(tr("Typeface"), tr("Name of an installed font; empty for the system one"), Field::Font, "Segoe UI");
+             l.section(tr("Motion"));
+             l.pick(tr("Character"), "", picks!(cfg.look.style, look.style; tr("Springy") => MotionStyle::Springy, tr("Calm") => MotionStyle::Calm));
+@@ -468,6 +487,29 @@
+ /// Limits from anywhere, in the format of `usage::own`.
+ const EXAMPLE: &str = r#"{"name": "Budget", "windows": [{"label": "Tokens", "used": 40, "of": 200, "resets_at": "2027-02-01", "minutes": 43200}]}"#;
+ 
++fn channel(l:&mut List,i:usize,title:&str){
++    let a=l.ui.st.appearance;
++    let linked=a[0]&(1<<i)==0;
++    let custom=a[i+1].swap_bytes()>>8;
++    let Some(q)=l.row(title,"",327.)else{return;};
++    let accent=l.ui.c.accent;
++    let mut x=q.right();
++    let mut colours=[0x313244,0xcba6f7,0x89b4fa,0x94e2d5,0xfab387,0xf38ba8,0xcdd6f4];
++    if !linked&&!colours.contains(&custom){colours[6]=custom;}
++    for v in colours.into_iter().rev(){
++        let b=rect(x-27.,q.cy()-14.,27.,28.);
++        let on=!linked&&custom==v;
++        if on{l.ui.p.ring(b.cx(),b.cy(),12.4,1.5,1.,l.ui.c.text,l.ui.c.text);}
++        l.ui.p.circle(b.cx(),b.cy(),9.5,smooth_core::color::rgb(v));
++        let label=format!("{title} {v:06X}");
++        l.ui.spot(b,&label,13.,Act::StyleChannel(i,Some(v))).role=Role::Radio(on);
++        x-=30.;
++    }
++    let b=rect(x-103.,q.cy()-15.,97.,30.);
++    l.ui.p.fill(b,15.,if linked{accent.alpha(0.21)}else{l.ui.c.line});
++    l.ui.center("Windows",b,12.,500,l.ui.c.text);
++    l.ui.spot(b,"Use Windows colour",15.,Act::StyleChannel(i,None)).role=Role::Radio(linked);
++}
+ fn accent(l: &mut List) {
+     let st = l.ui.st;
+     let cur = st.cfg.look.accent.clone();

@@ -155,6 +155,9 @@ fn main(){
             if now>=check{
                 // During live upgrades the outgoing instance still owns this key for a moment.
                 if !mode_key { mode_key=RegisterHotKey(std::ptr::null_mut(),9,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_SPACE.into())!=0; }
+                if let Ok(mode)=std::fs::read_to_string(root.join("layout.mode")){
+                    if matches!(mode.trim(),"Dwindle"|"Master")&&state.master!=(mode.trim()=="Master"){state.toggle();next=Some(now);}
+                }
                 let stamp=path.metadata().ok().and_then(|m|m.modified().ok());
                 let theme=root.join("appearance.ini");
                 let stamp2=theme.metadata().ok().and_then(|m|m.modified().ok());
@@ -208,7 +211,7 @@ fn main(){
             if ret==WAIT_OBJECT_0 || ret==WAIT_FAILED{break;}
             let mut msg=std::mem::zeroed();
             while PeekMessageW(&mut msg,std::ptr::null_mut(),0,0,PM_REMOVE)!=0{
-                if msg.message==WM_HOTKEY{if msg.wParam==9{state.toggle();}else{state.key(msg.wParam);}next=Some(Instant::now());}
+                if msg.message==WM_HOTKEY{if msg.wParam==9{state.toggle();let _=std::fs::write(root.join("layout.mode"),if state.master{"Master"}else{"Dwindle"});}else{state.key(msg.wParam);}next=Some(Instant::now());}
                 else{TranslateMessage(&msg);DispatchMessageW(&msg);}
             }
             state.arrive.extend(RESTORED.with(|v|v.take()));

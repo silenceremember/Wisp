@@ -338,7 +338,7 @@ new file mode 100644
 +                    2=>run(manager(),&["--sync"]),
 +                    3=>{thread::spawn(index);}
 +                    4=>run("rust-explorer.exe",&[]),
-+                    5=>run("rust-settings.exe",&[]),
++                    5=>run("smooth.exe",&[]),
 +                    6=>run("rtaskmgr-win32.exe",&[]),
 +                    7=>run("rust-shortcuts.exe",&[]),
 +                    8=>run("wiztree.exe",&[]),
@@ -450,6 +450,88 @@ diff --git a/plugins/rust-settings/build.rs b/plugins/rust-settings/build.rs
      // wlanapi.dll only on first use: Windows Server without the Wireless LAN Service has none, and a missing import
      // stopped the exe before main (#390). Every Wlan* call asks winrust_common::wlan_api() first.
      println!("cargo:rustc-link-arg=/DELAYLOAD:wlanapi.dll");
+diff --git a/plugins/rust-settings/src/hotspot.rs b/plugins/rust-settings/src/hotspot.rs
+--- a/plugins/rust-settings/src/hotspot.rs
++++ b/plugins/rust-settings/src/hotspot.rs
+@@ -1,10 +1,10 @@
+ //! Mobile hotspot through Windows.Networking.NetworkOperators (no Settings app): on/off, the network name and the password
+ //! of the shared Wi-Fi. The WinRT calls wait, so they run in a thread and leave their result in `STATE` for the next refresh.
++#[path="sharing.rs"] mod sharing;
+ use std::sync::{Mutex, atomic::{AtomicBool, Ordering::Relaxed}};
+ use windows::{
+     Networking::{
+-        Connectivity::NetworkInformation,
+-        NetworkOperators::{NetworkOperatorTetheringManager, TetheringOperationStatus, TetheringOperationalState},
++        NetworkOperators::{NetworkOperatorTetheringManager, TetheringOperationalState},
+     },
+     core::HSTRING,
+ };
+@@ -27,8 +27,7 @@
+ 
+ fn manager() -> Option<NetworkOperatorTetheringManager> {
+     unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+-    let p = NetworkInformation::GetInternetConnectionProfile().ok()?;
+-    NetworkOperatorTetheringManager::CreateFromConnectionProfile(&p).ok()
++    sharing::manager()
+ }
+ 
+ fn read(note: String) {
+@@ -70,14 +69,7 @@
+     std::thread::spawn(move || {
+         BUSY.store(true, Relaxed);
+         let note = match manager() {
+-            Some(m) => {
+-                let r = if on { m.StartTetheringAsync() } else { m.StopTetheringAsync() }.and_then(|a| a.join());
+-                match r {
+-                    Ok(r) if r.Status().is_ok_and(|s| s == TetheringOperationStatus::Success) => String::new(),
+-                    Ok(r) => r.AdditionalErrorMessage().map(|s| s.to_string()).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| tf!("ошибка {}", "error {}", ja: "エラー {}", pt: "erro {}", zh: "错误 {}", es: "error {}", de: "Fehler {}", fr: "erreur {}", tr: "hata {}", tw: "錯誤 {}", uk: "помилка {}", r.Status().map_or(-1, |s| s.0))),
+-                    Err(e) => e.message(),
+-                }
+-            }
++            Some(m) => sharing::set(&m,on).err().unwrap_or_default(),
+             None => t!("Нет подключения к интернету для раздачи", "No internet connection to share", ja: "共有できるインターネット接続がありません", pt: "Sem conexão com a internet para compartilhar", zh: "没有可共享的互联网连接", es: "No hay conexión a internet para compartir", de: "Keine Internetverbindung zum Teilen", fr: "Aucune connexion Internet à partager", tr: "Paylaşılacak internet bağlantısı yok", tw: "沒有可分享的網際網路連線", uk: "Немає підключення до інтернету для роздачі").into(),
+         };
+         read(note);
+diff --git a/plugins/rust-settings/src/sharing.rs b/plugins/rust-settings/src/sharing.rs
+new file mode 100644
+--- /dev/null
++++ b/plugins/rust-settings/src/sharing.rs
+@@ -0,0 +1,35 @@
++//! Mobile hotspot control. Must be called on a worker thread initialized for WinRT.
++use windows::Networking::{Connectivity::NetworkInformation,NetworkOperators::{NetworkOperatorTetheringManager as Manager,TetheringOperationalState as Status,TetheringOperationStatus}};
++pub fn manager()->Option<Manager>{
++    let profile=NetworkInformation::GetInternetConnectionProfile().ok()?;
++    Manager::CreateFromConnectionProfile(&profile).ok()
++}
++#[derive(Clone,Copy,PartialEq,Eq,Debug,Default)]
++pub enum Hotspot { #[default] Unavailable, Off, On, Switching }
++impl Hotspot{
++    pub fn next(self)->Option<bool>{match self{Self::Off=>Some(true),Self::On=>Some(false),_=>None}}
++    pub fn checked(self)->Option<bool>{self.next().map(|v|!v)}
++}
++pub fn query()->Hotspot{
++    match manager().and_then(|m|m.TetheringOperationalState().ok()){
++        Some(Status::On)=>Hotspot::On,
++        Some(Status::Off)=>Hotspot::Off,
++        Some(Status::InTransition)=>Hotspot::Switching,
++        _=>Hotspot::Unavailable
++    }
++}
++pub fn set(m:&Manager,on:bool)->Result<(),String>{
++    let op=if on{m.StartTetheringAsync()}else{m.StopTetheringAsync()};
++    let r=op.and_then(|a|a.join()).map_err(|e|e.message())?;
++    if r.Status().is_ok_and(|v|v==TetheringOperationStatus::Success){return Ok(());}
++    Err(r.AdditionalErrorMessage().map(|s|s.to_string()).ok().filter(|s|!s.is_empty()).unwrap_or_else(||"Windows could not change the mobile hotspot".into()))
++}
++#[cfg(test)]
++mod tests{
++    use super::Hotspot::*;
++    #[test] fn only_settled_states_can_toggle(){
++        assert_eq!(Off.next(),Some(true));assert_eq!(On.next(),Some(false));
++        assert_eq!(Off.checked(),Some(false));assert_eq!(On.checked(),Some(true));
++        for state in [Switching,Unavailable]{assert_eq!(state.next(),None);assert_eq!(state.checked(),None);}
++    }
++}
 diff --git a/plugins/wintools/build.rs b/plugins/wintools/build.rs
 --- a/plugins/wintools/build.rs
 +++ b/plugins/wintools/build.rs
@@ -989,8 +1071,8 @@ diff --git a/src/main.rs b/src/main.rs
 +    },
 +    Plugin {
 +        name: "rust-settings",
-+        title: Tr("Параметры", "Settings", "Settings", "Settings", "Settings"), desc: Tr("Параметры WinRust по Win+I.", "WinRust Settings (Win+I).", "WinRust Settings (Win+I).", "WinRust Settings (Win+I).", "WinRust Settings (Win+I)."),
-+        warn: Tr("Параметры WinRust по Win+I.", "WinRust Settings (Win+I).", "WinRust Settings (Win+I).", "WinRust Settings (Win+I).", "WinRust Settings (Win+I)."), group: APPS,
++        title: Tr("Параметры", "Settings", "Settings", "Settings", "Settings"), desc: Tr("Общие настройки Smooth и WinRust по Win I", "Smooth and WinRust settings with Win I", "Smooth and WinRust settings with Win I", "Smooth and WinRust settings with Win I", "Smooth and WinRust settings with Win I"),
++        warn: Tr("Общие настройки Smooth и WinRust по Win I", "Smooth and WinRust settings with Win I", "Smooth and WinRust settings with Win I", "Smooth and WinRust settings with Win I", "Smooth and WinRust settings with Win I"), group: APPS,
 +        installed: || installed("rust-settings"),
 +        actions: Some((|| add_files("rust-settings"), || remove_files("rust-settings"))),
 +        bulk: true, settings: false, glyph: "\u{E713}",
