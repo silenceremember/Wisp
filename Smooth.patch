@@ -890,7 +890,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                  }
              }
              Tick::Weather => {
-@@ -690,6 +708,24 @@
+@@ -690,6 +708,30 @@
                      let _ = self.to.clips.send(());
                  }
              }
@@ -899,6 +899,12 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
 +                    match key{
 +                        0 if n<=1=>{
 +                            if smooth_platform::fusion::layout(n!=0).is_ok(){self.st.master=n!=0;self.dirty|=topic::VIEW;}
++                        }
++                        // The system settings window can request a specific editor.
++                        // No URI or user-supplied command crosses this boundary.
++                        100..=105 if n==0=>{
++                            let page=[Page::Bar,Page::Ai,Page::Feeds,Page::Privacy,Page::Alerts,Page::Keys][usize::from(key-100)];
++                            self.open_panel(What::Settings(page),None,None);
 +                        }
 +                        80..=86=>{
 +                            match smooth_platform::fusion::channel((key-80)as usize,(n<=0xffffff).then_some(n)){
@@ -915,7 +921,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
              Ev::Settings(what) => {
                  // SPI_SETDESKWALLPAPER
                  if what == 0x14 {
-@@ -875,6 +911,7 @@
+@@ -875,6 +917,7 @@
                  }
              }
              Msg::Net(n) => {
@@ -923,7 +929,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                  if st.net != n {
                      st.net = n;
                      self.dirty |= topic::NET;
-@@ -1081,10 +1118,12 @@
+@@ -1081,10 +1124,12 @@
              Theme::Light => false,
              Theme::Auto => sys.dark,
          };
@@ -938,7 +944,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          let accent = accent.unwrap_or(self.st.accent);
          self.motion = Motion {
              style: if cfg.look.style == MotionStyle::Calm { Style::Calm } else { Style::Springy },
-@@ -1096,13 +1135,26 @@
+@@ -1096,13 +1141,26 @@
              reduced: !sys.animations,
          };
          self.st.pal = Palette::new(dark, accent, cfg.look.tint);
@@ -967,7 +973,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
      }
      pub fn restyle(&mut self) {
          let solid = self.solid();
-@@ -1199,7 +1251,7 @@
+@@ -1199,7 +1257,7 @@
              keys::stop();
          }
          if on && g.replace_taskbar {
@@ -976,7 +982,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
              self.after(Tick::Cover, 500);
              // Better before there is a tray host of ours in between, but not at any price.
              taskbar::finish(Duration::from_millis(300));
-@@ -1215,7 +1267,7 @@
+@@ -1215,7 +1273,7 @@
      fn reserve(&mut self) {
          let c = &self.st.cfg;
          wins::FOLLOW.store(c.bar.hide == Hide::Covered, Relaxed);
@@ -985,22 +991,32 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          for s in &mut self.screens {
              s.reserve(&self.st, on);
          }
-@@ -1464,6 +1516,14 @@
+@@ -1464,6 +1522,24 @@
  
      /// Open a panel. `from`: what it belongs to; found out when not given.
      pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
-+        if smooth_platform::fusion::active() && matches!(&what,What::Settings(Page::General))
-+            && !matches!(self.panel(),Some(What::Settings(_))){
-+            crate::preferences::publish(&self.st.cfg,smooth_platform::fusion::master());
-+            if smooth_platform::fusion::open("ms-settings:smooth")==Some(true){
-+                self.close(false);
-+                return;
++        if smooth_platform::fusion::active() && !matches!(self.panel(),Some(What::Settings(_))) {
++            let target = match &what {
++                What::Settings(Page::General) => Some("ms-settings:smooth"),
++                What::Settings(Page::Bar) => Some("ms-settings:smooth-bar"),
++                _ => None,
++            };
++            if let Some(uri) = target {
++                crate::preferences::publish(&self.st.cfg,smooth_platform::fusion::master());
++                if smooth_platform::fusion::open(uri)==Some(true) {
++                    self.close(false);
++                    return;
++                }
 +            }
 +        }
++        self.open_panel(what, monitor, from);
++    }
++
++    fn open_panel(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
          self.clear_tray_menu();
          self.close_menu();
          self.cancel(Tick::Unhover);
-@@ -1554,7 +1614,7 @@
+@@ -1554,7 +1630,7 @@
                          self.after(Tick::Rescan, 0);
                      }
                      Quick::Main => {
@@ -1009,7 +1025,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                      }
                      _ => {}
                  }
-@@ -1570,7 +1630,10 @@
+@@ -1570,7 +1646,10 @@
                  self.st.top.clear();
                  self.later(Tick::Stats, 0);
              }
@@ -1021,7 +1037,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                  let c = &self.st.cfg;
                  for (f, t) in [(Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github)] {
                      self.st.drafts.insert(f, TextBox::new(t));
-@@ -1929,6 +1992,15 @@
+@@ -1929,6 +2008,15 @@
          }
          self.unsaved.config = true;
          self.after(Tick::Save, 400);
@@ -1037,7 +1053,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          if was.look != now.look || was.general.language != now.general.language {
              if was.look.font != now.look.font {
                  self.gfx.shared.set_family(&now.look.font);
-@@ -2029,7 +2101,8 @@
+@@ -2029,7 +2117,8 @@
          tray::stop();
          self.screens.clear();
          if !self.run.trial {
@@ -1205,6 +1221,23 @@ diff --git a/crates/shell/src/overlay.rs b/crates/shell/src/overlay.rs
          let sh = self.gfx.shared.clone();
          let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
          let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or_else(|| mine(&shown.tip)));
+diff --git a/crates/shell/src/panes.in b/crates/shell/src/panes.in
+new file mode 100644
+--- /dev/null
++++ b/crates/shell/src/panes.in
+@@ -0,0 +1,12 @@
++// Generated by brand.py. Cubic path on a unit square.
++[
++    (0.14, 0.0),
++    (0.14, 0.0), (0.76, 0.0), (0.76, 0.0),
++    (0.892548352, 0.0), (1.0, 0.107451648), (1.0, 0.24),
++    (1.0, 0.24), (1.0, 0.61), (1.0, 0.61),
++    (1.0, 0.825391072), (0.825391072, 1.0), (0.61, 1.0),
++    (0.61, 1.0), (0.24, 1.0), (0.24, 1.0),
++    (0.107451648, 1.0), (0.0, 0.892548352), (0.0, 0.76),
++    (0.0, 0.76), (0.0, 0.14), (0.0, 0.14),
++    (0.0, 0.062680128), (0.062680128, 0.0), (0.14, 0.0),
++]
 diff --git a/crates/shell/src/preferences.rs b/crates/shell/src/preferences.rs
 new file mode 100644
 --- /dev/null
@@ -1423,27 +1456,6 @@ diff --git a/crates/shell/src/render.rs b/crates/shell/src/render.rs
          online: true,
          name: "Lighthouse".into(),
          wireless: true,
-diff --git a/crates/shell/src/ribbon.in b/crates/shell/src/ribbon.in
-new file mode 100644
---- /dev/null
-+++ b/crates/shell/src/ribbon.in
-@@ -0,0 +1,16 @@
-+// Generated by brand.py. Cubic path on a 32-unit grid.
-+[
-+    (10.75, 2.0),
-+    (16.0, 2.0), (21.0, 2.0), (26.75, 2.0),
-+    (28.55, 2.0), (30.0, 3.45), (30.0, 5.25),
-+    (30.0, 7.05), (28.55, 8.5), (26.75, 8.5),
-+    (21.0, 8.5), (16.0, 8.5), (10.75, 8.5),
-+    (9.5, 8.5), (8.5, 9.5), (8.5, 10.75),
-+    (8.5, 12.0), (9.5, 13.0), (10.75, 13.0),
-+    (12.0, 13.0), (13.5, 13.0), (15.25, 13.0),
-+    (16.1, 13.0), (16.4, 13.7), (15.85, 14.35),
-+    (14.95, 15.45), (13.75, 16.85), (12.65, 18.15),
-+    (12.0, 18.95), (11.35, 19.5), (10.35, 19.5),
-+    (5.75, 19.5), (2.0, 15.6), (2.0, 10.75),
-+    (2.0, 5.92), (5.92, 2.0), (10.75, 2.0),
-+]
 diff --git a/crates/shell/src/search.rs b/crates/shell/src/search.rs
 --- a/crates/shell/src/search.rs
 +++ b/crates/shell/src/search.rs
@@ -1535,7 +1547,7 @@ diff --git a/crates/shell/src/surface.rs b/crates/shell/src/surface.rs
          Ok(())
      }
 -    /// The mark lies on its side while Start is open.
-+    /// Swap the two ribbon tones while keeping the silhouette upright.
++    /// Rotate the highlight while keeping the four panes upright.
      pub fn turn(&mut self, cx: &Cx, on: bool) -> Result<()> {
          if std::mem::replace(&mut self.turned, on) == on {
              return Ok(());
@@ -1611,7 +1623,7 @@ diff --git a/crates/shell/src/ui.rs b/crates/shell/src/ui.rs
              _ => false,
          }
      }
-@@ -392,14 +393,52 @@
+@@ -392,15 +393,31 @@
          Drawn::Icon(b, o) => p.image_fit(b, r, *o),
          Drawn::Letter(n) => letter(p, c, n, r),
          Drawn::Dot(col) => p.fill(r, r.h / 2.0, *col),
@@ -1623,11 +1635,12 @@ diff --git a/crates/shell/src/ui.rs b/crates/shell/src/ui.rs
 -                p.fill(q, s * 0.38, if dx * dy > 0.0 { c.accent } else { c.accent.mix(c.text, 0.55) });
 -            }
 -        }
+-    }
 +        Drawn::Mark(accent, ink) => start_mark(p, *accent, *ink, r),
 +    }
 +}
 +
-+/// Start has its own silhouette. Each pane is reflected from the inside
++/// Each pane is reflected from the inside
 +/// corner to keep the cross centred even when the compositor magnifies it.
 +fn start_mark(p: &Painter, accent: Color, ink: Color, r: Rect) {
 +    // Leave a transparent gutter. A slight change in tone follows the light
@@ -1636,23 +1649,7 @@ diff --git a/crates/shell/src/ui.rs b/crates/shell/src/ui.rs
 +    let gap = (span * 0.102).max(0.5 / p.scale).min(span);
 +    let side = span - gap;
 +    if side <= 0.0 { return; }
-+    // Cubic quarter circles. Larger outside corners soften the silhouette
-+    // without opening a hole in the middle of the mark.
-+    const K: f32 = 0.5522848;
-+    let inner = 0.14;
-+    let edge = 0.24;
-+    let outer = 0.39;
-+    let shape = [
-+        (inner, 0.0),
-+        (inner, 0.0), (1.0 - edge, 0.0), (1.0 - edge, 0.0),
-+        (1.0 - edge * (1.0 - K), 0.0), (1.0, edge * (1.0 - K)), (1.0, edge),
-+        (1.0, edge), (1.0, 1.0 - outer), (1.0, 1.0 - outer),
-+        (1.0, 1.0 - outer * (1.0 - K)), (1.0 - outer * (1.0 - K), 1.0), (1.0 - outer, 1.0),
-+        (1.0 - outer, 1.0), (edge, 1.0), (edge, 1.0),
-+        (edge * (1.0 - K), 1.0), (0.0, 1.0 - edge * (1.0 - K)), (0.0, 1.0 - edge),
-+        (0.0, 1.0 - edge), (0.0, inner), (0.0, inner),
-+        (0.0, inner * (1.0 - K)), (inner * (1.0 - K), 0.0), (inner, 0.0),
-+    ];
++    let shape = include!("panes.in");
 +    for (sx, sy, tint) in [(-1.0, -1.0, 0.29), (1.0, -1.0, 0.13), (-1.0, 1.0, 0.13), (1.0, 1.0, 0.0)] {
 +        let points = shape.map(|(x, y)| {
 +            (r.cx() + sx * (gap + side * x), r.cy() + sy * (gap + side * y))
@@ -1661,17 +1658,12 @@ diff --git a/crates/shell/src/ui.rs b/crates/shell/src/ui.rs
 +    }
 +}
 +
-+/// Two halves of a ribbon. Keep the cut open against any backdrop.
++/// Use the Start silhouette everywhere the shell shows its identity.
 +pub fn brand_mark(p: &Painter, c: &Palette, r: Rect) {
-+    let unit = r.w.min(r.h) / 32.0;
-+    for (scale, color) in [(unit, c.accent.mix(c.text, 0.24)), (-unit, c.accent)] {
-+        let points = include!("ribbon.in").map(|(x, y): (f32, f32)| {
-+            (r.cx() + (x - 16.0) * scale, r.cy() + (y - 16.0) * scale)
-+        });
-+        p.fill_curve(&points, color);
-     }
++    start_mark(p, c.accent, c.text, r);
  }
  
+ /// `1,5 GB` style, short.
 diff --git a/crates/shell/src/update.rs b/crates/shell/src/update.rs
 --- a/crates/shell/src/update.rs
 +++ b/crates/shell/src/update.rs

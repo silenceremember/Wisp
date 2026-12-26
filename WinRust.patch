@@ -1724,24 +1724,18 @@ diff --git a/plugins/rust-settings/src/handlers.rs b/plugins/rust-settings/src/h
              },
              Some(Act::Cmd(cmd)) => {
                  let label = APP.with_borrow(|a| row_at_scrolled(a, rc.right, (lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32).and_then(|i| match a.pages.get(a.page)?.rows.get(i)? {
-@@ -258,8 +268,15 @@
+@@ -258,8 +268,9 @@
              VK_RETURN if APP.with_borrow(|a| a.pending > 0) => finish_confirm(hwnd, true),
              k @ (VK_TAB | VK_RETURN | VK_SPACE | VK_LEFT | VK_RIGHT) => _ = keys::press(hwnd, k),
              k @ (VK_UP | VK_DOWN) => {
 -                let to = APP.with_borrow(|a| if a.home { a.page } else { step_page(a.page, a.pages.len(), k == VK_UP, page_visible) });
 +                let to = APP.with_borrow(|a| if a.home { SMOOTH_PAGE } else { step_page(a.page, a.pages.len(), k == VK_UP, page_visible) });
                  goto(hwnd, to);
-+                let mut rc: RECT = std::mem::zeroed();
-+                GetClientRect(hwnd, &mut rc);
-+                APP.with_borrow_mut(|a| {
-+                    if let Some(i) = sidebar::page_order(a.pages.len()).filter(|&p| page_visible(p)).position(|p| p == to) {
-+                        a.nav_scroll = sidebar::scroll_to(i, a.nav_scroll, rc.bottom * 96 / a.dpi.max(1));
-+                    }
-+                });
++                sidebar::reveal_page(hwnd, to);
                  InvalidateRect(hwnd, null(), 0);
              }
              // a page without a working wheel: Page Up / Page Down scroll it, Home / End go to its ends
-@@ -276,11 +293,11 @@
+@@ -276,11 +287,11 @@
  }
  
  fn step_page(cur: usize, len: usize, up: bool, visible: impl Fn(usize) -> bool) -> usize {
@@ -1758,7 +1752,7 @@ diff --git a/plugins/rust-settings/src/handlers.rs b/plugins/rust-settings/src/h
      }
      cur
  }
-@@ -291,6 +308,8 @@
+@@ -291,6 +302,8 @@
      let vis = |i| page_visible_with(i, false);
      assert_eq!(step_page(WALL_PAGE, PAGE_KEYS.len(), false, vis), MENU_PAGE);
      assert_eq!(step_page(MENU_PAGE, PAGE_KEYS.len(), true, vis), WALL_PAGE);
@@ -1921,22 +1915,27 @@ diff --git a/plugins/rust-settings/src/keys.rs b/plugins/rust-settings/src/keys.
 diff --git a/plugins/rust-settings/src/main.rs b/plugins/rust-settings/src/main.rs
 --- a/plugins/rust-settings/src/main.rs
 +++ b/plugins/rust-settings/src/main.rs
-@@ -67,6 +67,7 @@
+@@ -67,6 +67,8 @@
  use draw::*;
  use input::*;
  use prompts::*;
++mod routes;
 +mod smooth;
  mod state;
  mod types;
  mod wndproc;
-@@ -127,16 +128,25 @@
+@@ -125,23 +127,25 @@
+         }
+     }
      let arg1 = args.get(1).map(String::as_str);
-     let start = start_page(arg1);
+-    let start = start_page(arg1);
++    let route = if args.len() <= 2 { routes::Destination::parse(arg1) } else { None };
++    let start = route.map_or_else(|| start_page(arg1), routes::Destination::page);
      let class = wide("WinRustSettings");
 -    // Only a plain launch (the taskbar gear or Win+I) reuses a window. A page or update URI still runs its own action.
 -    let _home_instance = if start.is_none() {
-+    // The overview and the Smooth shortcut share a window. Other URIs retain their own actions.
-+    let _home_instance = if start.is_none() || start == Some(SMOOTH_PAGE) {
++    // Commands and special URIs retain their own process and never receive ordinary navigation.
++    let _home_instance = if let Some(destination) = route {
          use std::os::windows::io::{FromRawHandle, OwnedHandle};
          let name = wide(r"Local\WinRust.Settings.Home");
          unsafe {
@@ -1944,21 +1943,36 @@ diff --git a/plugins/rust-settings/src/main.rs b/plugins/rust-settings/src/main.
              let starting = !h.is_null() && GetLastError() == ERROR_ALREADY_EXISTS;
              let guard = (!h.is_null()).then(|| OwnedHandle::from_raw_handle(h));
 -            let old = FindWindowW(class.as_ptr(), null());
-+            let mut old = FindWindowW(class.as_ptr(), null());
-+            if starting && start == Some(SMOOTH_PAGE) {
-+                // The first process may still be constructing the window.
-+                for _ in 0..50 {
-+                    if !old.is_null() { break; }
+-            if !old.is_null() {
+-                if IsIconic(old) != 0 { ShowWindowAsync(old, SW_RESTORE); }
+-                SetForegroundWindow(GetLastActivePopup(old));
++            if starting {
++                // A second shortcut may arrive during startup, before the first page has been shown.
++                for _ in 0..100 {
++                    if routes::forward(&class, destination) { return; }
 +                    std::thread::sleep(std::time::Duration::from_millis(20));
-+                    old = FindWindowW(class.as_ptr(), null());
 +                }
-+            }
-             if !old.is_null() {
-+                if start == Some(SMOOTH_PAGE) { PostMessageW(old, WM_OPEN_SMOOTH, 0, 0); }
-                 if IsIconic(old) != 0 { ShowWindowAsync(old, SW_RESTORE); }
-                 SetForegroundWindow(GetLastActivePopup(old));
                  return;
-@@ -285,6 +295,8 @@
+             }
+-            if starting { return; } // two quick clicks before the first window exists
+             guard
+         }
+     } else { None };
+@@ -183,8 +187,11 @@
+         }
+         overview::refresh();
+         bt::refresh(ping);
+-        if let Some(page) = start {
+-            goto(hwnd, page); // reads the page fresh and starts what it needs (a Wi-Fi scan, the Bluetooth lists)
++        if let Some(destination) = route {
++            if start.is_some() { destination.open(hwnd); }
++            routes::ready(hwnd);
++        } else if let Some(page) = start {
++            goto(hwnd, page);
+         }
+         SetTimer(hwnd, 2, 4000, None);
+         SetTimer(hwnd, FILL_TIMER, 10, None);
+@@ -285,6 +292,8 @@
      fn every_page_has_its_keys() {
          assert_eq!(pages().len(), PAGE_KEYS.len());
          assert_eq!(page_for("ms-settings:network-status"), 3);
@@ -2320,6 +2334,193 @@ diff --git a/plugins/rust-settings/src/overview/state.rs b/plugins/rust-settings
              volume: audio::volume(audio::Src::Out),
              out: audio::default_name(false),
              secure: security::all_good(),
+diff --git a/plugins/rust-settings/src/routes.rs b/plugins/rust-settings/src/routes.rs
+new file mode 100644
+--- /dev/null
++++ b/plugins/rust-settings/src/routes.rs
+@@ -0,0 +1,182 @@
++//! Reuse the Settings window only for known destinations. No command lines, paths or
++//! pointers to another process's memory are sent to the running instance.
++use super::*;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(super) enum Destination {
++    Home,
++    Page(usize),
++    Islands,
++}
++
++impl Destination {
++    pub(super) fn parse(arg: Option<&str>) -> Option<Self> {
++        let arg = arg.unwrap_or("").trim().to_ascii_lowercase();
++        let key = arg.strip_prefix("ms-settings:").unwrap_or(&arg);
++        let page = match key {
++            "" => return Some(Self::Home),
++            "smooth-bar" => return Some(Self::Islands),
++            "taskbar" => SMOOTH_PAGE,
++            "nightlight" => 0,
++            "powersleep" | "batterysaver" | "storagesense" => 2,
++            "network-status" | "network-wifi" | "network-wifisettings" | "network-vpn"
++            | "network-proxy" | "network-mobilehotspot" | "network-ethernet" => NET_PAGE,
++            "network-airplanemode" => BT_PAGE,
++            "appsfeatures" | "startupapps" => APPS_PAGE,
++            "windowsupdate" => WU_PAGE,
++            "personalization" | "personalization-colors" | "colors" | "themes" => PERSONAL_PAGE,
++            "personalization-background" => WALL_PAGE,
++            "windowsdefender" => SECURITY_PAGE,
++            "shortcuts" | "keyboardshortcuts" => SHORTCUTS_PAGE,
++            "winrust-updates" => WINRUST_UPDATE_PAGE,
++            _ => PAGE_KEYS.iter().position(|keys| keys.contains(&key))?,
++        };
++        page_visible(page).then_some(Self::Page(page))
++    }
++
++    pub(super) fn page(self) -> Option<usize> {
++        match self {
++            Self::Home => None,
++            Self::Page(page) => Some(page),
++            Self::Islands => Some(SMOOTH_PAGE),
++        }
++    }
++
++    // Zero is reserved for Home. Only the two documented special cases and
++    // visible one-based page indices in this build are accepted on receipt.
++    fn code(self) -> usize {
++        match self {
++            Self::Home => 0,
++            Self::Page(i) => i + 1,
++            Self::Islands => PAGE_KEYS.len() + 1,
++        }
++    }
++
++    fn decode(code: usize) -> Option<Self> {
++        match code {
++            0 => Some(Self::Home),
++            n if n == PAGE_KEYS.len() + 1 => Some(Self::Islands),
++            n if n <= PAGE_KEYS.len() && page_visible(n - 1) => Some(Self::Page(n - 1)),
++            _ => None,
++        }
++    }
++
++    pub(super) unsafe fn open(self, hwnd: HWND) {
++        unsafe {
++            sidebar::close_search(hwnd);
++            APP.with_borrow_mut(|a| (a.keyed, a.found) = (None, None));
++            if let Some(page) = self.page() {
++                goto(hwnd, page);
++                sidebar::reveal_page(hwnd, page);
++                if self == Self::Islands {
++                    APP.with_borrow_mut(|a| {
++                        if let Some(index) = a.pages.get(SMOOTH_PAGE).and_then(|p| islands_header(&p.rows)) {
++                            a.scroll = ROW_H * index as i32;
++                        }
++                    });
++                    clamp_scroll(hwnd, 0);
++                    fx::FX.with_borrow_mut(|f| f.jump());
++                }
++            } else {
++                // Unlike Back, Win+I returns to the overview even from a nested security card.
++                security::close_view();
++                topbar_opts::go_cards();
++                fill(0);
++                fill(1);
++                go_home(hwnd);
++            }
++            InvalidateRect(hwnd, null(), 0);
++        }
++    }
++}
++
++// Follow the Memory island's section, not a translated caption or a hard-coded
++// row number: the disconnected-panel notice and the colour rows change positions.
++fn islands_header(rows: &[Row]) -> Option<usize> {
++    let first = rows.iter().position(|r| matches!(r, Row::Switch(_, _, Op::Smooth(25))))?;
++    rows[..first].iter().rposition(|r| matches!(r, Row::Header(_)))
++}
++
++const READY: windows_sys::core::PCWSTR = windows_sys::core::w!("WinRust.Settings.Navigation.v1");
++
++/// Publish only the ordinary instance, and only after its initial navigation.
++/// An update/apply window has the same class but never accepts these messages.
++pub(super) unsafe fn ready(hwnd: HWND) {
++    unsafe { SetPropW(hwnd, READY, hwnd); }
++}
++
++pub(super) unsafe fn closed(hwnd: HWND) {
++    unsafe { RemovePropW(hwnd, READY); }
++}
++
++pub(super) unsafe fn forward(class: &[u16], destination: Destination) -> bool {
++    unsafe {
++        let mut hwnd = null_mut();
++        loop {
++            hwnd = FindWindowExW(null_mut(), hwnd, class.as_ptr(), null());
++            if hwnd.is_null() { return false; }
++            if GetPropW(hwnd, READY) != hwnd { continue; }
++            if IsIconic(hwnd) != 0 { ShowWindowAsync(hwnd, SW_RESTORE); }
++            if PostMessageW(hwnd, WM_SETTINGS_PAGE, destination.code(), hwnd as isize) == 0 { return false; }
++            SetForegroundWindow(GetLastActivePopup(hwnd));
++            return true;
++        }
++    }
++}
++
++pub(super) unsafe fn receive(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
++    let Some(destination) = Destination::decode(wp) else { return };
++    unsafe {
++        if lp != hwnd as isize || GetPropW(hwnd, READY) != hwnd || IsWindowEnabled(hwnd) == 0 { return; }
++        let free = APP.with_borrow(|a| a.pending == 0 && a.prompt.is_none() && a.drag.is_none()
++            && a.thumb.is_none() && a.arr.is_none() && destination.page().is_none_or(|i| i < a.pages.len()));
++        if free {
++            SetFocus(hwnd);
++            destination.open(hwnd);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn ordinary_routes_share_one_window() {
++        use Destination::{Home, Islands, Page};
++        assert_eq!(Destination::parse(None), Some(Home));
++        for (arg, expected) in [
++            (" ms-settings: ", Home), ("MS-SETTINGS:Smooth", Page(SMOOTH_PAGE)),
++            ("ms-settings:smooth-bar", Islands), ("ms-settings:taskbar", Page(SMOOTH_PAGE)),
++            ("ms-settings:network-wifi", Page(NET_PAGE)), ("ms-settings:network-airplanemode", Page(BT_PAGE)),
++            ("ms-settings:defaultapps", Page(DEFAULT_APPS_PAGE)), ("ms-settings:personalization-background", Page(WALL_PAGE)),
++            ("sound", Page(1)), ("ms-settings:display", Page(0)),
++        ] {
++            assert_eq!(Destination::parse(Some(arg)), Some(expected));
++            assert_eq!(Destination::decode(expected.code()), Some(expected));
++        }
++        for i in (0..PAGE_KEYS.len()).filter(|&i| page_visible(i)) {
++            assert_eq!(Destination::decode(Page(i).code()), Some(Page(i)));
++        }
++    }
++
++    #[test]
++    fn commands_and_unknown_addresses_never_turn_into_navigation() {
++        for arg in ["--sec", "--nightlight", "winrust-update://apply/v0.8.8", "ms-settings:smooth-bar?command",
++                    "ms-settings:topbar", "whatever-smooth", "ms-settings:defaultapps?registeredAppUser=x"] {
++            assert_eq!(Destination::parse(Some(arg)), None);
++        }
++        for code in [TOPBAR_PAGE + 1, PAGE_KEYS.len() + 2, usize::MAX] {
++            assert_eq!(Destination::decode(code), None);
++        }
++    }
++
++    #[test]
++    fn islands_navigation_survives_localization_and_extra_rows() {
++        let mut rows = vec![Row::Header("A".into()), Row::Header("B".into()),
++                            Row::Switch("C".into(), || Some(true), Op::Smooth(25))];
++        assert_eq!(islands_header(&rows), Some(1));
++        rows.insert(0, Row::Info(String::new(), String::new()));
++        assert_eq!(islands_header(&rows), Some(2));
++    }
++}
 diff --git a/plugins/rust-settings/src/rows/mod.rs b/plugins/rust-settings/src/rows/mod.rs
 --- a/plugins/rust-settings/src/rows/mod.rs
 +++ b/plugins/rust-settings/src/rows/mod.rs
@@ -2421,16 +2622,25 @@ diff --git a/plugins/rust-settings/src/sidebar.rs b/plugins/rust-settings/src/si
      }
      find::hits_with(pages, query, visible)
  }
-@@ -96,7 +100,7 @@
- }
- 
- /// The scroll position (logical px) nearest to `scroll` that shows line `i` whole in a client area `ch` high.
--fn scroll_to(i: usize, scroll: i32, ch: i32) -> i32 {
-+pub(super) fn scroll_to(i: usize, scroll: i32, ch: i32) -> i32 {
+@@ -99,6 +103,17 @@
+ fn scroll_to(i: usize, scroll: i32, ch: i32) -> i32 {
      let top = NAV_H * i as i32;
      scroll.max(NAV_TOP + top + NAV_H + 6 + FOOT - ch).min(top)
++}
++
++/// Keep shortcut and arrow-key destinations visible in a short window.
++pub(super) unsafe fn reveal_page(hwnd: HWND, page: usize) {
++    let mut rc = RECT::default();
++    unsafe { GetClientRect(hwnd, &mut rc); }
++    APP.with_borrow_mut(|a| {
++        if let Some(i) = page_order(a.pages.len()).filter(|&p| page_visible(p)).position(|p| p == page) {
++            a.nav_scroll = scroll_to(i, a.nav_scroll, rc.bottom * 96 / a.dpi.max(1));
++        }
++    });
  }
-@@ -193,12 +197,16 @@
+ 
+ /// Keys of the search field: Up and Down pick a line, Enter opens the picked one, or the first; Enter and Esc end the search.
+@@ -193,12 +208,16 @@
          glass::with_canvas(mem, |g| {
              glass::card(g, lg, t, rd(24));
              if a.home {
@@ -2449,7 +2659,7 @@ diff --git a/plugins/rust-settings/src/sidebar.rs b/plugins/rust-settings/src/si
              glass::field(g, sp, t, rd(30), hot(Nav::Search));
              if searching {
                  let r = RECT { left: sp.left + 1, top: sp.top + 1, right: sp.right - 1, bottom: sp.bottom - 1 };
-@@ -207,7 +215,7 @@
+@@ -207,7 +226,7 @@
              glass::fill_rounded_on(g, RECT { left: p(16), top: foot, right: p(SIDE - 16), bottom: foot + 1 }, t.fg, 0.13, 0);
              glass::field(g, us, t, rd(16), hot(Nav::User));
          });
@@ -2458,7 +2668,7 @@ diff --git a/plugins/rust-settings/src/sidebar.rs b/plugins/rust-settings/src/si
          let tx = lg.left + p(52);
          ink.bold(14.0, t!("Параметры", "Settings", ar: "الإعدادات", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定", ko: "설정", uk: "Параметри"), RECT { left: tx, top: lg.top + p(9), right: lg.right - p(8), bottom: lg.top + p(29) }, t.fg, DT_LEFT);
          ink.body(12.0, t!("Обзор системы", "System overview", ar: "نظرة عامة على النظام", ja: "システムの概要", pt: "Visão geral do sistema", zh: "系统概览", cs: "Přehled systému", es: "Resumen del sistema", de: "Systemübersicht", fr: "Vue d’ensemble", tr: "Sisteme genel bakış", tw: "系統概觀", ko: "시스템 개요", uk: "Огляд системи"), RECT { left: tx, top: lg.top + p(28), right: lg.right - p(8), bottom: lg.top + p(47) }, t.dim, DT_LEFT);
-@@ -218,8 +226,8 @@
+@@ -218,8 +237,8 @@
          }
          let user = user_name();
          let face = RECT { left: us.left + p(6), top: us.top + p(5), right: us.left + p(28), bottom: us.top + p(27) };
@@ -2469,7 +2679,7 @@ diff --git a/plugins/rust-settings/src/sidebar.rs b/plugins/rust-settings/src/si
          ink.body(13.5, &user, RECT { left: face.right + p(9), right: us.right - p(10), ..us }, t.fg, DT_LEFT);
  
          // the list, cut at its top and at the user's strip
-@@ -246,7 +254,7 @@
+@@ -246,7 +265,7 @@
              let r = row(i);
              let (glyph, color) = ICONS[e.page];
              let on = current(e);
@@ -2478,7 +2688,7 @@ diff --git a/plugins/rust-settings/src/sidebar.rs b/plugins/rust-settings/src/si
              let room = badges.iter().find(|b| b.0 == i).map_or(0, |b| b.2 + p(6));
              ink.body(13.5, &line_text(e, &list, &a.pages), RECT { left: r.left + p(36), right: r.right - p(8) - room, ..r }, if on || t.square { t.fg } else { mix(t.dim, t.fg, 0.8) }, DT_LEFT);
          }
-@@ -303,6 +311,18 @@
+@@ -303,6 +322,18 @@
      }
  
      #[test]
@@ -2501,7 +2711,7 @@ diff --git a/plugins/rust-settings/src/smooth.rs b/plugins/rust-settings/src/smo
 new file mode 100644
 --- /dev/null
 +++ b/plugins/rust-settings/src/smooth.rs
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,125 @@
 +//! The native Windows settings view owns no second copy of config.toml.
 +//! Only bounded values cross the bridge. Smooth applies the changes through App::set.
 +use crate::{Dial, Op, Row};
@@ -2584,6 +2794,7 @@ new file mode 100644
 +            }
 +        }
 +        86=>{send(86,0);}
++        100..=105=>{send(id,0);}
 +        90..=95=>{
 +            let k=id-90;
 +            if colors().is_some_and(|a|a[0]&(1<<k)!=0){send(80+k,0x1000000);}else{activate(80+k);}
@@ -2636,7 +2847,7 @@ diff --git a/plugins/rust-settings/src/smooth_rows.in b/plugins/rust-settings/sr
 new file mode 100644
 --- /dev/null
 +++ b/plugins/rust-settings/src/smooth_rows.in
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,72 @@
 +vec![
 +    Row::Header(t!("Рабочее пространство", "Workspace").into()),
 +    Row::Cycle(t!("Раскладка окон", "Window layout").into(),||choice(0,&["Dwindle", "Master"]),Op::Smooth(0)),
@@ -2676,6 +2887,11 @@ new file mode 100644
 +    Row::Switch(t!("GitHub", "GitHub").into(),||toggle(31),Op::Smooth(31)),
 +    Row::Switch(t!("Лимиты ИИ", "AI limits").into(),||toggle(32),Op::Smooth(32)),
 +    Row::Cycle(t!("Индикатор диска", "Disk indicator").into(),||choice(33,&[t!("Свободно", "Free space"), t!("Активность", "Activity")]),Op::Smooth(33)),
++    Row::Cycle(t!("Размер значков и системный трей", "App icon size and tray").into(),||t!("Настроить", "Customise").into(),Op::Smooth(100)),
++    Row::Header(t!("Источники и данные", "Sources and data").into()),
++    Row::Cycle(t!("Аккаунты ИИ", "AI accounts").into(),||t!("Открыть", "Open").into(),Op::Smooth(101)),
++    Row::Cycle(t!("Погода и календари", "Weather and calendars").into(),||t!("Открыть", "Open").into(),Op::Smooth(102)),
++    Row::Cycle(t!("Конфиденциальность", "Privacy").into(),||t!("Открыть", "Open").into(),Op::Smooth(103)),
 +    Row::Header(t!("Главное меню", "Home").into()),
 +    Row::Switch(t!("Музыка", "Music").into(),||toggle(34),Op::Smooth(34)),
 +    Row::Switch(t!("Таймер и фокус", "Timer and focus").into(),||toggle(35),Op::Smooth(35)),
@@ -2695,7 +2911,9 @@ new file mode 100644
 +    Row::Cycle(t!("Время показа", "Show for").into(),||choice(47,&[t!("4 с", "4 s"), t!("6 с", "6 s"), t!("10 с", "10 s"), t!("20 с", "20 s")]),Op::Smooth(47)),
 +    Row::Switch(t!("Коды подтверждения", "Offer login codes").into(),||toggle(48),Op::Smooth(48)),
 +    Row::Switch(t!("Снимки экрана", "Screenshots").into(),||toggle(49),Op::Smooth(49)),
++    Row::Cycle(t!("Уведомления приложений", "App notifications").into(),||t!("Настроить", "Customise").into(),Op::Smooth(104)),
 +    Row::Header(t!("Клавиатура и язык", "Keyboard and language").into()),
++    Row::Cycle(t!("Все сочетания клавиш", "All keyboard shortcuts").into(),||t!("Показать", "Show").into(),Op::Smooth(105)),
 +    Row::Switch(t!("Клавиша Windows", "Windows key").into(),||toggle(50),Op::Smooth(50)),
 +    Row::Switch(t!("Переключатель окон", "Window switcher").into(),||toggle(51),Op::Smooth(51)),
 +    Row::Switch(t!("Клавиши громкости", "Volume keys").into(),||toggle(52),Op::Smooth(52)),
@@ -2719,7 +2937,7 @@ diff --git a/plugins/rust-settings/src/state.rs b/plugins/rust-settings/src/stat
  pub(crate) const WINRUST_UPDATE_PAGE: usize = 14;
  pub(crate) const ABOUT_PAGE: usize = 15;
 +pub(crate) const SMOOTH_PAGE: usize = 16;
-+pub(crate) const WM_OPEN_SMOOTH: u32 = 0x8000 + 42;
++pub(crate) const WM_SETTINGS_PAGE: u32 = 0x8000 + 43;
  
  thread_local! { pub(crate) static EXPANDED: RefCell<Option<String>> = const { RefCell::new(None) } } // the adapter whose details show
  thread_local! { pub(crate) static RADIO: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) } }
@@ -2810,23 +3028,18 @@ diff --git a/plugins/rust-settings/src/types.rs b/plugins/rust-settings/src/type
 diff --git a/plugins/rust-settings/src/wndproc.rs b/plugins/rust-settings/src/wndproc.rs
 --- a/plugins/rust-settings/src/wndproc.rs
 +++ b/plugins/rust-settings/src/wndproc.rs
-@@ -44,6 +44,15 @@
+@@ -44,6 +44,10 @@
              return 0;
          }
          match msg {
-+            WM_OPEN_SMOOTH => {
-+                if APP.with_borrow(|a| a.pending == 0 && a.prompt.is_none() && a.drag.is_none() && a.arr.is_none()) {
-+                    sidebar::close_search(hwnd);
-+                    goto(hwnd, SMOOTH_PAGE);
-+                    SetFocus(hwnd);
-+                    InvalidateRect(hwnd, null(), 0);
-+                }
++            WM_SETTINGS_PAGE => {
++                routes::receive(hwnd, wp, lp);
 +                0
 +            }
              WM_PAINT => {
                  paint(hwnd);
                  0
-@@ -147,8 +156,15 @@
+@@ -147,8 +151,15 @@
                  0
              }
              // one page a tick: input and painting go on in between
@@ -2843,6 +3056,14 @@ diff --git a/plugins/rust-settings/src/wndproc.rs b/plugins/rust-settings/src/wn
                  match next {
                      Some(i) => {
                          APP.with_borrow_mut(|a| a.filled.push(i)); // one that stays empty is not asked again
+@@ -240,6 +251,7 @@
+                 1
+             }
+             WM_DESTROY => {
++                routes::closed(hwnd);
+                 frame::shutdown();
+                 KillTimer(hwnd, 4);
+                 draw::clear_caches();
 diff --git a/plugins/wintools/build.rs b/plugins/wintools/build.rs
 --- a/plugins/wintools/build.rs
 +++ b/plugins/wintools/build.rs
@@ -3219,7 +3440,7 @@ new file mode 100644
 +    Ok(())
 +}
 +pub fn save_sources(hwnd:HWND){
-+    let p=env::current_exe().unwrap().with_file_name("WinRustSmooth-0.11.1.zip");
++    let p=env::current_exe().unwrap().with_file_name("WinRustSmooth-0.12.zip");
 +    let msg=if p.exists() && !matches_file(&p,bytes("Sources.zip")) {"Файл с таким именем уже существует.".into()}
 +        else {put(&p,bytes("Sources.zip")).map(|_|p.display().to_string()).unwrap_or_else(|e|e)};
 +    unsafe{MessageBoxW(hwnd,wide(&msg).as_ptr(),wide("WinRustSmooth").as_ptr(),MB_OK);}
@@ -4381,18 +4602,21 @@ diff --git a/src/ui/draw.rs b/src/ui/draw.rs
  
  pub(crate) fn wide(s: &str) -> Vec<u16> {
      s.encode_utf16().chain([0]).collect()
-@@ -30,6 +30,26 @@
+@@ -30,6 +30,29 @@
      pub(crate) s: f32,
  }
  impl Ui {
-+    /// Draw both halves directly at the target DPI, with a transparent diagonal cut.
++    /// Four mirrored panes at the target DPI, matching the Start sprite.
 +    pub(crate) unsafe fn brand_mark(&self, cx: f32, cy: f32, size: f32, accent: u32) {
 +        use windows_sys::Win32::Graphics::GdiPlus::GdipAddPathBeziers;
-+        let unit = size / 32.0;
-+        for (scale, color) in [(unit, lerp(accent, TEXT, 0.24)), (-unit, accent)] {
-+            let points = include!("ribbon.in").map(|(x, y): (f32, f32)| PointF {
-+                X: (cx + (x - 16.0) * scale) * self.s,
-+                Y: (cy + (y - 16.0) * scale) * self.s,
++        let span = size * 0.41;
++        let gap = (span * 0.102).max(0.5 / self.s).min(span);
++        let side = span - gap;
++        for (sx, sy, tint) in [(-1.0, -1.0, 0.29), (1.0, -1.0, 0.13), (-1.0, 1.0, 0.13), (1.0, 1.0, 0.0)] {
++            let color = lerp(accent, TEXT, tint);
++            let points = include!("panes.in").map(|(x, y): (f32, f32)| PointF {
++                X: (cx + sx * (gap + side * x)) * self.s,
++                Y: (cy + sy * (gap + side * y)) * self.s,
 +            });
 +            let mut path = null_mut::<GpPath>();
 +            let mut brush = null_mut::<GpSolidFill>();
@@ -4408,7 +4632,7 @@ diff --git a/src/ui/draw.rs b/src/ui/draw.rs
      pub(crate) fn px(&self, v: f32) -> i32 {
          (v * self.s).round() as i32
      }
-@@ -88,6 +108,14 @@
+@@ -88,6 +111,14 @@
          CreateFontW(-self.px(size), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, wide(face).as_ptr())
      }
      pub(crate) unsafe fn text_in(&self, s: &str, b: Box4, size: f32, weight: i32, color: u32, flags: u32, face: &str) {
@@ -4423,7 +4647,7 @@ diff --git a/src/ui/draw.rs b/src/ui/draw.rs
          let f = self.font(size, weight, face);
          let of = SelectObject(self.dc, f);
          SetTextColor(self.dc, color);
-@@ -98,11 +126,11 @@
+@@ -98,11 +129,11 @@
          DeleteObject(f);
      }
      pub(crate) unsafe fn text(&self, s: &str, b: Box4, size: f32, weight: i32, color: u32, flags: u32) {
@@ -4437,7 +4661,7 @@ diff --git a/src/ui/draw.rs b/src/ui/draw.rs
          let of = SelectObject(self.dc, f);
          let mut r: RECT = zeroed();
          DrawTextW(self.dc, wide(s).as_ptr(), -1, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-@@ -117,25 +145,26 @@
+@@ -117,25 +148,26 @@
  /// A button: `kind` 0 = primary (accent), 1 = secondary (outlined), 2 = danger (red), 3 = disabled.
  pub(crate) unsafe fn button(ui: &Ui, b: Box4, label: &str, kind: u8, hot: bool) {
      let (fill, line, fg, wt) = match kind {
@@ -4478,7 +4702,7 @@ diff --git a/src/ui/draw.rs b/src/ui/draw.rs
  }
  
  /// The colour of a component's picture.
-@@ -143,14 +172,14 @@
+@@ -143,14 +175,14 @@
      match name {
          "rust-search" => rgb(10, 132, 255),
          "rtaskmgr-win32" => rgb(48, 209, 88),
@@ -5351,6 +5575,23 @@ diff --git a/src/ui/paint.rs b/src/ui/paint.rs
 +    let label=label.split(" (").next().unwrap_or(&label);
 +    button(ui, primary_box(), label, kind, hot(ID_MAIN));
  }
+diff --git a/src/ui/panes.in b/src/ui/panes.in
+new file mode 100644
+--- /dev/null
++++ b/src/ui/panes.in
+@@ -0,0 +1,12 @@
++// Generated by brand.py. Cubic path on a unit square.
++[
++    (0.14, 0.0),
++    (0.14, 0.0), (0.76, 0.0), (0.76, 0.0),
++    (0.892548352, 0.0), (1.0, 0.107451648), (1.0, 0.24),
++    (1.0, 0.24), (1.0, 0.61), (1.0, 0.61),
++    (1.0, 0.825391072), (0.825391072, 1.0), (0.61, 1.0),
++    (0.61, 1.0), (0.24, 1.0), (0.24, 1.0),
++    (0.107451648, 1.0), (0.0, 0.892548352), (0.0, 0.76),
++    (0.0, 0.76), (0.0, 0.14), (0.0, 0.14),
++    (0.0, 0.062680128), (0.062680128, 0.0), (0.14, 0.0),
++]
 diff --git a/src/ui/preview.rs b/src/ui/preview.rs
 new file mode 100644
 --- /dev/null
@@ -5589,27 +5830,6 @@ new file mode 100644
 +        stamp(u,role,x+50.5,y+28.5);
 +    }
 +}
-diff --git a/src/ui/ribbon.in b/src/ui/ribbon.in
-new file mode 100644
---- /dev/null
-+++ b/src/ui/ribbon.in
-@@ -0,0 +1,16 @@
-+// Generated by brand.py. Cubic path on a 32-unit grid.
-+[
-+    (10.75, 2.0),
-+    (16.0, 2.0), (21.0, 2.0), (26.75, 2.0),
-+    (28.55, 2.0), (30.0, 3.45), (30.0, 5.25),
-+    (30.0, 7.05), (28.55, 8.5), (26.75, 8.5),
-+    (21.0, 8.5), (16.0, 8.5), (10.75, 8.5),
-+    (9.5, 8.5), (8.5, 9.5), (8.5, 10.75),
-+    (8.5, 12.0), (9.5, 13.0), (10.75, 13.0),
-+    (12.0, 13.0), (13.5, 13.0), (15.25, 13.0),
-+    (16.1, 13.0), (16.4, 13.7), (15.85, 14.35),
-+    (14.95, 15.45), (13.75, 16.85), (12.65, 18.15),
-+    (12.0, 18.95), (11.35, 19.5), (10.35, 19.5),
-+    (5.75, 19.5), (2.0, 15.6), (2.0, 10.75),
-+    (2.0, 5.92), (5.92, 2.0), (10.75, 2.0),
-+]
 diff --git a/src/ui/state.rs b/src/ui/state.rs
 --- a/src/ui/state.rs
 +++ b/src/ui/state.rs
@@ -5816,7 +6036,7 @@ new file mode 100644
 +}
 +pub fn sync(show:bool){
 +    let repos=[
-+        ("WinRust","https://github.com/HuhDept/WinRust.git","37fbcd8f91423e7a7f35fc35cd1173e8d02634f2"),
++        ("WinRust","https://github.com/HuhDept/WinRust.git","a85d07f6525e2a620bedfba47119aaaaf59f8f26"),
 +        ("Smooth","https://github.com/fursonek/smooth.git","54532c464760170e32c128003fa35e560bff170e"),
 +        ("WinRustSmooth","https://github.com/silenceremember/WinRustSmooth.git",option_env!("WRS_REV").unwrap_or(""))
 +    ];
