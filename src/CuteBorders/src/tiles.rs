@@ -49,46 +49,67 @@ unsafe extern "system" fn enumerate(h:HWND,p:isize)->i32{
     if candidate(h){(*(p as *mut Vec<HWND>)).push(h);}
     1
 }
-unsafe fn put(h:HWND,r:Rect){
-    let Some((f,o))=frame(h) else{return;};
+fn margin(f:Rect,o:Rect)->Rect{
+    std::array::from_fn(|i|if i<2{(o[i]-f[i]).clamp(-24,0)}else{(o[i]-f[i]).clamp(0,24)})
+}
+unsafe fn put(h:HWND,r:Rect,edge:Rect){
     let rounded=DWMWCP_ROUND;
     let mut existing=0i32;
     DwmGetWindowAttribute(h,DWMWA_WINDOW_CORNER_PREFERENCE as u32,(&mut existing as *mut i32).cast(),4);
     if existing!=rounded{DwmSetWindowAttribute(h,DWMWA_WINDOW_CORNER_PREFERENCE as u32,(&rounded as *const i32).cast(),4);}
-    if (0..4).all(|i|(f[i]-r[i]).abs()<=1){return;}
     let mut a=r;
-    for i in 0..4{a[i]+=if i<2{(o[i]-f[i]).clamp(-42,0)}else{(o[i]-f[i]).clamp(0,42)};}
+    for i in 0..4{a[i]+=edge[i];}
     let [w,t]=size(a);
     if w>60&&t>45{SetWindowPos(h,null_mut(),a[0],a[1],w,t,SWP_NOACTIVATE|SWP_NOZORDER|SWP_ASYNCWINDOWPOS|SWP_NOOWNERZORDER);}
 }
 #[derive(Default)]
 struct Group{ratio:i32,shares:layout::Shares,cuts:Vec<layout::Cut>,focus:Option<HWND>}
+struct Transition{edge:Rect,pid:u32,from:Rect,to:Rect,start:std::time::Instant,minimize:bool}
+fn tween(a:Rect,b:Rect,t:f32)->Rect{
+    let u=t.clamp(0.,1.);
+    let k=1.-(1.-u).powi(3)*(1.+2.1*u);
+    std::array::from_fn(|i|a[i]+((b[i]-a[i]) as f32*k).round() as i32)
+}
 #[derive(Default)]
 pub struct Tiles{
+    transitions:HashMap<HWND,Transition>,pub arrive:HashSet<HWND>,
     order:Vec<(HWND,u32)>, groups:HashMap<isize,Group>, last:HashMap<HWND,Rect>, mins:HashMap<HWND,[i32;2]>,
     pub master:bool,foreground:HWND,pub drag:Option<(HWND,Rect)>, waiting:HashSet<HWND>, ready:bool,
 }
 impl Tiles{
     pub fn count(&self)->usize{self.order.len()}
-    pub unsafe fn highlight(&self,g:&mut glass::Glass,tint:u32){
-        let h=GetForegroundWindow();
-        if !self.order.iter().any(|&(w,_)|w==h)||!candidate(h)||IsZoomed(h)!=0||tint==DWMWA_COLOR_NONE{g.hide();return;}
-        let Some((mut r,_))=frame(h)else{g.hide();return;};
-        let mut landing=false;
-        if self.drag.is_some(){
-            let mut p=POINT::default();GetCursorPos(&mut p);
-            if let Some(dest)=self.last.iter().find(|&(&w,&rect)|h!=w&&inside(rect,p.x,p.y)){
-                r=*dest.1;landing=true;
-            }
-        }
-        g.update(h,r,GetDpiForWindow(h).max(96),if tint==DWMWA_COLOR_DEFAULT{0xf7c9b4}else{tint},landing);
+    pub fn moving(&self)->bool{!self.transitions.is_empty()}
+    pub unsafe fn advance(&mut self){
+        let now=std::time::Instant::now();
+        self.transitions.retain(|&h,t|{
+            if IsWindow(h)==0||IsIconic(h)!=0||IsZoomed(h)!=0||!candidate(h)||pid(h)!=t.pid{return false;}
+            let u=(now-t.start).as_secs_f32()/if t.minimize{0.16}else{0.205};
+            let r=tween(t.from,t.to,u);
+            put(h,r,t.edge);
+            if u>=1. && t.minimize {ShowWindowAsync(h,SW_MINIMIZE);}
+            u<1.
+        });
     }
+    unsafe fn slide(&mut self,h:HWND,r:Rect){
+        if self.transitions.get(&h).is_some_and(|t|t.to==r||t.minimize){return;}
+        let Some((mut f,raw))=frame(h) else{return;};
+        let edge=margin(f,raw);
+        if self.arrive.remove(&h){
+            let dx=size(r)[0]/16;
+            let dy=size(r)[1]/10;
+            f=[r[0]+dx,r[1]+dy*2,r[2]-dx,r[3]];
+        }
+        if (0..4).all(|i|(f[i]-r[i]).abs()<=2){self.transitions.remove(&h);if r!=f{put(h,r,edge);}return;}
+        if self.mins.get(&h).is_some_and(|m|(m[0]>size(r)[0]||m[1]>size(r)[1])&&f[0]==r[0]&&f[1]==r[1]){return;}
+        self.transitions.insert(h,Transition{edge,pid:pid(h),from:f,to:r,start:std::time::Instant::now(),minimize:false});
+    }
+
     pub fn toggle(&mut self){
         self.master=!self.master;
         self.groups.clear(); self.mins.clear();
     }
     pub unsafe fn begin(&mut self,h:HWND){
-        if let Some(&r)=self.last.get(&h){self.drag=Some((h,r));}
+        self.transitions.remove(&h);if let Some(&r)=self.last.get(&h){self.drag=Some((h,r));}
     }
     pub unsafe fn end(&mut self){
         let Some((h,was))=self.drag.take() else{return;};
@@ -112,7 +133,16 @@ impl Tiles{
         let Some((m,_,_,_))=monitor(h) else{return;};
         let g=self.groups.entry(m).or_default();
         if key==2{g.focus=if g.focus==Some(h){None}else{Some(h)};return;}
-        if key==4{if g.focus.take().is_none(){ShowWindowAsync(h,SW_MINIMIZE);}return;}
+        if key==4{
+            if g.focus.take().is_none(){
+                if let Some((r,raw))=frame(h){
+                    let dx=size(r)[0]/8; let dy=size(r)[1]/5;
+                    let end=[r[0]+dx,r[1]+dy*2,r[2]-dx,r[3]];
+                    self.transitions.insert(h,Transition{edge:margin(r,raw),pid:pid(h),from:r,to:end,start:std::time::Instant::now(),minimize:true});
+                }else{ShowWindowAsync(h,SW_MINIMIZE);}
+            }
+            return;
+        }
         let pairs:Vec<_>=self.order.iter().enumerate().filter_map(|(i,&(w,_))|{
             if monitor(w)?.0!=m{return None;} Some((i,*self.last.get(&w)?))
         }).collect();
@@ -133,6 +163,7 @@ impl Tiles{
         self.waiting.retain(|h|open.contains(h));
         self.mins.retain(|h,_|open.contains(h));
         self.last.retain(|h,_|open.contains(h));
+        self.arrive.retain(|h|open.contains(h));
         let mut by_screen:HashMap<isize,Vec<HWND>>=HashMap::new();
         let mut retry=false;
         for h in open{
@@ -160,8 +191,8 @@ impl Tiles{
             let g=self.groups.entry(m).or_default();
             if g.focus.is_some_and(|h|self.waiting.contains(&h)){continue;}
             if g.focus.is_some_and(|x| !wins.contains(&x)||(changed&&fg!=x&&wins.contains(&fg))) {g.focus=None;}
-            if let Some(h)=g.focus {put(h,work);continue;}
-            if settle && !self.waiting.iter().any(|&w|monitor(w).is_some_and(|b|b.0==m)) {
+            if let Some(h)=g.focus {self.slide(h,work);continue;}
+            if settle && self.transitions.is_empty() && !self.waiting.iter().any(|&w|monitor(w).is_some_and(|b|b.0==m)) {
                 for &h in &wins {
                     if let (Some(&r),Some((f,_)))=(self.last.get(&h),frame(h)){
                         let (a,b)=(size(f),size(r));
@@ -176,7 +207,7 @@ impl Tiles{
             for (&h,r) in wins.iter().zip(rects){
                 if size(r)[0]<110 || size(r)[1]<70 {continue;}
                 if self.last.insert(h,r)!=Some(r){retry=true;}
-                put(h,r);
+                self.slide(h,r);
             }
         }
         retry
@@ -184,6 +215,14 @@ impl Tiles{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn easing_finishes_exactly(){
+        let a=[-1820,44,-995,764];let b=[-1340,14,-12,985];
+        assert_eq!(tween(a,b,0.),a);assert_eq!(tween(a,b,1.01),b);
+        for i in 0..100{
+            let c=tween(a,b,i as f32/100.);
+            for k in 0..4{assert!((a[k].min(b[k])..=a[k].max(b[k])).contains(&c[k]));}
+        }
+    }
     #[test]fn gaps_are_counted_once(){
         for g in [12,15,18,24]{
             let m=[-1920,0,0,1080];

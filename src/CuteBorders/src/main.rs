@@ -58,7 +58,7 @@ pub fn hex_to_colorref(hex: &str) -> u32 {
 
 #[allow(dead_code)] mod layout;
 mod tiles;
-mod glass;
+
 mod wall;
 const DEFAULT:&str=include_str!("data/config.yaml");
 unsafe extern "system" fn collect(h:HWND, lp:LPARAM)->i32{
@@ -73,6 +73,7 @@ use windows_sys::Win32::UI::Accessibility::*;
 thread_local! {static DIRTY:RefCell<HashSet<HWND>>=RefCell::new(HashSet::new());}
 unsafe extern "system" fn changed(_:HWINEVENTHOOK,ev:u32,h:HWND,obj:i32,child:i32,_:u32,_:u32){
     if h.is_null() || obj!=0 || child!=0 || (ev!=EVENT_SYSTEM_FOREGROUND && GetAncestor(h,GA_ROOT)!=h){return;}
+    if ev==EVENT_SYSTEM_MINIMIZEEND{RESTORED.with_borrow_mut(|v|v.push(h));}
     if ev==EVENT_SYSTEM_MOVESIZESTART || ev==EVENT_SYSTEM_MOVESIZEEND {
         DRAG.with_borrow_mut(|v|v.push((h,ev==EVENT_SYSTEM_MOVESIZESTART)));
     }
@@ -100,6 +101,7 @@ fn palette(yaml:&str)->Option<(u32,u32)>{
     Some((hex_to_colorref(&s.active_border_color),hex_to_colorref(&s.inactive_border_color)))
 }
 
+thread_local!{static RESTORED:RefCell<Vec<HWND>>=const{RefCell::new(vec![])};}
 thread_local!{static DRAG:RefCell<Vec<(HWND,bool)>>=const{RefCell::new(vec![])};}
 fn load(path:&std::path::Path)->(u32,u32){
     let old=std::fs::read_to_string(path).unwrap_or_default();
@@ -107,6 +109,14 @@ fn load(path:&std::path::Path)->(u32,u32){
         return p;
     }
     palette(DEFAULT).unwrap()
+}
+fn system_accent()->u32{
+    use windows_sys::Win32::System::Registry::*;
+    let w=|s:&str|s.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let mut c=0u32;let mut len=4u32;
+    if unsafe{RegGetValueW(HKEY_CURRENT_USER,w(r"Software\Microsoft\Windows\DWM").as_ptr(),w("AccentColor").as_ptr(),RRF_RT_REG_DWORD,std::ptr::null_mut(),(&mut c as *mut u32).cast(),&mut len)}==0{
+        c&0xffffff
+    }else{hex_to_colorref("accent")}
 }
 fn main(){
     use std::time::{Duration,Instant};
@@ -123,7 +133,7 @@ fn main(){
         if parent.is_null(){std::process::exit(2);}
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let mut keys=["busy";8];
-        let mut glass=glass::Glass::default();
+        let mut last_system=None;let mut last_theme=None;
         let mode_key=RegisterHotKey(std::ptr::null_mut(),9,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_SPACE.into())!=0;
         let mut last=None;
         let mut active=GetForegroundWindow();
@@ -135,6 +145,7 @@ fn main(){
         let mut check=Instant::now();
         let mut next=Some(check);
         let mut settle=None;
+        let mut frame_due=std::time::Instant::now();
         let notified=wall::refresh();
         all(active,colors);
         let mut prev=RECT::default();
@@ -143,7 +154,25 @@ fn main(){
             let now=Instant::now();
             if now>=check{
                 let stamp=path.metadata().ok().and_then(|m|m.modified().ok());
-                if stamp!=last{colors=load(&path);all(active,colors);last=stamp;}
+                let theme=root.join("appearance.ini");
+                let stamp2=theme.metadata().ok().and_then(|m|m.modified().ok());
+                let sys=system_accent();
+                if stamp!=last||stamp2!=last_theme||last_system!=Some(sys){
+                    colors=load(&path);
+                    if let Ok(cfg)=std::fs::read_to_string(&theme){
+                        let v:Vec<_>=cfg.split_whitespace().filter_map(|x|x.parse::<u32>().ok()).collect();
+                        if v.len()==8{
+                            colors.0=if v[0]&2!=0{v[2]&0xffffff}else{sys};
+                            if last_system.is_some_and(|prev|prev!=sys)&&v[0]&56!=56 {
+                                if let Ok(exe)=std::env::current_exe(){
+                                    let manager=if exe.with_file_name("WinRustSmooth.exe").exists(){"WinRustSmooth.exe"}else{"WinRust.exe"};
+                                    let _=std::process::Command::new(exe.with_file_name(manager)).arg("--recolor").spawn();
+                                }
+                            }
+                        }
+                    }else if colors.0==hex_to_colorref("accent"){colors.0=sys;}
+                    all(active,colors);last=stamp;last_theme=stamp2;last_system=Some(sys);
+                }
                 for i in 0..8{
                     let key=[VK_LEFT,VK_UP,VK_RIGHT,VK_DOWN][i%4];
                     if keys[i]=="busy"{
@@ -157,7 +186,7 @@ fn main(){
                     if (work.left,work.top,work.right,work.bottom)!=(prev.left,prev.top,prev.right,prev.bottom){prev=work;next=Some(now);}
                 }
                 let mode=if state.master{"Master"}else{"Dwindle"};
-                let status=format!("WinRustSmooth 0.6\n{mode} · 12 DIP\nWallpaper reload {notified}\nWork area {} {} {} {}\nTiled windows {}\nAccent {:06x} / {:08x}\nGlass {}\nCtrl+Alt+Space {mode_key}\nHotkeys {:?}",prev.left,prev.top,prev.right,prev.bottom,state.count(),colors.0,colors.1,glass.visible(),keys);
+                let status=format!("WinRustSmooth 0.7\n{mode} · 12 DIP\nWallpaper reload {notified}\nWork area {} {} {} {}\nTiled windows {}\nAccent {:06x} / {:08x}\nNative DWM border\nCtrl+Alt+Space {mode_key}\nHotkeys {:?}",prev.left,prev.top,prev.right,prev.bottom,state.count(),colors.0,colors.1,keys);
                 if report!=status{let _=std::fs::write(root.join("layout-status.txt"),&status);report=status;}
                 check=now+Duration::from_secs(2);
             }
@@ -165,12 +194,14 @@ fn main(){
                 let finishing=settle.is_some_and(|t|now>=t);
                 if finishing{settle=None;}
                 next=None;
-                if state.sync(finishing)&&!finishing{settle=Some(now+Duration::from_millis(220));}
+                if state.sync(finishing){settle=Some(now+Duration::from_millis(380));}
             }
-            state.highlight(&mut glass,colors.0);
+            if state.moving() && now>=frame_due {
+                state.advance(); frame_due=Instant::now()+Duration::from_millis(14);
+            }
             let until=next.into_iter().chain(settle).chain([check]).min().unwrap();
             let delay=until.saturating_duration_since(Instant::now()).as_millis() as u32;
-            let delay=if state.drag.is_some(){delay.min(16)}else{delay};
+            let delay=if state.moving(){delay.min(frame_due.saturating_duration_since(Instant::now()).as_millis() as u32)}else{delay};
             let ret=MsgWaitForMultipleObjectsEx(1,&parent,delay+1,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
             if ret==WAIT_OBJECT_0 || ret==WAIT_FAILED{break;}
             let mut msg=std::mem::zeroed();
@@ -178,6 +209,7 @@ fn main(){
                 if msg.message==WM_HOTKEY{if msg.wParam==9{state.toggle();}else{state.key(msg.wParam);}next=Some(Instant::now());}
                 else{TranslateMessage(&msg);DispatchMessageW(&msg);}
             }
+            state.arrive.extend(RESTORED.with(|v|v.take()));
             for (h,start) in DRAG.with(|v|v.take()){if start{state.begin(h);}else{state.end();}}
             let current=GetForegroundWindow();
             let mut dirty=DIRTY.with(|v|v.take());

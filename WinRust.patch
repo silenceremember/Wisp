@@ -417,7 +417,7 @@ diff --git a/src/cursor.rs b/src/cursor.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/cursor.rs
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,145 @@
 +//! All 17 Windows roles, including the two animated cursors.
 +use super::*;
 +use winrust_common::reg;
@@ -465,11 +465,109 @@ new file mode 100644
 +    }
 +    Ok(())
 +}
++// Wisp's Mocha set already has the correct XOR masks and hotspots. Change only authored pixels.
++#[derive(Clone,Copy,PartialEq,Eq)]
++pub struct Theme{pub colors:[u32;3],pub reverse:bool}
++const DEFAULT:Theme=Theme{colors:[0x443231,0xf7a6cb,0xf7a6cb],reverse:true};
++const BASE:[u32;8]=[8,0xf7a6cb,0xf7a6cb,0xf7a6cb,0x443231,0xf7a6cb,0xf7a6cb,1];
++static CHOICE:Mutex<[u32;8]>=Mutex::new(BASE);
++static SAVED:Mutex<Option<[u32;8]>>=Mutex::new(None);
++static SYSTEM:std::sync::atomic::AtomicU32=std::sync::atomic::AtomicU32::new(0xf7a6cb);
++pub fn system()->u32{SYSTEM.load(Relaxed)}
++pub fn sample(){
++    if let Some(c)=reg::get_dword(r"HKCU\Software\Microsoft\Windows\DWM","AccentColor"){SYSTEM.store(c&0xffffff,Relaxed);}
++}
++pub fn manual(i:usize)->bool{CHOICE.lock().unwrap()[0]&(1<<i)!=0}
++pub fn inherit(i:usize){CHOICE.lock().unwrap()[0]&=!(1<<i);}
++pub fn color(i:usize)->u32{
++    let a=*CHOICE.lock().unwrap();
++    if a[0]&(1<<i)==0{system()}else{a[i+1]}
++}
++pub fn accent()->u32{color(2)}
++pub fn options()->Theme{Theme{colors:[color(3),color(4),color(5)],reverse:CHOICE.lock().unwrap()[7]!=0}}
++pub fn init(){
++    sample();
++    let Ok(s)=fs::read_to_string(home().join("appearance.ini"))else{return;};
++    let v=s.split_whitespace().filter_map(|x|x.parse::<u32>().ok()).collect::<Vec<_>>();
++    if v.len()==8&&v[1..7].iter().all(|&v|v<=0xffffff)&&v[7]<2{
++        let t:[u32;8]=v.try_into().unwrap();
++        *SAVED.lock().unwrap()=Some(t);*CHOICE.lock().unwrap()=t;
++    }
++}
++pub fn pending()->bool{*SAVED.lock().unwrap()!=Some(*CHOICE.lock().unwrap())}
++pub fn persist()->Result<(),String>{
++    let t=*CHOICE.lock().unwrap();
++    fs::create_dir_all(home()).map_err(|e|e.to_string())?;
++    let path=home().join("appearance.ini");
++    let tmp=path.with_extension(format!("{}.new",std::process::id()));
++    fs::write(&tmp,t.map(|x|x.to_string()).join(" ")).and_then(|_|fs::rename(tmp,path)).map_err(|e|e.to_string())?;
++    *SAVED.lock().unwrap()=Some(t);Ok(())
++}
++pub fn recolor()->Result<(),String>{
++    init();
++    if !installed("wisp") || pending(){return Ok(());}
++    if reg::get_text(KEY,"").is_some_and(|n|n==TITLE||n=="Wisp")&&stale("wisp"){
++        add_files("wisp")?;
++    }
++    Ok(())
++}
++
++#[repr(C)]
++struct Choose{size:u32,owner:HWND,instance:HWND,color:u32,custom:*mut u32,flags:u32,data:isize,hook:usize,template:*const u16}
++#[link(name="comdlg32")]
++unsafe extern "system"{fn ChooseColorW(p:*mut Choose)->i32;}
++pub unsafe fn adjust(h:HWND,i:usize)->bool{
++    let mut t=*CHOICE.lock().unwrap();
++    if i==6 {t[7]^=1;} else {
++        let mut pal=[0xf7a6cb,0x443231,0xfab489,0xd5e294,0xb3a6f3,0x87b4fa,0xf4c7f5,0xa1e2a6,0xfebe89,0xffccba,0xe0d4f5,0xf4c7f5,0xf4f4fa,0x252518,0x342e27,0x878787];
++        pal[13..].copy_from_slice(&options().colors);
++        let mut d=Choose{size:size_of::<Choose>()as u32,owner:h,color:color(i),custom:pal.as_mut_ptr(),flags:3,..zeroed()};
++        if ChooseColorW(&mut d)==0{return false;}
++        t[0]|=1<<i;t[i+1]=d.color&0xffffff;
++    }
++    *CHOICE.lock().unwrap()=t;true
++}
++pub fn render(raw:&[u8])->Vec<u8>{
++    let t=options();
++    let mut data=raw.to_vec();
++    let ani=raw.starts_with(b"RIFF");
++    // Both authored 60-frame ANIs use uniform delays and sequential icon chunks.
++    let (first,stride,n)=if ani{(76,4294,60)}else{(0,raw.len(),1)};
++    if ani && (raw.len()!=68+stride*n || !raw[68..].chunks_exact(stride).all(|v|v.starts_with(b"icon"))){return data;}
++    let bits=data[first+36];
++    if bits!=24&&bits!=32{return data;}
++    let step=usize::from(bits/8);
++    let mut fixed=[false;1024];
++    if ani {
++        for (i,v) in fixed.iter_mut().enumerate(){
++            let j=first+62+i*4;
++            *v=(1..n).all(|k|raw[j..j+4]==raw[j+k*stride..j+k*stride+4]);
++        }
++    }
++    for k in 0..n{
++        for i in 0..1024{
++            let j=first+stride*k+62+i*step;
++            if step==4&&data[j+3]==0{continue;}
++            let src=u32::from_be_bytes([0,data[j],data[j+1],data[j+2]]);
++            let slot=if src==DEFAULT.colors[0]{0}else if src==DEFAULT.colors[1]{if ani&&!fixed[i]{2}else{1}}else{continue;};
++            data[j..j+3].copy_from_slice(&t.colors[slot].to_be_bytes()[1..]);
++        }
++    }
++    if ani && t.reverse{
++        // Keep frame zero and the loop seam in place.
++        for k in 1..n/2{
++            let (left,right)=data.split_at_mut(68+(n-k)*stride);
++            left[68+k*stride..68+(k+1)*stride].swap_with_slice(&mut right[..stride]);
++        }
++    }
++    data
++}
++
 diff --git a/src/hybrid.rs b/src/hybrid.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/hybrid.rs
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,175 @@
 +//! Embedded components for one interactive Windows user.
 +use super::*;
 +use winrust_common::reg;
@@ -517,7 +615,9 @@ new file mode 100644
 +fn matches_file(p:&Path,b:&[u8])->bool {
 +    p.metadata().is_ok_and(|m|m.len()==b.len() as u64) && fs::read(p).is_ok_and(|v|v==b)
 +}
-+pub fn stale(n:&str)->bool {(n=="wisp"&&!cursor::current())||(n=="rust-explorer-app"&&!session_update::routed())||files(n).iter().any(|f|!matches_file(&bin().join(f),bytes(f)))}
++pub fn stale(n:&str)->bool {
++    if n=="wisp"{return cursor::pending()||cursor::FILES.iter().any(|f|!matches_file(&bin().join(f),&cursor::render(bytes(f))));}
++    (n=="rust-explorer-app"&&!session_update::routed())||files(n).iter().any(|f|!matches_file(&bin().join(f),bytes(f)))}
 +fn put(path:&Path,b:&[u8])->Result<(),String> {
 +    if matches_file(path,b) {return Ok(());}
 +    let tmp=path.with_extension(format!("{}.new",std::process::id()));
@@ -542,6 +642,7 @@ new file mode 100644
 +    let root=bin();
 +    fs::create_dir_all(&root).map_err(|e|e.to_string())?;
 +    unpack(&root,LICENSES)?;
++    if !installed("wisp"){cursor::persist()?;}
 +    let exe=env::current_exe().map_err(|e|e.to_string())?;
 +    let local=root.join("WinRust.exe");
 +    if exe!=local {
@@ -561,8 +662,12 @@ new file mode 100644
 +pub fn add_files(n:&str)->Result<(),String> {
 +    let dir=bin();
 +    let prior=if n=="cute-borders" {session_update::local("cute-borders.exe")}else{None};
++    if n=="wisp"{
++        for f in cursor::FILES{put(&dir.join(f),&cursor::render(bytes(f)))?;}
++        cursor::activate()?;
++        return cursor::persist();
++    }
 +    unpack(&dir,files(n))?;
-+    if n=="wisp"{return cursor::activate();}
 +    if n=="rust-explorer-app"{session_update::folders(true)?;}
 +    if n=="cute-borders"{session_update::refresh_layout(prior)?;}
 +    if n==RUST_EXPLORER {
@@ -589,7 +694,7 @@ new file mode 100644
 +    Ok(())
 +}
 +pub fn save_sources(hwnd:HWND){
-+    let p=env::current_exe().unwrap().with_file_name("WinRustSmooth-0.6.zip");
++    let p=env::current_exe().unwrap().with_file_name("WinRustSmooth-0.7.zip");
 +    let msg=if p.exists() && !matches_file(&p,bytes("Sources.zip")) {"Файл с таким именем уже существует.".into()}
 +        else {put(&p,bytes("Sources.zip")).map(|_|p.display().to_string()).unwrap_or_else(|e|e)};
 +    unsafe{MessageBoxW(hwnd,wide(&msg).as_ptr(),wide("WinRustSmooth").as_ptr(),MB_OK);}
@@ -599,6 +704,18 @@ new file mode 100644
 +    fs::create_dir(&d).map_err(|e|e.to_string())?;
 +    let result=(||{
 +        unpack(&d,LICENSES)?;
++        for f in cursor::FILES{
++            let original=bytes(f);
++            let out=cursor::render(original);
++            if original.len()!=out.len(){return Err("Invalid cursor size".into());}
++            if f.ends_with(".ani"){
++                if out.len()!=257708 {return Err("Unexpected animation length".into());}
++                for i in 0..60{
++                    let a=68+i*4294;let b=68+(60-i)%60*4294;
++                    if out[a..a+4294]!=original[b..b+4294]{return Err(format!("Invalid spin {f} {i}"));}
++                }
++            }else if out!=original{return Err(format!("Default shape changed for {f}"));}
++        }
 +        for p in PLUGINS {unpack(&d,files(p.name))?;}
 +        if !PAYLOAD.iter().all(|(f,b)|matches_file(&d.join(f),b)){return Err("Unmapped files".into());}
 +        doctor(&d)
@@ -609,6 +726,7 @@ new file mode 100644
 +}
 +pub fn command(args:&[String])->i32{
 +    match args[0].as_str(){
++        "--recolor"=>if cursor::recolor().is_ok(){0}else{1},
 +        "--index"=>index_session::serve(args.get(1).and_then(|s|s.parse().ok()).unwrap_or(0)),
 +        "--sources"=>{save_sources(null_mut());0}
 +        "--verify"=>if verify().is_ok(){0}else{1},
@@ -996,7 +1114,7 @@ diff --git a/src/main.rs b/src/main.rs
      }
  }
  // Initialized when the window opens. Refreshing installed state preserves the user's checkbox choices.
-@@ -255,28 +210,7 @@
+@@ -255,28 +210,8 @@
  
  fn main() {
      let args: Vec<String> = winrust_common::launch::args().skip(1).collect();
@@ -1023,16 +1141,23 @@ diff --git a/src/main.rs b/src/main.rs
 -        std::process::exit(cli(&args));
 -    }
 +    if !args.is_empty() { std::process::exit(hybrid::command(&args)); }
++    cursor::init();
      refresh();
      reset_selection();
      unsafe {
-@@ -291,15 +225,9 @@
-         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+@@ -288,18 +223,16 @@
+         let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: cls.as_ptr(), ..zeroed() };
+         RegisterClassW(&wc);
+         let s = ui::scale();
+-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
++        let style = WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX;
          let mut r = RECT { left: 0, top: 0, right: (WIN_W * s) as i32, bottom: (WIN_H * s) as i32 };
          AdjustWindowRect(&mut r, style, 0);
 -        let title = wide("WinRust");
-+        let title = wide("WinRustSmooth  ·  0.6");
-         let hwnd = CreateWindowExW(0, cls.as_ptr(), title.as_ptr(), style | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, null_mut(), null_mut(), hi, null());
+-        let hwnd = CreateWindowExW(0, cls.as_ptr(), title.as_ptr(), style | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, null_mut(), null_mut(), hi, null());
++        let title = wide("WinRustSmooth");
++        let hwnd = CreateWindowExW(WS_EX_APPWINDOW, cls.as_ptr(), title.as_ptr(), style | WS_VISIBLE,
++            (GetSystemMetrics(SM_CXSCREEN)-r.right+r.left)/2,(GetSystemMetrics(SM_CYSCREEN)-r.bottom+r.top)/2, r.right - r.left, r.bottom - r.top, null_mut(), null_mut(), hi, null());
          winrust_common::icons::apply(hwnd, 1);
 -        let h = hwnd as isize;
 -        thread::spawn(move || {
@@ -1040,6 +1165,9 @@ diff --git a/src/main.rs b/src/main.rs
 -                InvalidateRect(h as HWND, null(), 0);
 -            }
 -        });
++        DwmSetWindowAttribute(hwnd,33,&2i32 as *const i32 as *const _,4);
++        DwmSetWindowAttribute(hwnd,34,&0xFFFFFFFEu32 as *const u32 as *const _,4);
++        ui::motion::start(hwnd);
          DwmSetWindowAttribute(hwnd, 20, &1i32 as *const i32 as *const _, 4); // dark title bar
          DwmSetWindowAttribute(hwnd, 35, &ui::HEAD as *const u32 as *const _, 4); // caption colour = the header's (Win11; ignored on Win10)
          let mut m: MSG = zeroed();
@@ -1258,12 +1386,13 @@ diff --git a/src/ui/actions.rs b/src/ui/actions.rs
  /// The job ended (WM_DONE): the done page.
  pub(crate) unsafe fn finished(hwnd: HWND) {
      KillTimer(hwnd, 1);
-@@ -74,15 +58,19 @@
+@@ -74,15 +58,20 @@
  }
  
  pub(crate) fn apply_steps(h: isize, steps: Vec<(usize, bool)>, update: bool) -> Result<String, String> {
 +    if steps.iter().any(|(_,on)| *on) {
 +        prepare()?;
++        cursor::persist()?;
 +        if let Ok(exe)=env::current_exe(){let _=Command::new(exe).arg("--fetch").creation_flags(0x08000000).spawn();}
 +    }
      *STEPS.lock().unwrap() = steps.clone();
@@ -1280,7 +1409,7 @@ diff --git a/src/ui/actions.rs b/src/ui/actions.rs
                  if install { added.push(PLUGINS[i].title.get()) } else { removed.push(PLUGINS[i].title.get()) }
                  RESULTS.lock().unwrap().push((i, install, None));
              }
-@@ -105,8 +93,14 @@
+@@ -105,8 +94,14 @@
      if !failed.is_empty() {
          return Err(format!("{}.{}", failed.join("; "), if done.is_empty() { String::new() } else { format!(" {done}.") }));
      }
@@ -1297,7 +1426,7 @@ diff --git a/src/ui/actions.rs b/src/ui/actions.rs
  }
  
  /// A purge that has run stays on: unticking it would only delete purge.exe, the apps do not come back.
-@@ -128,7 +122,11 @@
+@@ -128,7 +123,11 @@
          return;
      }
      match d.act {
@@ -1344,7 +1473,13 @@ diff --git a/src/ui/art.rs b/src/ui/art.rs
 diff --git a/src/ui/boxes.rs b/src/ui/boxes.rs
 --- a/src/ui/boxes.rs
 +++ b/src/ui/boxes.rs
-@@ -48,25 +48,7 @@
+@@ -43,30 +43,12 @@
+ 
+ /// "New version v0.6.0" after the version.
+ pub(crate) fn update_box() -> Box4 {
+-    [PAD + 130.0, UP_T, lang_box()[0] - 10.0, UP_T + LINK_H]
++    [PAD, UP_T, lang_box()[0] - 10.0, UP_T + LINK_H]
+ }
  
  thread_local! { pub(crate) static SHOW_DEFAULT: Cell<Option<bool>> = const { Cell::new(None) }; } // computed once per job
  
@@ -1424,7 +1559,7 @@ diff --git a/src/ui/desk.rs b/src/ui/desk.rs
          (0, a) => (tf!("Установить ({a})", "Install ({a})", ja: "インストール ({a})", pt: "Instalar ({a})", zh: "安装（{a}）", es: "Instalar ({a})", de: "Installieren ({a})", fr: "Installer ({a})", tr: "Yükle ({a})", tw: "安裝（{a}）", uk: "Установити ({a})"), 0),
          (r, 0) => (tf!("Удалить ({r})", "Remove ({r})", ja: "削除 ({r})", pt: "Remover ({r})", zh: "移除（{r}）", es: "Quitar ({r})", de: "Entfernen ({r})", fr: "Supprimer ({r})", tr: "Kaldır ({r})", tw: "移除（{r}）", uk: "Видалити ({r})"), 2),
          (r, a) => (tf!("Применить +{a} −{r}", "Apply +{a} −{r}", ja: "適用 +{a} −{r}", pt: "Aplicar +{a} −{r}", zh: "应用 +{a} −{r}", es: "Aplicar +{a} −{r}", de: "Anwenden +{a} −{r}", fr: "Appliquer +{a} −{r}", tr: "Uygula +{a} -{r}", tw: "套用 +{a} −{r}", uk: "Застосувати +{a} −{r}"), 0),
-@@ -118,165 +118,205 @@
+@@ -118,165 +118,216 @@
      }
  }
  
@@ -1544,13 +1679,13 @@ diff --git a/src/ui/desk.rs b/src/ui/desk.rs
 +    ui.gradient([0.,0.,DESK_W,WIN_H],rgb(31,30,50),rgb(16,17,29));
 +    let white=rgb(255,255,255);
 +    let muted=rgb(163,164,191);
-+    let lilac=rgb(203,175,255);
++    let lilac=cursor::accent();
 +    let blue=rgb(146,200,252);
 +    let mint=rgb(147,226,215);
 +    let peach=rgb(250,187,166);
 +    let rose=rgb(245,175,207);
 +    let enabled=|name:&str|rows().find(|&i|PLUGINS[i].name==name).is_some_and(|i|
-+        if s.page!=0 || s.upd {INSTALLED[i].load(Relaxed)||(s.upd&&s.look(i).on)} else {s.look(i).on});
++        if s.page!=0 {INSTALLED[i].load(Relaxed)}else if s.upd{INSTALLED[i].load(Relaxed)||s.look(i).on} else {s.look(i).on});
 +    for (x,y,r,col) in [(0.,100.,460.,rgb(115,85,181)),(300.,420.,370.,rgb(44,88,138)),(942.,0.,410.,rgb(72,58,124))]{
 +        for k in (1..=28).rev(){let d=r*(k as f32/28.).sqrt();ui.shape([x-d,y-d,x+d,y+d],d,argb(col,4));}
 +    }
@@ -1563,12 +1698,10 @@ diff --git a/src/ui/desk.rs b/src/ui/desk.rs
 +        ui.shape(b,5.,argb(c,246));
 +    }
 +    ui.text("WinRustSmooth",[82.,16.,316.,68.],27.,650,TEXT,left);
-+    ui.shape([306.,30.,360.,55.],12.5,argb(lilac,30));
-+    ui.text("v0.6",[306.,30.,360.,55.],13.,600,rgb(218,209,255),mid);
-+    let count=if s.upd{picked().len()}else if s.page==0{rows().filter(|&i|s.look(i).on).count()}else{rows().filter(|&i|INSTALLED[i].load(Relaxed)).count()};
-+    let label=if s.upd{t!("К обновлению","Selected updates")}else if s.page==0{t!("Выбрано","Selected")}else{t!("Установлено","Installed")};
-+    ui.text(label,[546.,22.,842.,63.],14.,400,rgb(191,188,211),DT_RIGHT|DT_SINGLELINE|DT_VCENTER);
-+    ui.text(&format!("{count} / {}",if s.upd{updatable().filter(|&i|STALE[i].load(Relaxed)).count()}else{rows().count()}),[850.,22.,947.,63.],21.,600,TEXT,mid);
++    let updating=s.upd&&s.page==0;
++    let count=if updating{picked().len()}else if s.page==0{rows().filter(|&i|s.look(i).on).count()}else{rows().filter(|&i|INSTALLED[i].load(Relaxed)).count()};
++    let label=if updating{t!("К обновлению","Updates")}else if s.page==0{t!("Выбрано","Selected")}else{t!("Установлено","Installed")};
++    motion::header(ui,hover,count,if updating{updatable().filter(|&i|STALE[i].load(Relaxed)).count()}else{rows().count()},label);
 +    pane([25.,84.,349.,581.],25.,191);
 +    // Iridescent waves, built entirely from vector strokes.
 +    ui.shape([38.,97.,336.,327.],16.,argb(rgb(43,45,82),255));
@@ -1580,19 +1713,21 @@ diff --git a/src/ui/desk.rs b/src/ui/desk.rs
 +        let points:Vec<_>=(0..=64).map(|j|{
 +            let f=j as f32/64.;
 +            let amp=(std::f32::consts::PI*p).sin();
-+            let y=112.+200.*p+amp*(38.*(f*4.9+p*3.3).sin()+16.*(f*7.9-p*3.7).cos());
++            let y=112.+200.*p+amp*(38.*(f*4.9+p*3.3+1.65*(1.-motion::reveal(2))).sin()+16.*(f*7.9-p*3.7).cos());
 +            (40.+294.*f,y)
 +        }).collect();
 +        ui.polyline(&points,5.5,argb(c,240));
 +    }
-+    let tile=|b:Box4,active:bool|{
++    let tile=|mut b:Box4,active:bool|{
++        let t=motion::reveal(if active{0}else if b[1]<170.{1}else{2});
++        b[1]+=13.*(1.-t);b[3]+=13.*(1.-t);
 +        let [x,y,r,bottom]=b;
 +        ui.shape([x,y+4.,r,bottom+4.],11.,argb(rgb(22,23,47),78));
 +        if enabled("cute-borders")&&active{
-+            ui.shape([x-2.,y-2.,r+2.,bottom+2.],12.,argb(rgb(236,224,255),130));
++            ui.shape([x-0.7,y-0.7,r+0.7,bottom+0.7],10.7,argb(cursor::color(1),210));
 +        }
 +        pane(b,10.,if active{189}else{152});
-+        for j in 0..3{let u=x+10.+7.*j as f32;ui.shape([u,y+9.,u+3.5,y+12.5],2.,argb(white,136));}
++        ui.shape([x+10.,y+8.,x+39.,y+12.],2.,argb(white,112));
 +        if active{
 +            ui.shape([x+8.,y+21.,x+34.,bottom-8.],5.,argb(white,19));
 +            for j in 0..4{let v=y+30.+12.*j as f32;ui.shape([x+14.,v,x+27.,v+3.],1.5,argb(lilac,128));}
@@ -1614,15 +1749,18 @@ diff --git a/src/ui/desk.rs b/src/ui/desk.rs
 +        for (i,c) in [blue,lilac,peach,mint].into_iter().enumerate(){
 +            let u=93.+i as f32*14.;ui.shape([u,286.,u+10.,296.],3.,argb(c,230));
 +        }
-+        ui.shape([171.,289.,175.,293.],2.,argb(mint,255));
++        ui.shape([170.,287.,177.,295.],2.,argb(mint,255));
 +        ui.shape([180.,289.,201.,293.],2.,argb(white,170));
-+        ui.text("12:40",[222.,279.,286.,303.],10.,600,TEXT,mid);
++        for i in 0..5{let x=233.+8.*i as f32;let h=[3.,5.,8.,4.,6.][i];ui.shape([x,291.-h,x+4.,291.+h],2.,argb(blue,220));}
 +    }
 +    if enabled("wisp"){
 +        let points=[(183.,221.),(185.,250.),(192.,244.),(198.,255.),(203.,252.),(197.,241.),(206.,239.)];
-+        ui.polygon(&points,argb(lilac,255));
-+        let mut v=points.to_vec();v.push(points[0]);ui.polyline(&v,1.8,argb(white,245));
++        let theme=cursor::options();
++        ui.polygon(&points,argb(theme.colors[0],255));
++        let mut v=points.to_vec();v.push(points[0]);ui.polyline(&v,1.8,argb(theme.colors[1],255));
++        motion::arc(ui,210.,222.,8.5,theme.colors[2],theme.reverse);
 +    }
++    motion::appearance(ui,hover,enabled("wisp")&&s.page==0);
 +    for (x,label) in [(363.,t!("Оболочка","Workspace")),(664.,t!("Приложения","Applications"))]{
 +        pane([x,84.,x+291.,581.],25.,213);
 +        ui.text(label,[x+20.,92.,x+270.,141.],18.,600,TEXT,left);
@@ -1631,25 +1769,27 @@ diff --git a/src/ui/desk.rs b/src/ui/desk.rs
 +        let p=&PLUGINS[i];
 +        let l=s.look(i);
 +        let [x,y,r,b]=part_box(p.name);
++        let rise=if p.name=="wisp"{0.}else{(1.-motion::reveal(((y-140.)/71.)as usize))*11.};
++        let (y,b)=(y+rise,b+rise);
 +        let cy=(b+y)*0.5;
 +        let hot=hover==Some(ID_CHECK+i)&&!l.faded;
 +        let bad=l.word.is_some_and(|w|w.1);
 +        let color=if bad{rose}else if l.faded{muted}else{match p.name{
 +            "rust-explorer"|"wintools"|"smooth"=>blue,"rust-explorer-app"|"wiztree"=>peach,"rust-search"|"rtaskmgr-win32"=>mint,
 +            "rs-wallpaper"|"photoview"=>rose,_=>lilac}};
-+        if hot{ui.shape([x,y,r,b],14.,argb(lilac,32));}
++        if hot{ui.shape([x,y,r,b],14.,argb(lilac,(motion::hover()*39.) as u8));}
 +        if b<555.&&p.name!="wisp"{ui.shape([x+55.,b+1.,r-8.,b+2.],0.5,argb(white,17));}
 +        let text=if l.faded{muted}else{TEXT};
 +        ui.shape([x+7.,cy-18.,x+43.,cy+18.],11.,argb(color,if l.on{36}else{15}));
 +        ui.text_in(p.glyph,[x+7.,cy-18.,x+43.,cy+18.],18.,400,color,mid,face);
 +        let (name,desc)=match p.name{
 +            "smooth"=>("Smooth",t!("Панель задач","Taskbar")),
-+            "rust-explorer-app"=>("Rust Explorer","Win + E"),
-+            "cute-borders"=>("CuteBorders",t!("Стекло и тайлинг","Glass & tiling")),
++            "rust-explorer-app"=>("Rust Explorer",t!("Проводник","File manager")),
++            "cute-borders"=>("CuteBorders",t!("Рамки и тайлинг","Window tiling")),
 +            "rust-explorer"=>("WinRust",t!("Рабочий стол","Desktop")),
-+            "wisp"=>("Wisp Mocha",t!("17 курсоров","17 cursors")),
-+            "rust-settings"=>(p.title.get(),"Win + I"),
-+            "rtaskmgr-win32"=>(p.title.get(),"Ctrl + Shift + Esc"),
++            "wisp"=>("Wisp",t!("Настройка цветов","Cursor colours")),
++            "rust-settings"=>(p.title.get(),t!("Настройки системы","System preferences")),
++            "rtaskmgr-win32"=>(p.title.get(),t!("Процессы","Processes")),
 +            "rust-search"=>(p.title.get(),"NTFS"),
 +            "wiztree"=>(p.title.get(),t!("Папки и размеры","Folder sizes")),
 +            "photoview"=>(p.title.get(),t!("Просмотр снимков","Image viewer")),
@@ -1661,11 +1801,11 @@ diff --git a/src/ui/desk.rs b/src/ui/desk.rs
 +            else if s.page!=0||s.upd||bad{l.word}else{None};
 +        ui.text(name,[x+54.,cy-23.,r-49.,cy+2.],14.5,600,text,left);
 +        ui.text(state.map_or(desc,|v|v.0),[x+54.,cy+1.,r-48.,cy+22.],12.5,400,if state.is_some(){color}else{muted},left);
-+        if s.page==0{switch(ui,[r-44.,cy-10.,r-8.,cy+10.],l.on,l.faded);}
++        if s.page==0{switch(ui,[r-44.,cy-10.,r-8.,cy+10.],l.on,l.faded,i);}
 +        else if l.now{ui.shape([r-32.,cy-5.,r-22.,cy+5.],5.,argb(ACCENT,90+(165.*pulse())as u8));}
 +        else if l.on||bad{ui.text_in(if bad{"\u{E711}"}else{"\u{E73E}"},[r-48.,y,r-6.,b],16.,400,color,mid,face);}
 +    }
-+    ui.shape([48.,405.,326.,406.],0.5,argb(white,22));
++    ui.shape([48.,434.,326.,435.],0.5,argb(white,22));
 +
 +    headline(ui,&s,hover.filter(|&v|v>=ID_CHECK).map(|v|v-ID_CHECK));
 +    footer(ui,&s,hover);
@@ -1751,8 +1891,14 @@ diff --git a/src/ui/desk.rs b/src/ui/desk.rs
 -    ui.text(head, [40.0, SAY_T, DESK_W - 40.0, SAY_T + 30.0], 21.0, 600, TEXT, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 -    ui.text(&sub, [60.0, SAY_T + 32.0, DESK_W - 60.0, BAR_T - 4.0], 13.0, 400, fg, DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
 -}
-+    ui.text(head,[47.,422.,331.,450.],16.,600,TEXT,DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
-+    ui.text(&sub,[47.,459.,328.,567.],13.5,400,fg,DT_LEFT|DT_WORDBREAK|DT_EDITCONTROL|DT_END_ELLIPSIS);
++    ui.text(head,[44.,445.,334.,476.],16.,600,TEXT,DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
++    let hover=HOVER.get();
++    let sub=if s.page==0&&hover==Some(motion::SWATCH){t!("Цвет заливки указателя","Pointer fill colour").to_string()}
++        else if s.page==0&&hover==Some(motion::SWATCH+1){t!("Цвет контура указателя","Pointer outline colour").to_string()}
++        else if s.page==0&&hover==Some(motion::SWATCH+2){t!("Цвет индикатора загрузки","Loading indicator colour").to_string()}
++        else if s.page==0&&hover==Some(motion::REVERSE){t!("Изменить направление обеих анимаций Wisp","Reverse both Wisp animations").to_string()}
++        else{sub};
++    ui.text(&sub,[44.,482.,330.,570.],13.5,400,fg,DT_LEFT|DT_WORDBREAK|DT_EDITCONTROL|DT_END_ELLIPSIS);
 +}
 diff --git a/src/ui/draw.rs b/src/ui/draw.rs
 --- a/src/ui/draw.rs
@@ -1766,7 +1912,42 @@ diff --git a/src/ui/draw.rs b/src/ui/draw.rs
  
  // ---------- drawing ----------
  //
-@@ -98,11 +98,11 @@
+@@ -88,6 +88,34 @@
+         CreateFontW(-self.px(size), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, wide(face).as_ptr())
+     }
+     pub(crate) unsafe fn text_in(&self, s: &str, b: Box4, size: f32, weight: i32, color: u32, flags: u32, face: &str) {
++        use windows_sys::Win32::Graphics::GdiPlus::*;
++        let cleaned;
++        let s=if face=="Segoe UI" {
++            cleaned=s.trim_end_matches(['…','.']).replace(" + ","   ").replace("Win+","Win ").replace("Ctrl+","Ctrl ").replace("Shift+","Shift ").replace("Alt+","Alt ");
++            cleaned.as_str()
++        }else{s};
++        let mut family=null_mut();
++        let mut font=null_mut();
++        let mut fmt=null_mut();
++        let mut brush=null_mut::<GpSolidFill>();
++        let mut done=false;
++        let fontface=if face=="Segoe UI"&&weight>=550&&weight<700{"Segoe UI Semibold"}else{face};
++        GdipSetTextRenderingHint(self.g,TextRenderingHintAntiAlias);
++        if GdipCreateFontFamilyFromName(wide(fontface).as_ptr(),null_mut(),&mut family)==0
++            && GdipCreateFont(family,(size+if size<15.{0.55}else{0.})*self.s,if weight>=700{1}else{0},UnitPixel,&mut font)==0
++            && GdipCreateStringFormat(if flags&DT_SINGLELINE!=0{StringFormatFlagsNoWrap}else{0},0,&mut fmt)==0
++            && GdipCreateSolidFill(argb(color,255),&mut brush)==0 {
++            GdipSetStringFormatAlign(fmt,if flags&DT_CENTER!=0{1}else if flags&DT_RIGHT!=0{2}else{0});
++            GdipSetStringFormatLineAlign(fmt,if flags&DT_VCENTER!=0{1}else{0});
++            GdipSetStringFormatTrimming(fmt,StringTrimmingWord);
++            let rect=RectF{X:b[0]*self.s,Y:b[1]*self.s,Width:(b[2]-b[0])*self.s,Height:(b[3]-b[1])*self.s};
++            done=GdipDrawString(self.g,wide(s).as_ptr(),-1,font,&rect,fmt,brush.cast())==0;
++        }
++        if !brush.is_null(){GdipDeleteBrush(brush.cast());}
++        if !fmt.is_null(){GdipDeleteStringFormat(fmt);}
++        if !font.is_null(){GdipDeleteFont(font);}
++        if !family.is_null(){GdipDeleteFontFamily(family);}
++        if done{return;}
+         let f = self.font(size, weight, face);
+         let of = SelectObject(self.dc, f);
+         SetTextColor(self.dc, color);
+@@ -98,11 +126,11 @@
          DeleteObject(f);
      }
      pub(crate) unsafe fn text(&self, s: &str, b: Box4, size: f32, weight: i32, color: u32, flags: u32) {
@@ -1780,11 +1961,13 @@ diff --git a/src/ui/draw.rs b/src/ui/draw.rs
          let of = SelectObject(self.dc, f);
          let mut r: RECT = zeroed();
          DrawTextW(self.dc, wide(s).as_ptr(), -1, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-@@ -118,18 +118,18 @@
+@@ -117,25 +145,26 @@
+ /// A button: `kind` 0 = primary (accent), 1 = secondary (outlined), 2 = danger (red), 3 = disabled.
  pub(crate) unsafe fn button(ui: &Ui, b: Box4, label: &str, kind: u8, hot: bool) {
      let (fill, line, fg, wt) = match kind {
-         0 => (ACCENT, ACCENT, ON_ACCENT, 700),
+-        0 => (ACCENT, ACCENT, ON_ACCENT, 700),
 -        1 => (rgb(38, 46, 56), rgb(110, 124, 140), TEXT, 600),
++        0 => (cursor::accent(),cursor::accent(),motion::contrast(cursor::accent()),600),
 +        1 => (rgb(44, 42, 66), rgb(75, 71, 99), TEXT, 600),
          2 => (BAD, BAD, rgb(255, 255, 255), 700),
          _ => (rgb(52, 52, 52), rgb(52, 52, 52), lerp(DIM, BG, 0.3), 600),
@@ -1796,13 +1979,24 @@ diff --git a/src/ui/draw.rs b/src/ui/draw.rs
  }
  
  /// The on/off switch of the settings panel.
- pub(crate) unsafe fn switch(ui: &Ui, b: Box4, on: bool, dim: bool) {
+-pub(crate) unsafe fn switch(ui: &Ui, b: Box4, on: bool, dim: bool) {
 -    let track = if on { ACCENT } else { rgb(72, 72, 74) };
-+    let track = if on { ACCENT } else { rgb(78, 77, 99) };
++pub(crate) unsafe fn switch(ui: &Ui, b: Box4, on: bool, dim: bool, i:usize) {
++    let q=motion::switch_pos(i,on);
++    let track=lerp(rgb(78,77,99),cursor::accent(),q);
      let track = if dim { lerp(track, PANEL, 0.5) } else { track };
      let h = b[3] - b[1];
-     ui.round(b, h / 2.0, track, track);
-@@ -143,14 +143,14 @@
+-    ui.round(b, h / 2.0, track, track);
++    ui.round(b, 7., track, track);
+     let k = h - 4.0;
+-    let x = if on { b[2] - 2.0 - k } else { b[0] + 2.0 };
+-    ui.round([x, b[1] + 2.0, x + k, b[3] - 2.0], k / 2.0, rgb(255, 255, 255), rgb(255, 255, 255));
++    let x=b[0]+2.+(b[2]-b[0]-4.-k)*q;
++    ui.round([x, b[1] + 2.0, x + k, b[3] - 2.0], 5., rgb(255, 255, 255), rgb(255, 255, 255));
+ }
+ 
+ /// The colour of a component's picture.
+@@ -143,14 +172,14 @@
      match name {
          "rust-search" => rgb(10, 132, 255),
          "rtaskmgr-win32" => rgb(48, 209, 88),
@@ -1823,7 +2017,27 @@ diff --git a/src/ui/draw.rs b/src/ui/draw.rs
 diff --git a/src/ui/input.rs b/src/ui/input.rs
 --- a/src/ui/input.rs
 +++ b/src/ui/input.rs
-@@ -23,7 +23,7 @@
+@@ -9,6 +9,11 @@
+     GetClientRect(hwnd, &mut rc);
+     let w = rc.right as f32 / s;
+     let inside = |b: Box4| x >= b[0] * s && x <= b[2] * s && y >= b[1] * s && y <= b[3] * s;
++    if motion::PALETTE.get(){return motion::theme_hit(inside);}
++    if !BUSY.load(Relaxed) {
++        if inside([868.,22.,908.,62.]){return Some(motion::MIN);}
++        if inside([917.,22.,957.,62.]){return Some(motion::CLOSE);}
++    }
+     if SETTINGS.get().is_some() {
+         let (_, _, closeb) = settings_boxes(w);
+         return if inside(switch_box(w)) { Some(ID_SWITCH) } else if inside(closeb) { Some(ID_CANCEL) } else { None };
+@@ -20,10 +25,15 @@
+     if BUSY.load(Relaxed) {
+         return None;
+     }
++    if PAGE.get()==0{
++        if inside(motion::THEME_BOX){return Some(motion::THEME);}
++        for i in 0..3{if inside(motion::swatch(i)){return Some(motion::SWATCH+i);}}
++        if inside(motion::DIR){return Some(motion::REVERSE);}
++    }
      if inside(lang_box()) {
          return Some(ID_LANG);
      }
@@ -1832,7 +2046,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
          return Some(ID_UPDATE);
      }
      let n_inst = rows().any(|i| INSTALLED[i].load(Relaxed));
-@@ -39,7 +39,7 @@
+@@ -39,7 +49,7 @@
              if !upd && n_inst && inside(rollback_box()) {
                  return Some(ID_ROLLBACK);
              }
@@ -1841,7 +2055,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
                  return Some(ID_SHORTCUTS);
              }
              if !upd && !n_inst && inside(wide_link_box()) {
-@@ -70,20 +70,6 @@
+@@ -70,20 +80,6 @@
  /// Runs `job` off the UI thread; its Ok/Err text becomes the status line and the done page follows. `which` = plugin
  /// index, n = rollback.
  pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
@@ -1862,7 +2076,55 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
      if id == ID_OK || id == ID_CANCEL {
          return close_dialog(hwnd, id == ID_OK);
      }
-@@ -98,10 +84,10 @@
+@@ -91,17 +87,58 @@
+         return;
+     }
+     let repaint = || InvalidateRect(hwnd, null(), 0);
++    if id==motion::THEME{
++        motion::PALETTE.set(true);
++        motion::kick(hwnd);repaint();return;
++    }
++    if motion::PALETTE.get(){
++        if id==motion::DONE{
++            motion::PALETTE.set(false);
++            if home().join("appearance.ini").is_file()&&cursor::pending(){
++                let result=cursor::persist().and_then(|_|cursor::recolor());
++                if let Err(e)=result{*MSG.lock().unwrap()=(e,false);}
++            }
++        }
++        else if id==motion::SYSTEM{
++            use windows_sys::Win32::UI::Shell::ShellExecuteW;
++            ShellExecuteW(hwnd,wide("open").as_ptr(),wide("ms-settings:colors").as_ptr(),null(),null(),SW_SHOWNORMAL);
++        }else if (motion::TINT..motion::LINK).contains(&id){cursor::adjust(hwnd,id-motion::TINT);}
++        else if (motion::LINK..motion::LINK+6).contains(&id){cursor::inherit(id-motion::LINK);}
++        if let Some(i)=rows().find(|&i|PLUGINS[i].name=="wisp"){
++            if INSTALLED[i].load(Relaxed){
++                let stale=hybrid::stale("wisp");
++                STALE[i].store(stale,Relaxed);PICK[i].store(stale,Relaxed);
++            }
++        }
++        motion::kick(hwnd);repaint();return;
++    }
++    if id>=ID_CHECK{motion::change(hwnd,id-ID_CHECK);}
+     match (PAGE.get(), id) {
++        (_,motion::MIN)=>{ShowWindow(hwnd,SW_MINIMIZE);}
++        (_,motion::CLOSE)=>{PostMessageW(hwnd,WM_CLOSE,0,0);}
++        (0,motion::SWATCH..=motion::REVERSE)=>{
++            if cursor::adjust(hwnd,id-motion::SWATCH+3){
++                if installed("wisp")&&home().join("appearance.ini").is_file(){
++                    if let Err(e)=cursor::persist().and_then(|_|cursor::recolor()){*MSG.lock().unwrap()=(e,false);}
++                }
++                let i=rows().find(|&i|PLUGINS[i].name=="wisp").unwrap();
++                SELECTED[i].store(true,Relaxed);
++                STALE[i].store(hybrid::stale("wisp"),Relaxed);
++                PICK[i].store(true,Relaxed);
++                motion::kick(hwnd);
++                repaint();
++            }
++        }
+         (_, ID_LANG) => {
+             open_lang_list(hwnd);
+             HOVER.set(None);
              repaint();
          }
          (_, ID_UPDATE) => {
@@ -1875,7 +2137,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
          }
          (0, ID_UPD_PAGE) => {
              open_update_page();
-@@ -112,16 +98,11 @@
+@@ -112,16 +149,11 @@
              repaint();
          }
          (0, ID_TRY) => {
@@ -1895,7 +2157,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
              ok: t!("Удалить всё", "Remove all", ja: "すべて削除", pt: "Remover tudo", zh: "全部移除", es: "Quitar todo", de: "Alles entfernen", fr: "Tout supprimer", tr: "Hepsini kaldır", tw: "全部移除", uk: "Видалити все").into(),
              danger: true,
              act: Act::Rollback,
-@@ -146,7 +127,7 @@
+@@ -146,7 +178,7 @@
          (0, ID_MAIN) if UPD_ONLY.get() => {
              ask(hwnd, Dialog {
                  title: t!("Обновить выбранные?", "Update the selected?", ja: "選択したものを更新しますか?", pt: "Atualizar os selecionados?", zh: "更新所选项目？", es: "¿Actualizar lo seleccionado?", tw: "要更新所選項目嗎？", uk: "Оновити вибрані?").into(),
@@ -1904,7 +2166,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
                  ok: t!("Обновить", "Update", ja: "更新", pt: "Atualizar", zh: "更新", es: "Actualizar", tw: "更新", uk: "Оновити").into(),
                  danger: false,
                  act: Act::UpdatePicked,
-@@ -163,15 +144,12 @@
+@@ -163,15 +195,12 @@
                      SELECTED[o].store(v, Relaxed);
                  }
                  DRAGGED.set(memory);
@@ -1921,7 +2183,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
              let mut text = String::new();
              if !add.is_empty() {
                  text.push_str(&tf!("Будет установлено: {}.", "To be installed: {}.", ja: "インストールされるもの: {}。", pt: "Serão instalados: {}.", zh: "将安装：{}。", es: "Se instalará: {}.", de: "Wird installiert: {}.", fr: "À installer : {}.", tr: "Yüklenecek: {}.", tw: "將安裝：{}。", uk: "Буде встановлено: {}.", names(&add)));
-@@ -180,24 +158,15 @@
+@@ -180,24 +209,15 @@
                  if !text.is_empty() {
                      text.push('\n');
                  }
@@ -1949,19 +2211,52 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
                  (t!("Удалить выбранное?", "Remove the selected?", ja: "選択したものを削除しますか?", pt: "Remover os selecionados?", zh: "移除所选项目？", es: "¿Quitar lo seleccionado?", de: "Auswahl entfernen?", fr: "Supprimer les éléments sélectionnés ?", tr: "Seçilenler kaldırılsın mı?", tw: "要移除選取的項目嗎？", uk: "Видалити вибране?"), t!("Удалить", "Remove", ja: "削除", pt: "Remover", zh: "移除", es: "Quitar", de: "Entfernen", fr: "Supprimer", tr: "Kaldır", tw: "移除", uk: "Видалити"), true)
              } else if rm.is_empty() {
                  (t!("Установить выбранное?", "Install the selected?", ja: "選択したものをインストールしますか?", pt: "Instalar os selecionados?", zh: "安装所选项目？", es: "¿Instalar lo seleccionado?", de: "Auswahl installieren?", fr: "Installer les éléments sélectionnés ?", tr: "Seçilenler yüklensin mi?", tw: "要安裝選取的項目嗎？", uk: "Установити вибране?"), t!("Установить", "Install", ja: "インストール", pt: "Instalar", zh: "安装", es: "Instalar", de: "Installieren", fr: "Installer", tr: "Yükle", tw: "安裝", ko: "설치", uk: "Установити"), false)
-@@ -205,12 +174,6 @@
-                 (t!("Применить изменения?", "Apply the changes?", ja: "変更を適用しますか?", pt: "Aplicar as alterações?", zh: "应用更改？", es: "¿Aplicar los cambios?", de: "Änderungen anwenden?", fr: "Appliquer les modifications ?", tr: "Değişiklikler uygulansın mı?", tw: "要套用變更嗎？", uk: "Застосувати зміни?"), t!("Применить", "Apply", ja: "適用", pt: "Aplicar", zh: "应用", es: "Aplicar", de: "Anwenden", fr: "Appliquer", tr: "Uygula", tw: "套用", uk: "Застосувати"), false)
+@@ -206,12 +226,6 @@
              };
              ask(hwnd, Dialog { title: title.into(), text, ok: ok.into(), danger, act: Act::InstallAll });
--        }
+         }
 -        (3, ID_DEFAULT_APPS) => {
 -            // the installer runs elevated: explorer.exe opens Settings as the desktop user; one click there sets the default
 -            // RegisteredApplications keeps the English name in every UI language
 -            let uri = winrust_common::settings::default_apps_uri("WinRust Notepad");
 -            let _ = Command::new(winrust_common::launch::system_program("explorer.exe")).arg(uri).spawn();
-         }
+-        }
          (3, ID_BACK) => {
              reset_selection();
+             MSG.lock().unwrap().0.clear();
+@@ -228,12 +242,23 @@
+ 
+ pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+     match msg {
++        WM_KEYDOWN if motion::PALETTE.get()&&wp as u16==VK_ESCAPE=>{motion::PALETTE.set(false);InvalidateRect(hwnd,null(),0);}
++        WM_SETTINGCHANGE|WM_DWMCOLORIZATIONCOLORCHANGED=>{cursor::sample();InvalidateRect(hwnd,null(),0);}
++        WM_NCHITTEST=>{
++            let mut pt=POINT{x:(lp&65535) as i16 as i32,y:((lp>>16)&65535) as i16 as i32};
++            ScreenToClient(hwnd,&mut pt);
++            if (pt.y as f32)<80.*scale() && (pt.x as f32)<857.*scale() && !(pt.x as f32>=394.*scale() && pt.x as f32<=557.*scale()){return HTCAPTION as isize;}
++            return HTCLIENT as isize;
++        }
++        WM_NCLBUTTONDBLCLK=>return 0,
++        WM_TIMER if wp==7=>motion::tick(hwnd),
+         WM_PAINT => paint(hwnd),
+         WM_ERASEBKGND => return 1,
+         WM_MOUSEMOVE => {
+             let h = hit(hwnd, lp);
+             if h != HOVER.get() {
+                 HOVER.set(h);
++                motion::enter(hwnd);
+                 InvalidateRect(hwnd, null(), 0);
+             }
+             let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+@@ -263,7 +288,7 @@
+             _ => {}
+         },
+         WM_LANG_DONE => lang_changed(hwnd, wp != 0),
+-        WM_DONE => finished(hwnd),
++        WM_DONE => {finished(hwnd);motion::kick(hwnd);},
+         WM_TIMER if wp == 1 => {
+             InvalidateRect(hwnd, null(), 0); // the progress page's animation
+         }
 diff --git a/src/ui/layout.rs b/src/ui/layout.rs
 --- a/src/ui/layout.rs
 +++ b/src/ui/layout.rs
@@ -1998,7 +2293,7 @@ diff --git a/src/ui/layout.rs b/src/ui/layout.rs
 -    Some([l, t, l + w, t + h])
 +    let index=["rust-explorer","smooth","rust-explorer-app","cute-borders","rust-search","rust-settings",
 +        "rtaskmgr-win32","rust-shortcuts","wintools","photoview","wiztree","rs-wallpaper"].iter().position(|n|*n==name);
-+    if name=="wisp"{return Some([39.,333.,335.,398.]);}
++    if name=="wisp"{return Some([39.,324.,335.,382.]);}
 +    let index=index?;
 +    let x=373.0+301.0*(index/6) as f32;
 +    let y=143.0+71.0*(index%6) as f32;
@@ -2028,23 +2323,180 @@ diff --git a/src/ui/layout.rs b/src/ui/layout.rs
 diff --git a/src/ui/mod.rs b/src/ui/mod.rs
 --- a/src/ui/mod.rs
 +++ b/src/ui/mod.rs
-@@ -1,5 +1,4 @@
+@@ -1,5 +1,5 @@
  mod actions;
 -mod art;
++pub(crate) mod motion;
  mod boxes;
  mod desk;
  mod draw;
-@@ -19,6 +18,5 @@
+@@ -19,6 +19,5 @@
  pub(crate) use draw::ACCENT;
  pub(crate) use paint::paint;
  use crate::*;
 -use art::*;
  use desk::*;
  use layout::*;
+diff --git a/src/ui/motion.rs b/src/ui/motion.rs
+new file mode 100644
+--- /dev/null
++++ b/src/ui/motion.rs
+@@ -0,0 +1,143 @@
++//! Finite transitions. No per-frame timer after settling.
++use super::*;
++use std::time::Instant;
++pub const MIN:usize=21;
++pub const CLOSE:usize=22;
++pub const SWATCH:usize=24;
++pub const REVERSE:usize=27;
++thread_local! {
++    static OPEN:Instant=Instant::now();
++    static TICK:Cell<Option<Instant>>=const{Cell::new(None)};
++    static CHANGED:Cell<Option<(usize,Instant)>>=const{Cell::new(None)};
++    static ENTER:Cell<Option<Instant>>=const{Cell::new(None)};
++    static ANIMATE:Cell<bool>=const{Cell::new(true)};
++    static CLOCK:Cell<Option<Instant>>=const{Cell::new(None)};
++}
++pub unsafe fn start(h:HWND){
++    let mut on=1i32;
++    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,(&mut on as *mut i32).cast(),0);
++    ANIMATE.set(on!=0);
++    OPEN.with(|_|());
++    kick(h);
++}
++pub unsafe fn kick(h:HWND){
++    if !ANIMATE.get(){return;}
++    TICK.set(Some(Instant::now()));
++    SetTimer(h,7,16,None);
++}
++pub unsafe fn enter(h:HWND){ENTER.set(Some(Instant::now()));kick(h);}
++pub unsafe fn change(h:HWND,i:usize){CHANGED.set(Some((i,Instant::now())));kick(h);}
++pub unsafe fn tick(h:HWND){
++    if TICK.get().is_none_or(|t|t.elapsed().as_millis()>=940){KillTimer(h,7);TICK.set(None);}
++    InvalidateRect(h,null(),0);
++}
++pub fn frame(){CLOCK.set(Some(Instant::now()));}
++fn age(t:Instant)->f32{CLOCK.get().unwrap_or_else(Instant::now).saturating_duration_since(t).as_secs_f32()}
++fn ease(t:f32)->f32{1.-(1.-t.clamp(0.,1.)).powi(3)}
++pub fn reveal(index:usize)->f32{
++    if !ANIMATE.get(){return 1.;}
++    OPEN.with(|&t|ease((age(t)-index as f32*0.065)/0.54))
++}
++pub fn switch_pos(i:usize,on:bool)->f32{
++    let p=CHANGED.get().filter(|(v,_)|*v==i&&ANIMATE.get()).map(|(_,t)|ease(age(t)/0.24)).unwrap_or(1.);
++    if on{p}else{1.-p}
++}
++pub fn hover()->f32{ENTER.get().filter(|_|ANIMATE.get()).map(|t|ease(age(t)/0.18)).unwrap_or(1.)}
++pub fn spin()->f32{
++    if !ANIMATE.get(){return 0.;}
++    TICK.get().map(|t|ease(age(t)/0.92)*std::f32::consts::TAU).unwrap_or(0.)
++}
++pub fn swatch(j:usize)->Box4{let x=47.+45.*j as f32;[x,387.,x+40.,420.]}
++pub const DIR:Box4=[189.,387.,327.,420.];
++pub unsafe fn header(u:&Ui,hover:Option<usize>,n:usize,total:usize,label:&str){
++    let mid=DT_CENTER|DT_VCENTER|DT_SINGLELINE;
++    let white=rgb(245,243,255);
++    if PAGE.get()==0{
++        u.shape(THEME_BOX,16.,argb(white,if hover==Some(THEME){39}else{15}));
++        u.shape([411.,31.,436.,53.],7.,argb(cursor::accent(),255));
++        u.shape([423.,35.,442.,51.],6.,argb(white,87));
++        u.text(t!("Цвета","Colours"),[447.,21.,542.,63.],14.5,600,TEXT,mid);
++    }
++    u.text(label,[553.,21.,738.,63.],15.,500,rgb(204,201,225),DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
++    u.shape([751.,25.,805.,59.],12.,argb(LIT,34));
++    u.text(&n.to_string(),[751.,24.,805.,60.],18.,600,TEXT,mid);
++    let width=if total==0{0.}else{(n as f32/total as f32).min(1.)*40.*reveal(1)};
++    if width>1.{u.shape([758.,55.,758.+width,57.],1.,argb(LIT,210));}
++    for (id,x) in [(MIN,868.),(CLOSE,917.)]{
++        let hot=hover==Some(id);
++        u.shape([x,22.,x+40.,62.],14.,argb(if hot&&id==CLOSE{rgb(236,119,161)}else{white},if hot{80}else{17}));
++        if id==MIN{u.shape([x+13.,41.,x+27.,43.],1.,argb(white,240));}
++        else{for k in [-1.,1.]{u.polyline(&[(x+14.,42.-6.*k),(x+26.,42.+6.*k)],1.7,argb(white,245));}}
++    }
++}
++pub unsafe fn appearance(u:&Ui,hover:Option<usize>,enabled:bool){
++    let config=cursor::options();
++    for (j,c) in config.colors.iter().enumerate(){
++        let b=swatch(j);
++        u.round(b,10.,*c,if hover==Some(SWATCH+j){TEXT}else{lerp(*c,TEXT,0.22)});
++        let [x,y,r,b]=b;
++        let ink=if ((*c&255)*3+((*c>>8)&255)*6+(*c>>16))>1350{rgb(35,34,49)}else{TEXT};
++        if j==2{arc(u,x+20.,y+16.,8.,ink,config.reverse);}
++        else{
++            let p=[(x+14.,y+8.),(x+15.,b-8.),(x+20.,b-13.),(r-11.,b-14.),(x+14.,y+8.)];
++            if j==0{u.polygon(&p,argb(ink,240));}else{u.polyline(&p,1.7,argb(ink,250));}
++        }
++    }
++    u.shape(DIR,11.,argb(LIT,if hover==Some(REVERSE){62}else{28}));
++    u.text(if config.reverse{t!("Обратный ход","Reverse spin")}else{t!("Прямой ход","Forward spin")},DIR,13.5,600,TEXT,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
++    if !enabled{u.shape([44.,385.,331.,422.],10.,argb(HEAD,130));}
++}
++pub unsafe fn arc(u:&Ui,x:f32,y:f32,r:f32,c:u32,rev:bool){
++    let sign=if rev{-1.}else{1.};
++    let mut p=Vec::new();
++    for k in 0..=32{
++        let a=sign*(spin()+k as f32*0.155);
++        p.push((x+r*a.cos(),y+r*a.sin()));
++    }
++    u.polyline(&p,2.2,argb(c,244));
++}
++
++pub const THEME:usize=28;
++pub const DONE:usize=29;
++pub const SYSTEM:usize=30;
++pub const TINT:usize=31;
++pub const LINK:usize=37;
++pub const THEME_BOX:Box4=[399.,21.,550.,63.];
++thread_local!{pub static PALETTE:Cell<bool>=const{Cell::new(false)};}
++pub fn theme_hit(inside:impl Fn(Box4)->bool)->Option<usize>{
++    if inside([572.,536.,750.,578.]){return Some(DONE);}
++    if inside([556.,85.,749.,128.]){return Some(SYSTEM);}
++    for i in 0..6{
++        let y=153.+60.*i as f32;
++        if inside([456.,y,579.,y+50.]){return Some(TINT+i);}
++        if inside([588.,y,748.,y+50.]){return Some(LINK+i);}
++    }
++    None
++}
++pub unsafe fn panel(u:&Ui,hot:Option<usize>){
++    let mid=DT_CENTER|DT_VCENTER|DT_SINGLELINE;
++    let left=DT_LEFT|DT_VCENTER|DT_SINGLELINE;
++    let accent=cursor::accent();
++    u.shape([0.,0.,WIN_W,WIN_H],0.,argb(0,157));
++    u.round([206.,59.,774.,601.],26.,rgb(30,30,48),rgb(76,74,98));
++    u.text(t!("Цвета","Accent colours"),[233.,81.,535.,132.],24.,600,TEXT,left);
++    button(u,[556.,85.,749.,128.],t!("Цвет Windows","Windows colour"),1,hot==Some(SYSTEM));
++    let names=[t!("Панель Smooth","Smooth taskbar"),t!("Рамки окон","Window borders"),t!("Установщик","Installer"),t!("Заливка курсора","Pointer fill"),t!("Контур курсора","Pointer outline"),t!("Индикатор загрузки","Loading indicator")];
++    for (i,label) in names.iter().enumerate(){
++        let y=153.+60.*i as f32;
++        u.text(label,[233.,y,450.,y+50.],15.,600,TEXT,left);
++        let c=cursor::color(i);
++        u.round([456.,y+6.,579.,y+44.],12.,c,if hot==Some(TINT+i){TEXT}else{lerp(c,TEXT,0.28)});
++        u.text(t!("Изменить","Edit"),[456.,y,579.,y+50.],13.,600,contrast(c),mid);
++        let linked=!cursor::manual(i);
++        let b=[588.,y+6.,748.,y+44.];
++        u.shape(b,12.,argb(if linked{accent}else{TEXT},if hot==Some(LINK+i){68}else if linked{45}else{16}));
++        u.text(if linked{t!("Как в Windows","Windows")}else{t!("Связать с Windows","Use Windows")},b,13.,500,TEXT,mid);
++    }
++    button(u,[572.,536.,750.,578.],t!("Готово","Done"),0,hot==Some(DONE));
++    u.text(if home().join("appearance.ini").is_file(){t!("Сохранить выбранные цвета","Save the selected colours")}else{t!("Цвета применятся при установке","Colours apply during setup")},[231.,530.,560.,584.],13.,400,DIM,left);
++}
++pub fn contrast(c:u32)->u32{
++    if (c&255)*3+((c>>8)&255)*6+(c>>16)>1430{rgb(30,26,41)}else{rgb(255,255,255)}
++}
++
 diff --git a/src/ui/paint.rs b/src/ui/paint.rs
 --- a/src/ui/paint.rs
 +++ b/src/ui/paint.rs
-@@ -43,40 +43,19 @@
+@@ -36,6 +36,7 @@
+     let w = cw as f32 / s;
+     let hover = HOVER.get();
+     let hot = |id: usize| hover == Some(id);
++    motion::frame();
+     desk::paint(&ui, hover);
+ 
+     // confirmation dialog over the dimmed window
+@@ -43,41 +44,21 @@
      if let Some((title, text, ok_label, danger)) = dialog {
          ui.shape([0.0, 0.0, w, WIN_H + 1.0], 0.0, argb(0, 160));
          let (d, cancel, okb) = dialog_boxes(w);
@@ -2087,9 +2539,11 @@ diff --git a/src/ui/paint.rs b/src/ui/paint.rs
 -        button(&ui, closeb, t!("Готово", "Done", ja: "完了", pt: "Concluído", zh: "完成", es: "Listo", de: "Fertig", fr: "Terminé", tr: "Tamamlandı", tw: "完成", uk: "Готово"), 0, hot(ID_CANCEL));
 -    }
  
++    if motion::PALETTE.get(){motion::panel(&ui,hover);}
      GdipDeleteGraphics(g);
      BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
-@@ -91,23 +70,21 @@
+     SelectObject(mem, ob);
+@@ -91,23 +72,21 @@
  pub(crate) unsafe fn footer(ui: &Ui, s: &State, hover: Option<usize>) {
      let hot = |id: usize| hover == Some(id);
      let icons = winrust_common::style::icon_face();
@@ -2102,14 +2556,14 @@ diff --git a/src/ui/paint.rs b/src/ui/paint.rs
 -    if let Some(v) = update::NEWER.lock().unwrap().clone() {
 -        ui.text(&tf!("Новая версия {} ›", "New version {} ›", ja: "新しいバージョン {} ›", pt: "Nova versão {} ›", zh: "新版本 {} ›", es: "Nueva versión {} ›", de: "Neue Version {} ›", fr: "Nouvelle version {} ›", tr: "Yeni sürüm {} kapıda ›", tw: "新版本 {} ›", uk: "Нова версія {} ›", v), update_box(), 12.0, 600, link(ID_UPDATE), left);
 -    }
-+    ui.text("WinRustSmooth 0.6", [PAD, UP_T, PAD + 130.0, UP_T + LINK_H], 12.0, 400, LIT, left);
++
 +    ui.text(t!("Проверить GitHub","Check GitHub"), update_box(), 12.0, 600, link(ID_UPDATE), left);
      match s.page {
          0 if s.upd => {}
          0 if rows().any(|i| INSTALLED[i].load(Relaxed)) => {
 -            ui.text(t!("Удалить WinRust", "Remove WinRust", ja: "WinRust を削除", pt: "Remover a WinRust", zh: "移除 WinRust", es: "Quitar WinRust", de: "WinRust entfernen", fr: "Désinstaller WinRust", tr: "WinRust'u kaldır", tw: "移除 WinRust", ko: "WinRust 제거", uk: "Видалити WinRust"), rollback_box(), 13.0, 400, if hot(ID_ROLLBACK) { TEXT } else { rgb(255, 138, 128) }, left);
 -            if winrust_common::shortcuts::tool_exe().is_some() {
-+            ui.text(t!("Удалить WinRustSmooth", "Remove WinRustSmooth", ja: "WinRust を削除", pt: "Remover a WinRust", zh: "移除 WinRust", es: "Quitar WinRust", de: "WinRust entfernen", fr: "Désinstaller WinRust", tr: "WinRust'u kaldır", tw: "移除 WinRust", ko: "WinRust 제거", uk: "Видалити WinRust"), rollback_box(), 13.0, 400, if hot(ID_ROLLBACK) { TEXT } else { rgb(255, 138, 128) }, left);
++            ui.text(t!("Удалить сборку", "Uninstall", ja: "WinRust を削除", pt: "Remover a WinRust", zh: "移除 WinRust", es: "Quitar WinRust", de: "WinRust entfernen", fr: "Désinstaller WinRust", tr: "WinRust'u kaldır", tw: "移除 WinRust", ko: "WinRust 제거", uk: "Видалити WinRust"), rollback_box(), 13.0, 400, if hot(ID_ROLLBACK) { TEXT } else { rgb(255, 138, 128) }, left);
 +            if installed("rust-shortcuts") {
                  ui.text(t!("Горячие клавиши…", "Shortcuts…", ja: "ショートカット…", pt: "Atalhos…", zh: "快捷键设置…", es: "Accesos directos.", tw: "快速鍵…", uk: "Гарячі клавіші…"), shortcuts_box(), 13.0, 600, link(ID_SHORTCUTS), left);
              }
@@ -2119,7 +2573,7 @@ diff --git a/src/ui/paint.rs b/src/ui/paint.rs
          3 if show_default_link() => ui.text(t!("Сделать Блокнот WinRust программой по умолчанию…", "Make WinRust Notepad the default app…", ja: "WinRust メモ帳を既定のアプリにする…", pt: "Definir o Bloco de Notas WinRust como padrão…", zh: "将 WinRust 记事本设为默认应用…", es: "Hacer de WinRust Bloc de notas la app predeterminada…", de: "WinRust Editor als Standard-App festlegen…", fr: "Faire de WinRust Bloc-notes l’app par défaut…", tr: "WinRust Not Defteri'ni varsayılan uygulama yap…", tw: "將 WinRust 記事本設為預設應用程式…", uk: "Зробити Блокнот WinRust програмою за замовчуванням…"), wide_link_box(), 13.0, 600, link(ID_DEFAULT_APPS), left),
          _ => {}
      }
-@@ -124,7 +101,7 @@
+@@ -124,12 +103,13 @@
      }
      let lb = lang_box();
      let open = LANG_OPEN.get().is_some();
@@ -2128,6 +2582,13 @@ diff --git a/src/ui/paint.rs b/src/ui/paint.rs
      ui.text(i18n::lang().name(), [lb[0] + 10.0, lb[1], lb[2] - 26.0, lb[3]], 13.0, 400, TEXT, left);
      ui.text_in(if open { "\u{E70D}" } else { "\u{E70E}" }, [lb[2] - 22.0, lb[1], lb[2] - 8.0, lb[3]], 9.0, 400, DIM, DT_RIGHT | DT_SINGLELINE | DT_VCENTER, icons); // the list opens upwards
      if let Some((id, label)) = secondary() {
+         button(ui, back_box(), label, 1, hot(id));
+     }
+     let (label, kind) = primary();
+-    button(ui, primary_box(), &label, kind, hot(ID_MAIN));
++    let label=label.split(" (").next().unwrap_or(&label);
++    button(ui, primary_box(), label, kind, hot(ID_MAIN));
+ }
 diff --git a/src/ui/state.rs b/src/ui/state.rs
 --- a/src/ui/state.rs
 +++ b/src/ui/state.rs

@@ -94,7 +94,7 @@ diff --git a/crates/platform/src/fusion.rs b/crates/platform/src/fusion.rs
 new file mode 100644
 --- /dev/null
 +++ b/crates/platform/src/fusion.rs
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,121 @@
 +//! Only WinRust handles file lookup, directory navigation and the system shortcuts below.
 +use crate::files::Hit;
 +use std::{path::Path,process::Command,sync::OnceLock};
@@ -204,6 +204,17 @@ new file mode 100644
 +        let file=if e.with_file_name("WinRustSmooth.exe").is_file(){"WinRustSmooth.exe"}else{"WinRust.exe"};
 +        run(file,&["--sync"]);
 +    }
++}
++
++/// Custom accents use the same COLORREF representation as Windows.
++pub fn bar_color()->Option<u32>{
++    if !active(){return None;}
++    let path=std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("WinRustSmooth/appearance.ini");
++    let cfg=std::fs::read_to_string(path).ok()?;
++    let mut items=cfg.split_whitespace();
++    if items.next()?.parse::<u32>().ok()?&1==0{return None;}
++    let c=items.next()?.parse::<u32>().ok()?;
++    Some(c.swap_bytes()>>8)
 +}
 diff --git a/crates/platform/src/keys.rs b/crates/platform/src/keys.rs
 --- a/crates/platform/src/keys.rs
@@ -343,15 +354,20 @@ diff --git a/crates/shell/src/acts.rs b/crates/shell/src/acts.rs
 diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
 --- a/crates/shell/src/app.rs
 +++ b/crates/shell/src/app.rs
-@@ -512,6 +512,7 @@
+@@ -512,6 +512,12 @@
      fn tick(&mut self, t: Tick) {
          match t {
              Tick::Minute => {
 +                self.st.changes = smooth_platform::fusion::changes();
++                if smooth_platform::fusion::active(){
++                    let was=self.st.pal.accent;
++                    self.look();
++                    if was!=self.st.pal.accent{self.restyle();}
++                }
                  self.st.now = util::local_now();
                  self.dirty |= topic::CLOCK | topic::AGENDA;
                  self.power();
-@@ -566,7 +567,7 @@
+@@ -566,7 +572,7 @@
                  self.look_around();
                  self.after(Tick::Look, 2000);
              }
@@ -360,7 +376,22 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
              Tick::Tip => self.show_tip(),
              Tick::Unhover => {
                  if self.soft {
-@@ -1199,7 +1200,7 @@
+@@ -1081,10 +1087,12 @@
+             Theme::Light => false,
+             Theme::Auto => sys.dark,
+         };
+-        let accent = match cfg.look.accent.as_str() {
++        let accent = if smooth_platform::fusion::active(){
++            smooth_platform::fusion::bar_color().or(sys.accent).map(smooth_core::color::rgb)
++        }else{match cfg.look.accent.as_str() {
+             "windows" => sys.accent.map(|c| smooth_core::color::readable(smooth_core::color::rgb(c))),
+             c => Color::parse(c),
+-        };
++        }};
+         let accent = accent.unwrap_or(self.st.accent);
+         self.motion = Motion {
+             style: if cfg.look.style == MotionStyle::Calm { Style::Calm } else { Style::Springy },
+@@ -1199,7 +1207,7 @@
              keys::stop();
          }
          if on && g.replace_taskbar {
@@ -369,7 +400,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
              self.after(Tick::Cover, 500);
              // Better before there is a tray host of ours in between, but not at any price.
              taskbar::finish(Duration::from_millis(300));
-@@ -1215,7 +1216,7 @@
+@@ -1215,7 +1223,7 @@
      fn reserve(&mut self) {
          let c = &self.st.cfg;
          wins::FOLLOW.store(c.bar.hide == Hide::Covered, Relaxed);
@@ -378,7 +409,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          for s in &mut self.screens {
              s.reserve(&self.st, on);
          }
-@@ -2029,7 +2030,8 @@
+@@ -2029,7 +2037,8 @@
          tray::stop();
          self.screens.clear();
          if !self.run.trial {
@@ -497,18 +528,18 @@ diff --git a/crates/shell/src/views/bar.rs b/crates/shell/src/views/bar.rs
                  }
              };
 +            if let Some((n,offline))=st.changes {
-+                let label=if n>0 {format!("+{}",n)} else if offline {"!".into()} else {"Git".into()};
++                let label=if n>0 {n.to_string()} else if offline {"Git".into()} else {"Git".into()};
 +                let color=if n>0 {c.accent} else if offline {c.warn} else {c.dim};
-+                let hint=if offline {"GitHub · повторить проверку"}else{"WinRustSmooth · обновления GitHub"};
++                let hint=if offline {"Повторить проверку GitHub"}else{"Обновления WinRustSmooth"};
 +                let w=if n>999 {82.0} else {63.0};
 +                f.add(w, |ui,r| {
 +                    let a=r.center(w-2.,30.);
 +                    ui.p.fill(a,15.,color.alpha(if n>0 {0.19}else{0.095}));
-+                    ui.p.icon('\u{E895}',rect(a.x+8.,a.y+7.,16.,16.),14.,color);
++                    ui.p.icon(if offline {'\u{E774}'}else{'\u{E895}'},rect(a.x+8.,a.y+7.,16.,16.),14.,color);
 +                    ui.text(&label,rect(a.x+24.,a.y,a.w-28.,a.h),12.,600,color);
 +                    let s=ui.spot(a,hint,15.,Act::GitUpdates);
 +                    s.tip=Some(hint.into());
-+                    s.detail=format!("{} · {}",hint,n);
++                    s.detail=format!("{}  {}",hint,n);
 +                });
 +                f.gap(4.);
 +            }

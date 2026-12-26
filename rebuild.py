@@ -24,7 +24,7 @@ def integration(temp):
  os.environ['WRS_REV']=rev
  print('WinRustSmooth',rev,flush=True)
  LAYER=temp/'integration'
- git(repo,'archive','--format=zip','--output='+str(temp/'layer.zip'),rev,'WinRust.patch','Smooth.patch','src/CuteBorders','src/Wisp','README-0.6.txt')
+ git(repo,'archive','--format=zip','--output='+str(temp/'layer.zip'),rev,'WinRust.patch','Smooth.patch','src/CuteBorders','src/Wisp','README-0.7.txt')
  with zipfile.ZipFile(temp/'layer.zip') as z:z.extractall(LAYER)
 def update(src,checkout=None,pinned=False):
  for name,(url,base) in REPOS.items():
@@ -78,7 +78,7 @@ def stage(src,artifacts):
    rel=f.relative_to(src)
    if not f.is_file() or set(rel.parts)&{'payload','target','.git','__pycache__'}:continue
    z.write(f,'src/'+rel.as_posix())
-  for f in ['README-0.6.txt','Smooth.patch','WinRust.patch']:z.write(LAYER/f,f)
+  for f in ['README-0.7.txt','Smooth.patch','WinRust.patch']:z.write(LAYER/f,f)
   body=Path(__file__).read_text('utf-8-sig')
   import re
   for n,(url,sha) in REPOS.items():
