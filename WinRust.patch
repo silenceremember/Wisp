@@ -272,14 +272,117 @@ diff --git a/common/src/install/mod.rs b/common/src/install/mod.rs
 diff --git a/common/src/lib.rs b/common/src/lib.rs
 --- a/common/src/lib.rs
 +++ b/common/src/lib.rs
-@@ -49,6 +49,7 @@
+@@ -49,6 +49,8 @@
  #[cfg(feature = "radios")]
  pub mod radios;
  pub mod reg;
 +pub mod accent;
++pub mod pointer;
  pub mod content;
  pub mod extract;
  pub mod search;
+diff --git a/common/src/pointer.rs b/common/src/pointer.rs
+new file mode 100644
+--- /dev/null
++++ b/common/src/pointer.rs
+@@ -0,0 +1,97 @@
++//! Wisp colours are COLORREF. Keep the first eight fields of appearance.ini in place.
++//! 6 and 7 are command IDs for spin direction and the shared accent, not swatches.
++pub type Channels = [u32; 10];
++pub const BASE: Channels = [0, 0xf7a6cb, 0xf7a6cb, 0xf7a6cb, 0x443231, 0xf7a6cb, 0xf7a6cb, 1, 0x443231, 1];
++
++pub fn parse(text: &str) -> Option<Channels> {
++    let mut a = BASE;
++    let mut len = 0;
++    for (i, v) in text.split_whitespace().enumerate() {
++        *a.get_mut(i)? = v.parse().ok()?;
++        len += 1;
++    }
++    if !matches!(len, 8 | 10) || a[0] >= if len == 8 {64} else {128}
++        || a[7] > 1 || a[9] > 1 || a[1..=8].iter().any(|&c| c > 0xffffff) {
++        return None;
++    }
++    // Only the unedited 0.14 factory tuple used a fixed fill by default.
++    if len == 8 && a[0] == 8 && a[1..] == BASE[1..] { a[0] = 0; }
++    Some(a)
++}
++
++// Original Wisp AppTheme palettes, in RGB. Each row uses the authored order
++// fill, outline, moving sector, track. The two halves are separate even in Mocha.
++const fn swap(c: u32) -> u32 { c.swap_bytes() >> 8 }
++pub fn theme(accent: u32) -> [u32; 4] {
++    let rgb = swap(accent);
++    match rgb {
++        0xa5bcda => [0xffffff, 0x000000, 0xf8fafc, 0x303e50],
++        0x1e66f5 => [0xeff1f5, 0x4c4f69, 0xeff1f5, 0x7287fd],
++        0x8caaee => [0xc6d0f5, 0x232634, 0xbabbf1, 0x303446],
++        0x8aadf4 => [0xcad3f5, 0x181926, 0xb7bdf8, 0x24273a],
++        0xcba6f7 => [0x313244, 0xcba6f7, 0xcba6f7, 0x313244],
++        c => {
++            // Outside the five palettes, tint the neutral role with the accent.
++            // Pick the lighter or darker base by actual relative luminance.
++            let linear = |v: u32| {
++                let f = (v & 255) as f32 / 255.;
++                if f < 0.04045 { f / 12.92 } else { ((f + 0.055) / 1.055).powf(2.4) }
++            };
++            let luma = |v: u32| 0.2126 * linear(v >> 16) + 0.7152 * linear(v >> 8) + 0.0722 * linear(v) + 0.05;
++            let tint = |base: u32| {
++                let ch = |shift: u32| (7 * ((base >> shift) & 255) + ((c >> shift) & 255) + 4) / 8;
++                ch(16) << 16 | ch(8) << 8 | ch(0)
++            };
++            let (dark, light) = (tint(0x1b2130), tint(0xf4f6fb));
++            let y = luma(c);
++            let companion = if y * y >= luma(dark) * luma(light) { dark } else { light };
++            [companion, c, c, companion]
++        }
++    }.map(swap)
++}
++
++pub fn slot(i: usize) -> (u32, usize) {
++    match i { 0..=5 => (1 << i, i + 1), 8 => (64, 8), _ => unreachable!("not a swatch") }
++}
++pub fn resolve(a: &Channels, i: usize, global: u32) -> (u32, bool) {
++    let (bit, pos) = slot(i);
++    if a[0] & bit != 0 { return (a[pos], false); }
++    let c = match i { 0..=2 => global, 8 => theme(global)[3], _ => theme(global)[i-3] };
++    (c, true)
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn original_wisp_palettes() {
++        assert_eq!(theme(0xf7a6cb), [0x443231,0xf7a6cb,0xf7a6cb,0x443231]);
++        assert_eq!(theme(0xdabca5), [0xffffff,0,0xfcfaf8,0x503e30]);
++        assert_eq!(theme(0xf5661e), [0xf5f1ef,0x694f4c,0xf5f1ef,0xfd8772]);
++        assert_eq!(theme(0xeeaa8c), [0xf5d0c6,0x342623,0xf1bbba,0x463430]);
++        assert_eq!(theme(0xf4ad8a), [0xf5d3ca,0x261918,0xf8bdb7,0x3a2724]);
++    }
++    #[test]
++    fn follow_and_override() {
++        let mut a = BASE;
++        for c in [0,0xffffff,0x443231,0x87b3fa,0xd5e294,0x006600] {
++            let [f,o,s,t] = theme(c);
++            assert_ne!(f,o); assert_ne!(s,t); assert_eq!((o,s),(c,c));
++            assert_eq!(resolve(&a,3,c),(f,true));
++        }
++        a[0]=72; a[4]=0x123456; a[8]=0;
++        assert_eq!(resolve(&a,3,0),(0x123456,false));
++        assert_eq!(resolve(&a,8,0xabcdef),(0,false));
++        assert_eq!(resolve(&a,4,0xabcdef),(0xabcdef,true));
++        assert_eq!(parse(&a.map(|v|v.to_string()).join(" ")),Some(a));
++    }
++    #[test]
++    fn old_profiles() {
++        let mut a = BASE; a[0]=8;
++        assert_eq!(parse(&a.map(|v|v.to_string())[..8].join(" ")),Some(BASE));
++        assert_eq!(parse("8 1 2 3 123 5 6 0").unwrap()[0],8);
++        assert_eq!(parse("8 1 2 3 4 5 6 1 0"),None);
++        assert_eq!(parse("0 1 2 3 4 5 6 1 0 2"),None);
++        assert_eq!(parse("0 1 2 3 bad 5 6 1"),None);
++    }
++}
++
 diff --git a/common/src/style/accent.rs b/common/src/style/accent.rs
 new file mode 100644
 --- /dev/null
@@ -1721,7 +1824,7 @@ diff --git a/plugins/rust-settings/src/draw/rows/samples.rs b/plugins/rust-setti
 new file mode 100644
 --- /dev/null
 +++ b/plugins/rust-settings/src/draw/rows/samples.rs
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,92 @@
 +//! Draw with the live Windows colours, without creating a native selection.
 +use super::*;
 +
@@ -1799,7 +1902,11 @@ new file mode 100644
 +    let link = RECT { left: palette::link_left(bounds, dpi), top: cy - p(16), bottom: cy + p(16), ..inner };
 +    let right = link.left - p(8);
 +    let chip = RECT { right, left: right - p(70).min((inner.right - inner.left) / 6), ..link };
-+    let caption = if id == 87 { "Windows" } else { t!("Общий", "Shared") };
++    let caption = match id {
++        87 => "Windows",
++        83..=85 | 98 => t!("Из темы", "From theme"),
++        _ => t!("Общий", "Shared"),
++    };
 +    unsafe {
 +        glass::with_canvas(mem, |g| {
 +            glass::fill_rounded_on(g, link, if linked { t.accent } else { t.fg }, if linked { 0.22 } else { 0.07 }, radius(28));
@@ -1985,7 +2092,7 @@ diff --git a/plugins/rust-settings/src/draw/rows.rs b/plugins/rust-settings/src/
                  }
 +                Row::Cycle(label, _, Op::Tweak(tweaks::Action::Color(index))) => samples::swatch(mem, ink, &t, inner, tweaks::color(*index), (label, hint), &p),
 +                Row::Cycle(label, _, Op::Tweak(tweaks::Action::ResetTime | tweaks::Action::ResetColors)) => ink.body(14.0, label, inner, t.accent, DT_LEFT),
-+                Row::Cycle(label, _, Op::Smooth(id @ (80..=85 | 87 | 88 | 96))) => samples::accent(mem, ink, &t, inner, a.dpi, label, *id),
++                Row::Cycle(label, _, Op::Smooth(id @ (80..=85 | 87 | 88 | 96 | 98))) => samples::accent(mem, ink, &t, inner, a.dpi, label, *id),
 +                Row::Cycle(label, read, Op::Smooth(0)) => smooth::scheme(mem, ink, &t, inner, a.dpi, label, &value_text(i, *read)),
                  Row::Cycle(label, value, op) => {
                      let chev = !matches!(op, Op::Nop | Op::Hidden) && (listed(*op) || !matches!(op, Op::Topology));
@@ -2354,7 +2461,7 @@ diff --git a/plugins/rust-settings/src/input/mod.rs b/plugins/rust-settings/src/
              r => r,
          };
          match row {
-+            Row::Cycle(_, _, Op::Smooth(id @ (80..=85 | 87 | 96))) => {
++            Row::Cycle(_, _, Op::Smooth(id @ (80..=85 | 87 | 96 | 98))) => {
 +                let (left, right) = col(cw, a.dpi);
 +                let rail = (left + p(18), right - p(18));
 +                if let Some(action) = crate::smooth::appearance::hit(*id, rail, a.dpi, x) {
@@ -3436,9 +3543,10 @@ diff --git a/plugins/rust-settings/src/smooth/appearance.rs b/plugins/rust-setti
 new file mode 100644
 --- /dev/null
 +++ b/plugins/rust-settings/src/smooth/appearance.rs
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,188 @@
 +//! Colours are COLORREF on disk and in GDI, RGB in the Smooth messages.
 +use super::{colors, read, send};
++use winrust_common::pointer::{BASE, Channels, resolve};
 +use crate::{Op, Row, sys};
 +use std::cell::Cell;
 +use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
@@ -3447,7 +3555,6 @@ new file mode 100644
 +    0xCBA6F7, 0x89B4FA, 0x74C7EC, 0x94E2D5, 0xA6E3A1, 0xF9E2AF, 0xFAB387, 0xF38BA8, 0xF5C2E7, 0xB4BEFE,
 +];
 +const FOLLOW: u32 = 0x1000000;
-+const BASE: [u32; 8] = [8, 0xf7a6cb, 0xf7a6cb, 0xf7a6cb, 0x443231, 0xf7a6cb, 0xf7a6cb, 1];
 +
 +pub(crate) fn swap(c: u32) -> u32 { c.swap_bytes() >> 8 }
 +
@@ -3455,7 +3562,7 @@ new file mode 100644
 +struct Palette {
 +    master: Option<u32>,
 +    system: u32,
-+    channels: [u32; 8],
++    channels: Channels,
 +}
 +
 +thread_local! {
@@ -3473,8 +3580,8 @@ new file mode 100644
 +    fn color(self, id: u8) -> (u32, bool) {
 +        let global = self.master.unwrap_or(self.system);
 +        if id == 87 { return (global, self.master.is_none()); }
-+        let i = usize::from(id - 80);
-+        if self.channels[0] & (1 << i) != 0 { (self.channels[i + 1], false) } else { (global, true) }
++        let i = if id == 98 { 8 } else { usize::from(id - 80) };
++        resolve(&self.channels, i, global)
 +    }
 +}
 +
@@ -3508,13 +3615,26 @@ new file mode 100644
 +    Some(if x < link_left(bounds, dpi) { id } else if id == 87 { 89 } else { id + 10 })
 +}
 +
++// UI 88 already applies the Windows accent. Only a spinner action can
++// emit wire ID 88, and cancelling the picker sends nothing.
++fn channel_message(id: u8, choice: Option<u32>) -> Option<(u8, u32)> {
++    match id {
++        80..=85 | 87 => Some((id, swap(choice?))),
++        89 => Some((87, FOLLOW)),
++        90..=95 => Some((id - 10, FOLLOW)),
++        98 => Some((88, swap(choice?))),
++        108 => Some((88, FOLLOW)),
++        99 => Some((97, 0)),
++        _ => None,
++    }
++}
++
 +pub(crate) fn activate(id: u8) {
 +    let unavailable = || crate::note(t!("Smooth не подключён", "Smooth is not connected").into());
-+    let (target, value) = match id {
-+        80..=85 | 87 => {
++    let message = match id {
++        80..=85 | 87 | 98 => {
 +            let hwnd = crate::MAIN.load(std::sync::atomic::Ordering::Relaxed) as _;
-+            let Some(c) = sys::pick_color(hwnd, color(id).0) else { return };
-+            (id, swap(c))
++            channel_message(id, sys::pick_color(hwnd, color(id).0))
 +        }
 +        88 => {
 +            // This is the only action allowed to write the user's Windows accent.
@@ -3528,14 +3648,14 @@ new file mode 100644
 +                crate::note(error);
 +                return;
 +            }
-+            (87, FOLLOW)
++            Some((87, FOLLOW))
 +        }
-+        89 => (87, FOLLOW),
-+        90..=95 => (id - 10, FOLLOW),
-+        110..=119 => (87, PRESETS[usize::from(id - 110)]),
-+        _ => return,
++        110..=119 => Some((87, PRESETS[usize::from(id - 110)])),
++        _ => channel_message(id, None),
 +    };
-+    if !send(target, value) { unavailable(); }
++    if let Some((target, value)) = message {
++        if !send(target, value) { unavailable(); }
++    }
 +}
 +
 +pub(super) fn rows() -> Vec<Row> {
@@ -3554,6 +3674,9 @@ new file mode 100644
 +    ].into_iter().enumerate() {
 +        list.push(Row::Cycle(name.into(), String::new, Op::Smooth(80 + i as u8)));
 +    }
++    list.push(Row::Cycle(t!("Фон индикатора Wisp", "Wisp spinner background").into(), String::new, Op::Smooth(98)));
++    list.push(Row::Switch(t!("Прозрачный фон индикатора Wisp", "Transparent Wisp spinner background").into(),
++                          || Some(CURRENT.get().channels[9] == 1), Op::Smooth(99)));
 +    list.push(Row::Switch(t!("Обратное вращение Wisp", "Reverse Wisp rotation").into(), || Some(CURRENT.get().channels[7] != 0), Op::Smooth(86)));
 +    list
 +}
@@ -3568,8 +3691,28 @@ new file mode 100644
 +        a.master = Some(0x332211);
 +        assert_eq!(a.color(87), (0x332211, false));
 +        assert_eq!(a.color(81), (0x332211, true));
-+        assert_eq!(a.color(83), (BASE[4], false));
++        a.master = Some(0xf7a6cb);
++        assert_eq!(a.color(83), (0x443231, true));
++        assert_eq!(a.color(98), (0x443231, true));
++        a.master = Some(0xdabca5);
++        assert_eq!(a.color(98), (0x503e30, true));
++        a.channels[0] |= 64;
++        a.channels[8] = 0x123456;
++        assert_eq!(a.color(98), (0x123456, false));
++        assert_eq!(a.color(85), (0xfcfaf8, true));
++        assert_eq!(a.color(83), (0xffffff, true));
 +        assert_eq!(swap(0x123456), 0x563412);
++    }
++    #[test]
++    fn spinner_background_is_independent_of_windows_apply_and_rotation() {
++        assert_eq!(channel_message(88, Some(0x123456)), None);
++        assert_eq!(channel_message(86, None), None);
++        assert_eq!(channel_message(85, Some(0x123456)), Some((85, 0x563412)));
++        assert_eq!(channel_message(95, None), Some((85, FOLLOW)));
++        assert_eq!(channel_message(98, None), None);
++        assert_eq!(channel_message(98, Some(0x123456)), Some((88, 0x563412)));
++        assert_eq!(channel_message(108, None), Some((88, FOLLOW)));
++        assert_eq!(channel_message(99, None), Some((97, 0)));
 +    }
 +    #[test]
 +    fn preset_cells_and_link_hit_testing() {
@@ -3583,6 +3726,9 @@ new file mode 100644
 +            assert_eq!(hit(96, bounds, dpi, left - 1), None);
 +            assert_eq!(hit(87, bounds, dpi, bounds.1 - 1), Some(89));
 +            assert_eq!(hit(85, bounds, dpi, bounds.1 - 1), Some(95));
++            let link = link_left(bounds, dpi);
++            assert_eq!(hit(98, bounds, dpi, link - 1), Some(98));
++            assert_eq!(hit(98, bounds, dpi, link), Some(108));
 +        }
 +    }
 +}
@@ -3590,7 +3736,7 @@ diff --git a/plugins/rust-settings/src/smooth.rs b/plugins/rust-settings/src/smo
 new file mode 100644
 --- /dev/null
 +++ b/plugins/rust-settings/src/smooth.rs
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,127 @@
 +//! The native Windows settings view owns no second copy of config.toml.
 +//! Only bounded values cross the bridge. Smooth applies the changes through App::set.
 +use crate::{Dial, Op, Row};
@@ -3651,14 +3797,13 @@ new file mode 100644
 +fn choice(id:u8,names:&[&str])->String{
 +    value(id).and_then(|i|names.get(i as usize)).copied().unwrap_or_default().into()
 +}
-+fn colors()->Option<[u32;8]>{
-+    let a:[u32;8]=read("appearance.ini")?.split_whitespace().map(str::parse::<u32>).collect::<Result<Vec<_>,_>>().ok()?.try_into().ok()?;
-+    (a[0]<64&&a[7]<2&&a[1..7].iter().all(|c|*c<=0xffffff)).then_some(a)
++fn colors() -> Option<winrust_common::pointer::Channels> {
++    winrust_common::pointer::parse(&read("appearance.ini")?)
 +}
 +pub(crate) fn activate(id:u8){
 +    match id{
 +        0..=54 | 56 =>if let Some(v)=value(id){write(id,(v+1)%WIDTH[id as usize]);},
-+        80..=85 | 87..=89 | 90..=95 | 110..=119 => appearance::activate(id),
++        80..=85 | 87..=95 | 98 | 99 | 108 | 110..=119 => appearance::activate(id),
 +        86=>{send(86,0);}
 +        100..=105=>{send(id,0);}
 +        _=>{}
@@ -4756,7 +4901,7 @@ diff --git a/src/cursor.rs b/src/cursor.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/cursor.rs
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,192 @@
 +//! All 17 Windows roles, including the two animated cursors.
 +use super::*;
 +use winrust_common::reg;
@@ -4808,13 +4953,12 @@ new file mode 100644
 +    }
 +    Ok(())
 +}
-+// Wisp's Mocha set already has the correct XOR masks and hotspots. Change only authored pixels.
++// The static files keep their Mocha masks. ANI stores the original four Wisp roles.
++use winrust_common::pointer::{self, BASE, Channels};
 +#[derive(Clone,Copy,PartialEq,Eq)]
-+pub struct Theme{pub colors:[u32;3],pub reverse:bool}
-+const DEFAULT:Theme=Theme{colors:[0x443231,0xf7a6cb,0xf7a6cb],reverse:true};
-+const BASE:[u32;8]=[8,0xf7a6cb,0xf7a6cb,0xf7a6cb,0x443231,0xf7a6cb,0xf7a6cb,1];
-+static CHOICE:Mutex<[u32;8]>=Mutex::new(BASE);
-+static SAVED:Mutex<Option<[u32;8]>>=Mutex::new(None);
++pub struct Theme{pub colors:[u32;4],pub reverse:bool,pub transparent:bool}
++static CHOICE:Mutex<Channels>=Mutex::new(BASE);
++static SAVED:Mutex<Option<Channels>>=Mutex::new(None);
 +static SYSTEM:std::sync::atomic::AtomicU32=std::sync::atomic::AtomicU32::new(0xf7a6cb);
 +const FOLLOW:u32=0x1000000;
 +use std::sync::atomic::AtomicU32;
@@ -4841,23 +4985,22 @@ new file mode 100644
 +    }
 +    Ok(())
 +}
-+pub fn manual(i:usize)->bool{CHOICE.lock().unwrap()[0]&(1<<i)!=0}
-+pub fn inherit(i:usize){CHOICE.lock().unwrap()[0]&=!(1<<i);}
-+pub fn color(i:usize)->u32{
-+    let a=*CHOICE.lock().unwrap();
-+    if a[0]&(1<<i)==0{shared()}else{a[i+1]}
-+}
++pub fn manual(i:usize)->bool{CHOICE.lock().unwrap()[0]&pointer::slot(i).0!=0}
++pub fn inherit(i:usize){CHOICE.lock().unwrap()[0]&=!pointer::slot(i).0;}
++pub fn color(i:usize)->u32{pointer::resolve(&CHOICE.lock().unwrap(),i,shared()).0}
 +pub fn accent()->u32{color(2)}
-+pub fn options()->Theme{Theme{colors:[color(3),color(4),color(5)],reverse:CHOICE.lock().unwrap()[7]!=0}}
++pub fn options()->Theme{
++    let a=*CHOICE.lock().unwrap();
++    let c=shared();
++    Theme{colors:[3,4,5,8].map(|i|pointer::resolve(&a,i,c).0),reverse:a[7]!=0,transparent:a[9]!=0}
++}
 +pub fn init(){
 +    sample();
 +    let master=winrust_common::style::shared_accent().unwrap_or(FOLLOW);
 +    SHARED.store(master,Relaxed);
 +    SAVED_SHARED.store(master,Relaxed);
 +    let Ok(s)=fs::read_to_string(home().join("appearance.ini"))else{return;};
-+    let v=s.split_whitespace().filter_map(|x|x.parse::<u32>().ok()).collect::<Vec<_>>();
-+    if v.len()==8&&v[1..7].iter().all(|&v|v<=0xffffff)&&v[7]<2{
-+        let t:[u32;8]=v.try_into().unwrap();
++    if let Some(t)=pointer::parse(&s){
 +        *SAVED.lock().unwrap()=Some(t);*CHOICE.lock().unwrap()=t;
 +    }
 +}
@@ -4898,39 +5041,46 @@ new file mode 100644
 +unsafe extern "system"{fn ChooseColorW(p:*mut Choose)->i32;}
 +pub unsafe fn adjust(h:HWND,i:usize)->bool{
 +    let mut t=*CHOICE.lock().unwrap();
-+    if i==6 {t[7]^=1;} else {
++    if i==6 {t[7]^=1;} else if i==9 {t[9]^=1;} else {
 +        let mut pal=[0xf7a6cb,0x443231,0xfab489,0xd5e294,0xb3a6f3,0x87b4fa,0xf4c7f5,0xa1e2a6,0xfebe89,0xffccba,0xe0d4f5,0xf4c7f5,0xf4f4fa,0x252518,0x342e27,0x878787];
-+        pal[13..].copy_from_slice(&options().colors);
++        pal[12..].copy_from_slice(&options().colors);
 +        let mut d=Choose{size:size_of::<Choose>()as u32,owner:h,color:if i==7{shared()}else{color(i)},custom:pal.as_mut_ptr(),flags:3,..zeroed()};
 +        if ChooseColorW(&mut d)==0{return false;}
 +        if i==7{choose(d.color);return true;}
-+        t[0]|=1<<i;t[i+1]=d.color&0xffffff;
++        let (flag,slot)=pointer::slot(i);
++        t[0]|=flag;t[slot]=d.color&0xffffff;
++        if i==8 {t[9]=0;}
 +    }
 +    *CHOICE.lock().unwrap()=t;true
 +}
-+pub fn render(raw:&[u8])->Vec<u8>{
-+    let t=options();
++pub fn render(raw:&[u8])->Vec<u8>{render_with(raw,options())}
++pub fn render_with(raw:&[u8],t:Theme)->Vec<u8>{
 +    let mut data=raw.to_vec();
 +    let ani=raw.starts_with(b"RIFF");
 +    // Both authored 60-frame ANIs use uniform delays and sequential icon chunks.
 +    let (first,stride,n)=if ani{(76,4294,60)}else{(0,raw.len(),1)};
 +    if ani && (raw.len()!=68+stride*n || !raw[68..].chunks_exact(stride).all(|v|v.starts_with(b"icon"))){return data;}
-+    let bits=data[first+36];
-+    if bits!=24&&bits!=32{return data;}
++    let Some(&bits)=data.get(first+36) else{return data;};
++    if !matches!(bits,24|32) || (ani && bits!=32){return data;}
 +    let step=usize::from(bits/8);
-+    let mut fixed=[false;1024];
-+    if ani {
-+        for (i,v) in fixed.iter_mut().enumerate(){
-+            let j=first+62+i*4;
-+            *v=(1..n).all(|k|raw[j..j+4]==raw[j+k*stride..j+k*stride+4]);
-+        }
-+    }
++    if data.len()<first+(n-1)*stride+62+1024*step+128{return data;}
 +    for k in 0..n{
 +        for i in 0..1024{
 +            let j=first+stride*k+62+i*step;
 +            if step==4&&data[j+3]==0{continue;}
 +            let src=u32::from_be_bytes([0,data[j],data[j+1],data[j+2]]);
-+            let slot=if src==DEFAULT.colors[0]{0}else if src==DEFAULT.colors[1]{if ani&&!fixed[i]{2}else{1}}else{continue;};
++            let slot=match (ani,src) {
++                (true,0xffffff)|(false,0x443231)=>0,
++                (true,0x000000)|(false,0xf7a6cb)=>1,
++                (true,0xfcfaf8)=>2,
++                (true,0x503e30) if t.transparent=>{
++                    data[j..j+4].fill(0);
++                    data[first+stride*k+62+4096+i/8]|=128>>(i%8);
++                    continue;
++                }
++                (true,0x503e30)=>3,
++                _=>continue,
++            };
 +            data[j..j+3].copy_from_slice(&t.colors[slot].to_be_bytes()[1..]);
 +        }
 +    }
@@ -5042,7 +5192,7 @@ diff --git a/src/hybrid.rs b/src/hybrid.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/hybrid.rs
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,202 @@
 +//! Embedded components for one interactive Windows user.
 +use super::*;
 +use winrust_common::{install::layout as engine, reg};
@@ -5175,7 +5325,7 @@ new file mode 100644
 +    Ok(())
 +}
 +pub fn save_sources(hwnd:HWND){
-+    let p=env::current_exe().unwrap().with_file_name("Wisp-0.14.zip");
++    let p=env::current_exe().unwrap().with_file_name("Wisp-0.15.zip");
 +    let msg=if p.exists() && !matches_file(&p,bytes("Sources.zip")) {"Файл с таким именем уже существует.".into()}
 +        else {put(&p,bytes("Sources.zip")).map(|_|p.display().to_string()).unwrap_or_else(|e|e)};
 +    unsafe{MessageBoxW(hwnd,wide(&msg).as_ptr(),wide("Wisp").as_ptr(),MB_OK);}
@@ -5188,14 +5338,33 @@ new file mode 100644
 +        unpack(&d,LICENSES)?;
 +        for f in cursor::FILES{
 +            let original=bytes(f);
-+            let out=cursor::render(original);
++            let ani=f.ends_with(".ani");
++            let source=if ani{0xdabca5}else{0xf7a6cb};
++            let t=cursor::Theme{colors:winrust_common::pointer::theme(source),reverse:true,transparent:false};
++            let out=cursor::render_with(original,t);
 +            if original.len()!=out.len(){return Err("Invalid cursor size".into());}
 +            if f.ends_with(".ani"){
 +                if out.len()!=257708 {return Err("Unexpected animation length".into());}
++                let mocha=cursor::render_with(original,cursor::Theme{colors:winrust_common::pointer::theme(0xf7a6cb),reverse:false,transparent:true});
++                let mut counts=[0u32;4];
 +                for i in 0..60{
++                    let start=76+i*4294+62;
++                    for px in 0..1024 {
++                        let j=start+px*4;
++                        if original[j+3]==0{continue;}
++                        let src=u32::from_be_bytes([0,original[j],original[j+1],original[j+2]]);
++                        let Some(role)=t.colors.iter().position(|&c|c==src) else{return Err("Unknown cursor ink".into());};
++                        counts[role]+=1;
++                        let ink=if role==0{[0x44,0x32,0x31]}else{[0xf7,0xa6,0xcb]};
++                        let valid=if role==3{mocha[j..j+4]==[0;4] && mocha[start+4096+px/8]&(128>>(px%8))!=0}
++                            else{mocha[j..j+3]==ink && mocha[j+3]==original[j+3]};
++                        if !valid{return Err(format!("Cursor mask or colour changed for {f}"));}
++                    }
 +                    let a=68+i*4294;let b=68+(60-i)%60*4294;
 +                    if out[a..a+4294]!=original[b..b+4294]{return Err(format!("Invalid spin {f} {i}"));}
 +                }
++                let expected=if f.ends_with("-busy.ani"){[0,0,6240,6240]}else{[3300,2280,1560,1560]};
++                if counts!=expected{return Err(format!("Missing animation layer in {f}"));}
 +            }else if out!=original{return Err(format!("Default shape changed for {f}"));}
 +        }
 +        for p in PLUGINS {unpack(&d,files(p.name))?;}
@@ -6025,6 +6194,15 @@ diff --git a/src/ui/art.rs b/src/ui/art.rs
 diff --git a/src/ui/boxes.rs b/src/ui/boxes.rs
 --- a/src/ui/boxes.rs
 +++ b/src/ui/boxes.rs
+@@ -24,7 +24,7 @@
+ /// The language drop-down left of the buttons.
+ pub(crate) fn lang_box() -> Box4 {
+     let b = back_box();
+-    [b[0] - 10.0 - 134.0, BTN_Y + 4.0, b[0] - 10.0, BTN_Y + BTN_H - 4.0]
++    [b[0] - 10.0 - 134.0, BTN_Y, b[0] - 10.0, BTN_Y + BTN_H]
+ }
+ 
+ /// "Remove WinRust": plain red text at the bottom left.
 @@ -43,30 +43,12 @@
  
  /// "New version v0.6.0" after the version.
@@ -6058,7 +6236,14 @@ diff --git a/src/ui/boxes.rs b/src/ui/boxes.rs
  
  /// On/off switch inside the settings panel's first row.
  pub(crate) fn switch_box(w: f32) -> Box4 {
-@@ -81,8 +63,8 @@
+@@ -75,14 +57,14 @@
+     [d[2] - 24.0 - 16.0 - 40.0, mid - 12.0, d[2] - 24.0 - 16.0, mid + 12.0]
+ }
+ 
+-pub(crate) const LANG_ITEM_H: f32 = 26.0; // one item of the open list
++pub(crate) const LANG_ITEM_H: f32 = 38.0; // one item of the open list
+ pub(crate) const LANG_LIST: &str = "WinRustLangList";
+ 
  /// Dialog panel and its (cancel, ok) buttons. Grows with the text: warnings must not end in "...".
  pub(crate) fn dialog_boxes(w: f32) -> (Box4, Box4, Box4) {
      // shortcut: lines are estimated from the length (wide scripts count double); measure the text if it still gets cut
@@ -6529,44 +6714,69 @@ diff --git a/src/ui/emblem.rs b/src/ui/emblem.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/ui/emblem.rs
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,108 @@
 +//! Recompose just the emblem, always against a clean sample of the glass.
 +//! The wordmark, tabs and text layer do not participate in the frame clock.
 +use super::*;
-+use std::{cell::RefCell, time::Instant};
++use std::{cell::RefCell, time::{Duration,Instant}};
 +use crate::ui::{pearl,prism};
++const PERIOD:Duration=Duration::from_nanos(16_666_667);
 +struct Disc {
 +    x:i32,y:i32,n:i32,
 +    glass:Surface, layer:Surface,
-+    last:Option<(u32,u64)>,
++    last:Option<(u32,f32)>,
++    pixels:Vec<u8>,
 +}
 +thread_local! {
 +    static DISC:RefCell<Option<Disc>>=const{RefCell::new(None)};
-+    static START:Instant=Instant::now();
++    static OWNER:Cell<HWND>=const{Cell::new(null_mut())};
++    static TIMER:Cell<Option<(Instant,Instant)>>=const{Cell::new(None)};
++    static PHASE:Cell<f64>=const{Cell::new(0.)};
++}
++unsafe fn arm(h:HWND,now:Instant,due:Instant){
++    let ms=due.saturating_duration_since(now).as_millis().clamp(10,17) as u32;
++    TIMER.set((SetTimer(h,9,ms,None)!=0).then_some((now,due)));
++}
++// A modal sheet always opens and closes with a repaint. Stop the timer
++// altogether while covered and resume from the last displayed pose.
++unsafe fn sync(h:HWND){
++    if h.is_null(){return;}
++    if !motion::enabled() || IsIconic(h)!=0 || IsWindowVisible(h)==0 ||
++        DIALOG.with_borrow(|d|d.is_some()) || SETTINGS.get().is_some(){
++        if TIMER.take().is_some(){KillTimer(h,9);}
++        if !motion::enabled(){PHASE.set(0.);}
++    }else if TIMER.get().is_none(){
++        let now=Instant::now();
++        arm(h,now,now+PERIOD);
++    }
 +}
 +pub(crate) unsafe fn schedule(h:HWND){
-+    KillTimer(h,9);
-+    if motion::enabled() && IsIconic(h)==0 {SetTimer(h,9,33,None);}
++    OWNER.set(h);
++    // WM_SIZE and WM_SHOWWINDOW may already have cancelled timer 9.
++    KillTimer(h,9);TIMER.set(None);
++    sync(h);
 +}
-+pub(crate) unsafe fn stop(h:HWND){KillTimer(h,9);DISC.take();}
++pub(crate) unsafe fn stop(h:HWND){
++    KillTimer(h,9);TIMER.set(None);PHASE.set(0.);OWNER.set(null_mut());DISC.take();
++}
 +impl Disc{
 +    unsafe fn compose(&mut self){
 +        let size=self.n as usize;
 +        let accent=cursor::accent();
-+        let tick=if motion::enabled(){START.with(|t|t.elapsed().as_millis() as u64/32)}else{0};
-+        if self.last==Some((accent,tick)){return;}
-+        let time=(tick%250) as f32*0.032;
-+        let pixels=prism::shade(size,accent,time).unwrap_or_else(||pearl::shade(size,accent,time));
++        let time=PHASE.get() as f32;
++        if self.last!=Some((accent,time)){
++            self.pixels=prism::shade(size,accent,time).unwrap_or_else(||pearl::shade(size,accent,time));
++            self.last=Some((accent,time));
++        }
 +        // GDI batches BitBlt. Drain it before reading or reusing either DIB.
 +        GdiFlush();
 +        let bg=std::slice::from_raw_parts(self.glass.bits,size*size*4);
 +        let dst=std::slice::from_raw_parts_mut(self.layer.bits,size*size*4);
-+        for ((d,b),p) in dst.chunks_exact_mut(4).zip(bg.chunks_exact(4)).zip(pixels.chunks_exact(4)){
++        for ((d,b),p) in dst.chunks_exact_mut(4).zip(bg.chunks_exact(4)).zip(self.pixels.chunks_exact(4)){
 +            let inv=255-p[3] as u16;
 +            for i in 0..3{d[i]=p[i].saturating_add(((b[i] as u16*inv+127)/255) as u8);}
 +            d[3]=255;
 +        }
-+        self.last=Some((accent,tick));
 +    }
 +    unsafe fn copy(&self,dc:HDC){
 +        BitBlt(dc,self.x,self.y,self.n,self.n,self.layer.dc,0,0,SRCCOPY);
@@ -6574,25 +6784,33 @@ new file mode 100644
 +}
 +pub(crate) unsafe fn draw(dc:HDC,x:i32,y:i32,n:i32)->bool{
 +    if !(1..=512).contains(&n){return false;}
++    sync(OWNER.get());
 +    DISC.with_borrow_mut(|slot|{
 +        if slot.as_ref().is_none_or(|v|v.n!=n){
 +            let glass=Surface::new(dc,n,n);
 +            let layer=Surface::new(dc,n,n);
 +            if glass.bits.is_null()||layer.bits.is_null(){return false;}
-+            *slot=Some(Disc{x,y,n,glass,layer,last:None});
++            *slot=Some(Disc{x,y,n,glass,layer,last:None,pixels:Vec::new()});
 +        }
 +        let v=slot.as_mut().unwrap();
 +        v.x=x;v.y=y;
 +        if BitBlt(v.glass.dc,0,0,n,n,dc,x,y,SRCCOPY)==0{return false;}
-+        v.last=None;
 +        v.compose();
 +        v.copy(dc);
 +        true
 +    })
 +}
 +pub(crate) unsafe fn frame(hwnd:HWND){
-+    if !motion::enabled()||IsIconic(hwnd)!=0||IsWindowVisible(hwnd)==0||
-+        DIALOG.with_borrow(|d|d.is_some())||SETTINGS.get().is_some(){return;}
++    if OWNER.get()!=hwnd{return;}
++    sync(hwnd);
++    let Some((last,due))=TIMER.get() else{return;};
++    let now=Instant::now();
++    if now+Duration::from_millis(1)<due{return;}
++    // Correct millisecond timer drift without quantising shader time or
++    // replaying missed frames after a busy UI thread.
++    let next=if now>=due+PERIOD{now+PERIOD}else{due+PERIOD};
++    arm(hwnd,now,next);
++    PHASE.set((PHASE.get()+now.duration_since(last).as_secs_f64())%8.);
 +    DISC.with_borrow_mut(|slot|{
 +        if let Some(v)=slot{
 +            let dc=GetDC(hwnd);
@@ -6716,7 +6934,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
      if id == ID_OK || id == ID_CANCEL {
          return close_dialog(hwnd, id == ID_OK);
      }
-@@ -91,17 +86,57 @@
+@@ -91,17 +86,54 @@
          return;
      }
      let repaint = || InvalidateRect(hwnd, null(), 0);
@@ -6741,24 +6959,21 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
 +        else if id==preview::APPLY && !cursor::linked(){
 +            preview::NOTICE.set(Some(cursor::apply_windows().err().unwrap_or_else(||t!("Цвет применён к Windows","Windows accent updated").to_owned())));
 +        }
-+        else if (motion::TINT..motion::LINK).contains(&id){cursor::adjust(hwnd,id-motion::TINT);}
-+        else if (motion::LINK..motion::LINK+6).contains(&id){cursor::inherit(id-motion::LINK);}
++        else if (motion::TINT..motion::LINK).contains(&id){cursor::adjust(hwnd,preview::CHANNELS[id-motion::TINT]);}
++        else if (motion::LINK..motion::LINK+preview::CHANNELS.len()).contains(&id){cursor::inherit(preview::CHANNELS[id-motion::LINK]);}
 +        if let Some(i)=rows().find(|&i|PLUGINS[i].name=="wisp"){
-+            if INSTALLED[i].load(Relaxed){
-+                let stale=hybrid::stale("wisp");
-+                STALE[i].store(stale,Relaxed);PICK[i].store(stale,Relaxed);
-+            }
++            if INSTALLED[i].load(Relaxed){let st=hybrid::stale("wisp"); STALE[i].store(st,Relaxed);PICK[i].store(st,Relaxed);}
 +        }
 +        motion::kick(hwnd);repaint();return;
 +    }
 +    if id>=ID_CHECK{motion::change(hwnd,id-ID_CHECK);}
      match (PAGE.get(), id) {
-+        (_,motion::MIN)=>{ShowWindow(hwnd,SW_MINIMIZE);}
-+        (_,motion::CLOSE)=>{PostMessageW(hwnd,WM_CLOSE,0,0);}
-+        (0,motion::SWATCH..=motion::REVERSE)=>{
-+            if cursor::adjust(hwnd,id-motion::SWATCH+3){
-+                motion::kick(hwnd);
-+                repaint();
++        (0,motion::SWATCH..=motion::REVERSE | motion::TRANSPARENT) if preview::ACTIVE.get()=>{
++            let channel=match id{motion::REVERSE=>6,motion::TRANSPARENT=>9,_=>preview::POINTERS[id-motion::SWATCH]};
++            let old=cursor::options().transparent;
++            if cursor::adjust(hwnd,channel){
++                motion::transparency(old);
++                motion::kick(hwnd);repaint();
 +            }
 +        }
          (_, ID_LANG) => {
@@ -6776,7 +6991,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
          }
          (0, ID_UPD_PAGE) => {
              open_update_page();
-@@ -112,16 +147,11 @@
+@@ -112,16 +144,11 @@
              repaint();
          }
          (0, ID_TRY) => {
@@ -6796,7 +7011,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
              ok: t!("Удалить всё", "Remove all", ar: "إزالة الكل", ja: "すべて削除", pt: "Remover tudo", zh: "全部移除", es: "Quitar todo", de: "Alles entfernen", fr: "Tout supprimer", tr: "Hepsini kaldır", tw: "全部移除", uk: "Видалити все").into(),
              danger: true,
              act: Act::Rollback,
-@@ -146,7 +176,18 @@
+@@ -146,7 +173,18 @@
          (0, ID_MAIN) if UPD_ONLY.get() => {
              ask(hwnd, Dialog {
                  title: t!("Обновить выбранные?", "Update the selected?", ar: "هل تريد تحديث المحددة؟", ja: "選択したものを更新しますか?", pt: "Atualizar os selecionados?", zh: "更新所选项目？", es: "¿Actualizar lo seleccionado?", tw: "要更新所選項目嗎？", uk: "Оновити вибрані?").into(),
@@ -6816,7 +7031,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
                  ok: t!("Обновить", "Update", ar: "التحديث", ja: "更新", pt: "Atualizar", zh: "更新", es: "Actualizar", tw: "更新", uk: "Оновити").into(),
                  danger: false,
                  act: Act::UpdatePicked,
-@@ -163,15 +204,12 @@
+@@ -163,15 +201,12 @@
                      SELECTED[o].store(v, Relaxed);
                  }
                  DRAGGED.set(memory);
@@ -6833,7 +7048,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
              let mut text = String::new();
              if !add.is_empty() {
                  text.push_str(&tf!("Будет установлено: {}.", "To be installed: {}.", ar: "ستُثبّت: {}.", ja: "インストールされるもの: {}。", pt: "Serão instalados: {}.", zh: "将安装：{}。", es: "Se instalará: {}.", de: "Wird installiert: {}.", fr: "À installer : {}.", tr: "Yüklenecek: {}.", tw: "將安裝：{}。", uk: "Буде встановлено: {}.", names(&add)));
-@@ -180,24 +218,15 @@
+@@ -180,24 +215,15 @@
                  if !text.is_empty() {
                      text.push('\n');
                  }
@@ -6861,7 +7076,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
                  (t!("Удалить выбранное?", "Remove the selected?", ar: "هل تريد إزالة المحددة؟", ja: "選択したものを削除しますか?", pt: "Remover os selecionados?", zh: "移除所选项目？", es: "¿Quitar lo seleccionado?", de: "Auswahl entfernen?", fr: "Supprimer les éléments sélectionnés ?", tr: "Seçilenler kaldırılsın mı?", tw: "要移除選取的項目嗎？", uk: "Видалити вибране?"), t!("Удалить", "Remove", ar: "إزالة", ja: "削除", pt: "Remover", zh: "移除", es: "Quitar", de: "Entfernen", fr: "Supprimer", tr: "Kaldır", tw: "移除", uk: "Видалити"), true)
              } else if rm.is_empty() {
                  (t!("Установить выбранное?", "Install the selected?", ar: "هل تريد تثبيت المحددة؟", ja: "選択したものをインストールしますか?", pt: "Instalar os selecionados?", zh: "安装所选项目？", es: "¿Instalar lo seleccionado?", de: "Auswahl installieren?", fr: "Installer les éléments sélectionnés ?", tr: "Seçilenler yüklensin mi?", tw: "要安裝選取的項目嗎？", uk: "Установити вибране?"), t!("Установить", "Install", ar: "تثبيت", ja: "インストール", pt: "Instalar", zh: "安装", es: "Instalar", de: "Installieren", fr: "Installer", tr: "Yükle", tw: "安裝", ko: "설치", uk: "Установити"), false)
-@@ -206,12 +235,6 @@
+@@ -206,12 +232,6 @@
              };
              ask(hwnd, Dialog { title: title.into(), text, ok: ok.into(), danger, act: Act::InstallAll });
          }
@@ -6874,7 +7089,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
          (3, ID_BACK) => {
              reset_selection();
              MSG.lock().unwrap().0.clear();
-@@ -228,12 +251,34 @@
+@@ -228,12 +248,34 @@
  
  pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
      match msg {
@@ -6909,7 +7124,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
                  InvalidateRect(hwnd, null(), 0);
              }
              let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
-@@ -245,6 +290,7 @@
+@@ -245,6 +287,7 @@
          }
          WM_MOUSELEAVE => {
              HOVER.set(None);
@@ -6917,7 +7132,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
              InvalidateRect(hwnd, null(), 0);
          }
          WM_LBUTTONUP => {
-@@ -263,12 +309,16 @@
+@@ -263,12 +306,16 @@
              _ => {}
          },
          WM_LANG_DONE => lang_changed(hwnd, wp != 0),
@@ -6938,15 +7153,52 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
 diff --git a/src/ui/lang.rs b/src/ui/lang.rs
 --- a/src/ui/lang.rs
 +++ b/src/ui/lang.rs
-@@ -26,47 +26,36 @@
+@@ -1,170 +1,248 @@
+-//! The language list.
++//! A two-column, keyboard-accessible language picker anchored to the footer.
+ use super::*;
+-
+-thread_local! { pub(crate) static LANG_OPEN: Cell<Option<HWND>> = const { Cell::new(None) }; } // the open language list
+-thread_local! { pub(crate) static LANG_PARENT: Cell<Option<HWND>> = const { Cell::new(None) }; } // the window it belongs to
+-thread_local! { pub(crate) static LANG_HOVER: Cell<usize> = const { Cell::new(usize::MAX) }; }
+-thread_local! { pub(crate) static LANG_ANIM: Cell<Option<(std::time::Instant, i32, i32)>> = const { Cell::new(None) }; } // opened at, final x, y
+-pub(crate) const LANG_ANIM_MS: f32 = 160.0;
+-pub(crate) const WM_LANG_DONE: u32 = WM_APP + 9; // a language was picked in the list: say that a restart is needed
++use std::{cell::RefCell, time::Instant};
++
++thread_local! {
++    pub(crate) static LANG_OPEN: Cell<Option<HWND>> = const { Cell::new(None) };
++    static PARENT: Cell<Option<HWND>> = const { Cell::new(None) };
++    static HOVER: Cell<Option<usize>> = const { Cell::new(None) };
++    static SELECTED: Cell<usize> = const { Cell::new(0) };
++    static ACTIVE: Cell<usize> = const { Cell::new(0) };
++    static SURFACE: RefCell<Option<MenuSurface>> = const { RefCell::new(None) };
++    static OPENING: Cell<Option<Instant>> = const { Cell::new(None) };
++}
++pub(crate) const WM_LANG_DONE: u32 = WM_APP + 9;
+ pub(crate) const LANGS: [i18n::Lang; 14] = [i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Ja, i18n::Lang::Pt, i18n::Lang::Zh, i18n::Lang::Cs, i18n::Lang::Es, i18n::Lang::De, i18n::Lang::Fr, i18n::Lang::Tr, i18n::Lang::ZhTw, i18n::Lang::Ko, i18n::Lang::Uk, i18n::Lang::Ar];
  
- pub(crate) unsafe fn paint_lang_list(h: HWND) {
-     let mut ps: PAINTSTRUCT = zeroed();
+-pub(crate) unsafe fn lang_scale() -> f32 {
+-    let dc = GetDC(null_mut());
+-    let s = GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0;
+-    ReleaseDC(null_mut(), dc);
+-    s
+-}
+-
+-/// The item of the open list under `y` (device px), if any.
+-pub(crate) fn lang_item_at(y: i32, s: f32) -> Option<usize> {
+-    let pad = (4.0 * s) as i32;
+-    let h = (LANG_ITEM_H * s) as i32;
+-    let i = (y - pad) / h.max(1);
+-    (y >= pad && (i as usize) < LANGS.len()).then_some(i as usize)
+-}
+-
+-pub(crate) unsafe fn paint_lang_list(h: HWND) {
+-    let mut ps: PAINTSTRUCT = zeroed();
 -    let dc = BeginPaint(h, &mut ps);
-+    let target = BeginPaint(h, &mut ps);
-     let mut rc: RECT = zeroed();
-     GetClientRect(h, &mut rc);
-     let s = lang_scale();
+-    let mut rc: RECT = zeroed();
+-    GetClientRect(h, &mut rc);
+-    let s = lang_scale();
 -    let bg = CreateSolidBrush(PANEL);
 -    FillRect(dc, &rc, bg);
 -    DeleteObject(bg);
@@ -6966,25 +7218,7 @@ diff --git a/src/ui/lang.rs b/src/ui/lang.rs
 -            let b = CreateSolidBrush(lerp(PANEL, TEXT, 0.1));
 -            FillRect(dc, &r, b);
 -            DeleteObject(b);
-+    let dc=CreateCompatibleDC(target);
-+    let bmp=CreateCompatibleBitmap(target,rc.right,rc.bottom);
-+    let old=SelectObject(dc,bmp);
-+    let mut g=null_mut();
-+    GdipCreateFromHDC(dc,&mut g);
-+    GdipSetSmoothingMode(g,SmoothingModeAntiAlias);
-+    let ui=Ui{dc,g,s};
-+    let width=rc.right as f32/s;
-+    let height=rc.bottom as f32/s;
-+    ui.gradient([0.,0.,width,height],lerp(rgb(20,22,38),cursor::accent(),0.15),rgb(15,18,29));
-+    let accent=cursor::accent();
-+    let current=i18n::lang();
-+    for (i,lang) in LANGS.iter().enumerate() {
-+        let y=((4.*s) as i32+i as i32*(LANG_ITEM_H*s) as i32)as f32/s;
-+        let selected=*lang==current;
-+        let hover=LANG_HOVER.get()==i;
-+        if hover||selected{
-+            ui.shape([4.,y,width-4.,y+LANG_ITEM_H],10.,argb(if selected{accent}else{TEXT},if hover{60}else{40}));
-         }
+-        }
 -        let cur = *l == i18n::lang();
 -        let f = SelectObject(dc, font);
 -        SetBkMode(dc, TRANSPARENT as i32);
@@ -7000,37 +7234,334 @@ diff --git a/src/ui/lang.rs b/src/ui/lang.rs
 -            DeleteObject(icon);
 -        }
 -        SelectObject(dc, f);
-+        let mid=DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS;
-+        ui.text(lang.name(),[13.,y,width-7.,y+LANG_ITEM_H],13.,if selected{600}else{400},TEXT,mid);
-     }
+-    }
 -    DeleteObject(font);
-+    typeface::flush(&ui,rc.right,rc.bottom);
-+    GdipDeleteGraphics(g);
-+    BitBlt(target,0,0,rc.right,rc.bottom,dc,0,0,SRCCOPY);
-+    SelectObject(dc,old);DeleteObject(bmp);DeleteDC(dc);
-     EndPaint(h, &ps);
- }
- 
-@@ -159,9 +148,16 @@
-     LANG_HOVER.set(usize::MAX);
-     LANG_PARENT.set(Some(hwnd));
-     LANG_OPEN.set(Some(list));
+-    EndPaint(h, &ps);
+-}
+-
+-pub(crate) unsafe extern "system" fn lang_list_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
++const ROWS: usize = LANGS.len()/2;
++const WIDTH: f32 = 344.;
++const PAD_IN: f32 = 14.;
++const ROW_STEP: f32 = LANG_ITEM_H+4.;
++const HEIGHT: f32 = 2.*PAD_IN+ROWS as f32*ROW_STEP-4.;
++const SHADOW: f32 = 18.;
++const RADIUS: f32 = 25.;
++
++fn cell(i:usize)->Box4 {
++    let w=(WIDTH-2.*PAD_IN-8.)/2.;
++    let x=SHADOW+PAD_IN+(i%2) as f32*(w+8.);
++    let y=SHADOW+PAD_IN+(i/2) as f32*ROW_STEP;
++    [x,y,x+w,y+LANG_ITEM_H]
++}
++
++fn item_at(lp:LPARAM)->Option<usize> {
++    let s=SURFACE.with_borrow(|slot|slot.as_ref().map(|p|p.scale))?;
++    let (x,y)=(lp as i16 as f32/s,(lp>>16) as i16 as f32/s);
++    (0..LANGS.len()).find(|&i|{
++        let [l,t,r,b]=cell(i);
++        (l..r).contains(&x)&&(t..b).contains(&y)
++    })
++}
++
++fn current()->usize {
++    let lang=i18n::lang();
++    LANGS.iter().position(|&l|l==lang).unwrap_or(0)
++}
++
++// One premultiplied layer for the popup and its shadow. During opening only
++// its position and opacity change, without rasterizing text again.
++struct MenuSurface {
++    dc:HDC, bmp:HBITMAP, old:HGDIOBJ, bits:*mut u8,
++    scale:f32, origin:POINT, size:SIZE,
++}
++impl Drop for MenuSurface {
++    fn drop(&mut self){unsafe{
++        SelectObject(self.dc,self.old);
++        DeleteObject(self.bmp);
++        DeleteDC(self.dc);
++    }}
++}
++impl MenuSurface {
++    unsafe fn new(parent:HWND)->Option<Self>{
++        let mut m:MONITORINFO=zeroed();
++        m.cbSize=size_of::<MONITORINFO>() as u32;
++        if GetMonitorInfoW(MonitorFromWindow(parent,MONITOR_DEFAULTTONEAREST),&mut m)==0{return None;}
++        let work=m.rcWork;
++        let b=lang_box();
++        let k=scale();
++        let mut pt=POINT{x:((b[0]+b[2])*0.5*k).round() as i32,y:(b[1]*k).round() as i32};
++        ClientToScreen(parent,&mut pt);
++        let s=k.min((work.right-work.left) as f32/(WIDTH+2.*SHADOW))
++            .min((work.bottom-work.top) as f32/(HEIGHT+2.*SHADOW));
++        if s<=0.{return None;}
++        let px=|n:f32|(n*s).round() as i32;
++        let size=SIZE{cx:px(WIDTH+2.*SHADOW),cy:px(HEIGHT+2.*SHADOW)};
++        let origin=POINT{x:(pt.x-size.cx/2).clamp(work.left,work.right-size.cx),
++            y:(pt.y-px(HEIGHT+SHADOW+9.)).clamp(work.top,work.bottom-size.cy)};
++        let mut bi:BITMAPINFO=zeroed();
++        bi.bmiHeader.biSize=size_of::<BITMAPINFOHEADER>() as u32;
++        bi.bmiHeader.biWidth=size.cx;
++        bi.bmiHeader.biHeight= -size.cy;
++        bi.bmiHeader.biPlanes=1;
++        bi.bmiHeader.biBitCount=32;
++        let dc=CreateCompatibleDC(null_mut());
++        if dc.is_null(){return None;}
++        let mut bits=null_mut();
++        let bmp=CreateDIBSection(dc,&bi,DIB_RGB_COLORS,&mut bits,null_mut(),0);
++        if bmp.is_null(){DeleteDC(dc);return None;}
++        let old=SelectObject(dc,bmp);
++        Some(Self{dc,bmp,old,bits:bits.cast(),scale:s,origin,size})
++    }
++    unsafe fn render(&self){
++        let mut g=null_mut();
++        if GdipCreateFromHDC(self.dc,&mut g)!=0{return;}
++        GdipSetSmoothingMode(g,SmoothingModeAntiAlias);
++        let ui=Ui{dc:self.dc,g,s:self.scale};
++        let accent=cursor::accent();
++        ui.gradient([0.,0.,WIDTH+2.*SHADOW,HEIGHT+2.*SHADOW],
++            lerp(PANEL,accent,0.105),lerp(PANEL,accent,0.028));
++        let selected=SELECTED.get();
++        for (i,lang) in LANGS.iter().enumerate(){
++            let hot=HOVER.get()==Some(i);
++            let b=cell(i);
++            let fg=if i==selected {
++                let fill=if hot{lerp(accent,TEXT,0.065)}else{accent};
++                ui.shape(b,19.,argb(fill,255));
++                motion::contrast(fill)
++            }else{
++                ui.shape(b,19.,argb(TEXT,if hot{35}else{10}));
++                TEXT
++            };
++            ui.text(lang.name(),b,14.,if i==selected{600}else{450},fg,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
++        }
++        GdipDeleteGraphics(g);
++        typeface::flush(&ui,self.size.cx,self.size.cy);
++        GdiFlush();
++        // Signed distance gives subpixel corners at fractional DPI. Keep the
++        // text opaque, lower the shadow slightly and feather it out to zero.
++        let (w,h)=(self.size.cx as usize,self.size.cy as usize);
++        let bytes=std::slice::from_raw_parts_mut(self.bits,w*h*4);
++        for (j,row) in bytes.chunks_exact_mut(w*4).enumerate(){
++            let y=(j as f32+0.5)/self.scale-SHADOW-HEIGHT*0.5;
++            let dy=(y.abs()-HEIGHT*0.5+RADIUS).max(0.);
++            for (i,pixel) in row.chunks_exact_mut(4).enumerate(){
++                let x=(i as f32+0.5)/self.scale-SHADOW-WIDTH*0.5;
++                let dx=(x.abs()-WIDTH*0.5+RADIUS).max(0.);
++                let d=(dx*dx+dy*dy).sqrt()-RADIUS;
++                if d*self.scale< -1.5{pixel[3]=255;continue;}
++                let cover=(0.5-d*self.scale).clamp(0.,1.);
++                let rim=(1.5-d.abs()*self.scale).clamp(0.,1.)*0.09;
++                let sy=((y-3.).abs()-HEIGHT*0.5+RADIUS).max(0.);
++                let shade=(1.-((dx*dx+sy*sy).sqrt()-RADIUS)/15.).clamp(0.,1.);
++                for c in &mut pixel[..3]{*c=((*c as f32*(1.-rim)+255.*rim)*cover).round() as u8;}
++                pixel[3]=(255.*cover+88.*shade*shade*(1.-cover)).round() as u8;
++            }
++        }
++    }
++}
++
++unsafe fn present(h:HWND,repaint:bool)->bool{
++    let t=OPENING.get().map_or(1.,|v|(v.elapsed().as_secs_f32()/0.185).min(1.));
++    let ease=1.-(1.-t).powi(3);
++    if t>=1. && OPENING.take().is_some(){KillTimer(h,1);}
++    SURFACE.with_borrow(|slot|{
++        let Some(menu)=slot else{return false};
++        if repaint{menu.render();}
++        let to=POINT{x:menu.origin.x,y:menu.origin.y+(9.*menu.scale*(1.-ease)).round() as i32};
++        let blend=BLENDFUNCTION{BlendOp:0,BlendFlags:0,SourceConstantAlpha:(ease*255.) as u8,AlphaFormat:1};
++        UpdateLayeredWindow(h,null_mut(),&to,&menu.size,menu.dc,&POINT{x:0,y:0},0,&blend,ULW_ALPHA)!=0
++    })
++}
++
++unsafe fn highlight(h:HWND,i:Option<usize>){
++    if let Some(n)=i{ACTIVE.set(n);}
++    if HOVER.replace(i)!=i{present(h,true);}
++}
++unsafe fn close_menu(h:HWND,choice:Option<usize>){
++    let p=PARENT.get();
++    LANG_OPEN.set(None);
++    DestroyWindow(h);
++    if let Some(parent)=p.filter(|&p|IsWindow(p)!=0){
++        if GetForegroundWindow()==parent{SetFocus(parent);}
++        if let Some(i)=choice.filter(|&i|i!=SELECTED.get()){
++            let written=i18n::set_lang(LANGS[i]);
++            PostMessageW(parent,WM_LANG_DONE,written as usize,0);
++        }
++    }
++}
++
++unsafe extern "system" fn lang_list_proc(h:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
+     match msg {
+-        WM_PAINT => {
+-            paint_lang_list(h);
+-            0
+-        }
+-        WM_MOUSEMOVE => {
+-            let s = lang_scale();
+-            let y = (lp >> 16) as i16 as i32;
+-            let i = lang_item_at(y, s).unwrap_or(usize::MAX);
+-            if i != LANG_HOVER.get() {
+-                LANG_HOVER.set(i);
+-                InvalidateRect(h, null(), 0);
+-            }
+-            let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+-            TrackMouseEvent(&mut t);
+-            0
+-        }
+-        WM_MOUSELEAVE => {
+-            LANG_HOVER.set(usize::MAX);
+-            InvalidateRect(h, null(), 0);
+-            0
+-        }
+-        WM_LBUTTONUP => {
+-            let s = lang_scale();
+-            let y = (lp >> 16) as i16 as i32;
+-            if let Some(i) = lang_item_at(y, s) {
+-                let written = i18n::set_lang(LANGS[i]);
+-                // the installer repaints itself; the other programs read lang.txt when they start
+-                if let Some(parent) = LANG_PARENT.get() {
+-                    PostMessageW(parent, WM_LANG_DONE, written as usize, 0);
+-                }
+-            }
++        WM_ERASEBKGND=>return 1,
++        WM_PAINT=>{ValidateRect(h,null());}
++        // Layered windows do not receive the usual WM_PAINT drawing pass.
++        WM_PRINTCLIENT|WM_PRINT if wp!=0=>{
++            SURFACE.with_borrow(|slot|if let Some(menu)=slot{
++                let blend=BLENDFUNCTION{BlendOp:0,BlendFlags:0,SourceConstantAlpha:255,AlphaFormat:1};
++                let (w,h)=(menu.size.cx,menu.size.cy);
++                GdiAlphaBlend(wp as HDC,0,0,w,h,menu.dc,0,0,w,h,blend);
++            });
++        }
++        LB_GETCOUNT=>return LANGS.len() as isize,
++        LB_GETCURSEL=>return SELECTED.get() as isize,
++        LB_GETCARETINDEX=>return ACTIVE.get() as isize,
++        LB_ITEMFROMPOINT=>return item_at(lp).map_or(1<<16,|i|i as isize),
++        WM_MOUSEMOVE=>highlight(h,item_at(lp)),
++        WM_LBUTTONUP=>close_menu(h,item_at(lp)),
++        WM_RBUTTONUP=>close_menu(h,None),
++        WM_KEYDOWN=>{
++            let i=ACTIVE.get();
++            let n=LANGS.len();
++            let next=match wp as u16{
++                VK_UP=>(i+n-2)%n,
++                VK_DOWN=>(i+2)%n,
++                VK_LEFT|VK_RIGHT=>i^1,
++                VK_HOME=>0,
++                VK_END=>n-1,
++                VK_ESCAPE=>{close_menu(h,None);return 0;}
++                VK_RETURN|VK_SPACE=>{close_menu(h,Some(i));return 0;}
++                _=>return DefWindowProcW(h,msg,wp,lp),
++            };
++            highlight(h,Some(next));
++        }
++        WM_SETTINGCHANGE|WM_THEMECHANGED=>{present(h,true);}
++        WM_TIMER if wp==1=>{present(h,false);}
++        WM_KILLFOCUS|WM_CANCELMODE|WM_CAPTURECHANGED if LANG_OPEN.get()==Some(h)=>{
++            LANG_OPEN.set(None);
+             DestroyWindow(h);
+-            0
+-        }
+-        WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
+-            DestroyWindow(h);
+-            0
+-        }
+-        WM_KILLFOCUS => {
+-            DestroyWindow(h);
+-            0
+-        }
+-        WM_TIMER => {
+-            // opening animation: fades in while sliding up into place, ease-out
+-            if let Some((t0, x, y)) = LANG_ANIM.get() {
+-                let t = (t0.elapsed().as_secs_f32() * 1000.0 / LANG_ANIM_MS).min(1.0);
+-                let e = 1.0 - (1.0 - t).powi(3);
+-                SetLayeredWindowAttributes(h, 0, (255.0 * e) as u8, LWA_ALPHA);
+-                SetWindowPos(h, null_mut(), x, y + (8.0 * lang_scale() * (1.0 - e)) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+-                if t >= 1.0 {
+-                    KillTimer(h, 1);
+-                    LANG_ANIM.set(None);
+-                }
+-            }
+-            0
+-        }
+-        WM_DESTROY => {
++        }
++        WM_DESTROY=>{
+             LANG_OPEN.set(None);
+-            LANG_ANIM.set(None);
+-            if let Some(p) = LANG_PARENT.get() {
+-                InvalidateRect(p, null(), 0); // the caret points up again
+-            }
+-            0
+-        }
+-        _ => DefWindowProcW(h, msg, wp, lp),
+-    }
+-}
+-
+-/// Opens the language list above its box in the footer.
+-pub(crate) unsafe fn open_lang_list(hwnd: HWND) {
+-    if LANG_OPEN.get().is_some() {
+-        return;
+-    }
+-    let s = lang_scale();
+-    let hi = GetModuleHandleW(null());
+-    let cls = wide(LANG_LIST);
+-    let wc = WNDCLASSW { lpfnWndProc: Some(lang_list_proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: cls.as_ptr(), ..zeroed() };
++            if GetCapture()==h{ReleaseCapture();}
++            OPENING.set(None);
++            KillTimer(h,1);
++            SURFACE.take();
++            if let Some(p)=PARENT.take(){InvalidateRect(p,null(),0);}
++        }
++        _=>return DefWindowProcW(h,msg,wp,lp),
++    }
++    0
++}
++
++pub(crate) unsafe fn open_lang_list(hwnd:HWND){
++    if LANG_OPEN.get().is_some(){return;}
++    let Some(menu)=MenuSurface::new(hwnd) else{return};
++    let hi=GetModuleHandleW(null());
++    let cls=wide(LANG_LIST);
++    let wc=WNDCLASSW{lpfnWndProc:Some(lang_list_proc),hInstance:hi,hCursor:LoadCursorW(null_mut(),IDC_ARROW),
++        lpszClassName:cls.as_ptr(),..zeroed()};
+     RegisterClassW(&wc);
+-    let (b, ws) = (lang_box(), scale()); // the window's scale: smaller than the list's on a small screen
+-    let w = ((b[2] - b[0]) * ws) as i32;
+-    let h = ((LANG_ITEM_H * LANGS.len() as f32 + 8.0) * s) as i32;
+-    let mut pt = POINT { x: (b[0] * ws) as i32, y: (b[1] * ws) as i32 - 2 - h };
+-    ClientToScreen(hwnd, &mut pt);
+-    let list = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, cls.as_ptr(), null(), WS_POPUP, pt.x, pt.y, w, h, null_mut(), null_mut(), hi, null());
+-    LANG_HOVER.set(usize::MAX);
+-    LANG_PARENT.set(Some(hwnd));
+-    LANG_OPEN.set(Some(list));
 -    SetLayeredWindowAttributes(list, 0, 0, LWA_ALPHA);
 -    LANG_ANIM.set(Some((std::time::Instant::now(), pt.x, pt.y)));
 -    SetTimer(list, 1, 10, None);
-+    let corner=(50.*s).round() as i32;
-+    let region=CreateRoundRectRgn(0,0,w+1,h+1,corner,corner);
-+    if !region.is_null() && SetWindowRgn(list,region,1)==0{DeleteObject(region);}
-+    if motion::enabled(){
-+        SetLayeredWindowAttributes(list, 0, 0, LWA_ALPHA);
-+        LANG_ANIM.set(Some((std::time::Instant::now(), pt.x, pt.y)));
-+        SetTimer(list, 1, 10, None);
-+    }else{
-+        SetLayeredWindowAttributes(list, 0, 255, LWA_ALPHA);
+-    ShowWindow(list, SW_SHOW);
+-    SetForegroundWindow(list);
+-    InvalidateRect(hwnd, null(), 0); // the caret points down while the list is open
++    let h=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_LAYERED,cls.as_ptr(),null(),WS_POPUP,
++        menu.origin.x,menu.origin.y,menu.size.cx,menu.size.cy,hwnd,null_mut(),hi,null());
++    if h.is_null(){return;}
++    SURFACE.set(Some(menu));
++    PARENT.set(Some(hwnd));
++    LANG_OPEN.set(Some(h));
++    HOVER.set(None);
++    SELECTED.set(current());
++    ACTIVE.set(SELECTED.get());
++    if motion::enabled()&&SetTimer(h,1,16,None)!=0{OPENING.set(Some(Instant::now()));}
++    if !present(h,true){DestroyWindow(h);return;}
++    ShowWindow(h,SW_SHOW);
++    if IsWindow(h)!=0{
++        SetFocus(h);
++        if GetFocus()==h{SetCapture(h);}else{DestroyWindow(h);}
++        InvalidateRect(hwnd,null(),0);
 +    }
-     ShowWindow(list, SW_SHOW);
-     SetForegroundWindow(list);
-     InvalidateRect(hwnd, null(), 0); // the caret points down while the list is open
+ }
+ 
+ /// The status line after a language switch: the other programs follow lang.txt at once. `written` is false
 diff --git a/src/ui/layout.rs b/src/ui/layout.rs
 --- a/src/ui/layout.rs
 +++ b/src/ui/layout.rs
@@ -7128,18 +7659,20 @@ diff --git a/src/ui/motion.rs b/src/ui/motion.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/ui/motion.rs
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,158 @@
 +//! Finite transitions. No per-frame timer after settling.
 +use super::*;
 +use std::time::Instant;
 +pub const MIN:usize=21;
 +pub const CLOSE:usize=22;
-+pub const SWATCH:usize=24;
++pub const SWATCH:usize=23;
 +pub const REVERSE:usize=27;
++pub const TRANSPARENT:usize=49;
++pub const ALPHA_SLIDE:usize=32;
 +thread_local! {
 +    static OPEN:Instant=Instant::now();
 +    static TICK:Cell<Option<Instant>>=const{Cell::new(None)};
-+    static SLIDES:Cell<[Option<(f32, bool, Instant)>;32]>=const{Cell::new([None;32])};
++    static SLIDES:Cell<[Option<(f32, bool, Instant)>;ALPHA_SLIDE+1]>=const{Cell::new([None;ALPHA_SLIDE+1])};
 +    static TAB:Cell<Option<(Box4,Box4,Instant)>>=const{Cell::new(None)};
 +    static SIDES:Cell<Option<(i32,Instant)>>=const{Cell::new(None)};
 +    static FROM:Cell<Option<usize>>=const{Cell::new(None)};
@@ -7170,13 +7703,19 @@ new file mode 100644
 +    kick(h);
 +}
 +pub unsafe fn change(h:HWND,i:usize){
-+    if !enabled() || i>=32 || i>=PLUGINS.len(){return;}
-+    frame();
++    if !enabled() || i>=ALPHA_SLIDE || i>=PLUGINS.len(){return;}
 +    let old=if UPD_ONLY.get(){PICK[i].load(Relaxed)}else{SELECTED[i].load(Relaxed)};
++    slide(i,old);
++    kick(h);
++}
++fn slide(i:usize,old:bool){
++    frame();
 +    let mut slides=SLIDES.get();
 +    slides[i]=Some((switch_pos(i,old),!old,Instant::now()));
 +    SLIDES.set(slides);
-+    kick(h);
++}
++pub fn transparency(old:bool){
++    if enabled() && old!=cursor::options().transparent{slide(ALPHA_SLIDE,old);}
 +}
 +pub fn enabled()->bool{ANIMATE.get()}
 +pub unsafe fn tick(h:HWND){
@@ -7200,7 +7739,7 @@ new file mode 100644
 +}
 +pub fn switch_pos(i:usize,on:bool)->f32{
 +    let end=if on{1.}else{0.};
-+    if !enabled() || i>=32{return end;}
++    if !enabled() || i>ALPHA_SLIDE{return end;}
 +    match SLIDES.get()[i]{
 +        Some((a,target,t)) if target==on=>a+(end-a)*settle(age(t)/0.29),
 +        _=>end,
@@ -7243,8 +7782,16 @@ new file mode 100644
 +    let p=if right==0{smooth(age(t)/0.23)}else{(age(t)/0.305).min(1.)};
 +    if p>=1. || !enabled(){SIDES.set(None);None}else{Some((right,p))}
 +}
-+pub fn swatch(i:usize)->Box4{let y=192.+55.*i as f32;[191.,y,315.,y+39.]}
-+pub const DIR:Box4=[191.,359.,315.,400.];
++pub fn swatch(i:usize)->Box4{
++    let y=[150.,198.,280.,328.][i];
++    [191.,y,315.,y+39.]
++}
++pub const ALPHA_BOX:Box4=[45.,371.,319.,411.];
++pub const DIR:Box4=[191.,416.,315.,455.];
++pub fn colour_row(i:usize)->(Box4,Box4,Box4){
++    let y=98.+66.*i as f32;
++    ([372.,y,946.,y+58.],[615.,y+8.,728.,y+50.],[737.,y+8.,931.,y+50.])
++}
 +pub unsafe fn header(u:&Ui,hover:Option<usize>,n:usize,_total:usize,label:&str){
 +    let mid=DT_CENTER|DT_VCENTER|DT_SINGLELINE;
 +    let white=rgb(245,243,255);
@@ -7265,7 +7812,7 @@ new file mode 100644
 +pub const DONE:usize=29;
 +pub const SYSTEM:usize=30;
 +pub const TINT:usize=31;
-+pub const LINK:usize=37;
++pub const LINK:usize=TINT+preview::CHANNELS.len();
 +thread_local!{pub static PALETTE:Cell<bool>=const{Cell::new(false)};}
 +pub fn contrast(c:u32)->u32{
 +    winrust_common::style::accent_ink(c)
@@ -7440,10 +7987,11 @@ diff --git a/src/ui/paint.rs b/src/ui/paint.rs
      EndPaint(hwnd, &ps);
  }
  
-@@ -91,45 +148,44 @@
+@@ -90,46 +147,47 @@
+ 
  pub(crate) unsafe fn footer(ui: &Ui, s: &State, hover: Option<usize>) {
      let hot = |id: usize| hover == Some(id);
-     let icons = winrust_common::style::icon_face();
+-    let icons = winrust_common::style::icon_face();
 -    ui.shape([0.0, DESK_H, WIN_W, WIN_H + 1.0], 0.0, argb(HEAD, 255));
      let link = |id: usize| if hot(id) { TEXT } else { LIT };
      let left = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
@@ -7489,9 +8037,14 @@ diff --git a/src/ui/paint.rs b/src/ui/paint.rs
      let lb = lang_box();
      let open = LANG_OPEN.get().is_some();
 -    ui.round(lb, 4.0, if hot(ID_LANG) || open { rgb(38, 54, 72) } else { HEAD }, if open { LIT } else { rgb(82, 98, 116) });
-+    ui.shape(lb,15.,argb(TEXT,if hot(ID_LANG)||open{36}else{20}));
-     ui.text(i18n::lang().name(), [lb[0] + 10.0, lb[1], lb[2] - 26.0, lb[3]], 13.0, 400, TEXT, left);
-     ui.text_in(if open { "\u{E70D}" } else { "\u{E70E}" }, [lb[2] - 22.0, lb[1], lb[2] - 8.0, lb[3]], 9.0, 400, DIM, DT_RIGHT | DT_SINGLELINE | DT_VCENTER, icons); // the list opens upwards
+-    ui.text(i18n::lang().name(), [lb[0] + 10.0, lb[1], lb[2] - 26.0, lb[3]], 13.0, 400, TEXT, left);
+-    ui.text_in(if open { "\u{E70D}" } else { "\u{E70E}" }, [lb[2] - 22.0, lb[1], lb[2] - 8.0, lb[3]], 9.0, 400, DIM, DT_RIGHT | DT_SINGLELINE | DT_VCENTER, icons); // the list opens upwards
++    let accent=cursor::accent();
++    let warm=motion::warmth(ID_LANG);
++    if open{ui.shape(lb,19.,argb(accent,255));}
++    else{ui.shape(lb,19.,argb(TEXT,25+(21.*warm)as u8));}
++    ui.text(i18n::lang().name(),lb,14.,if open{600}else{500},
++        if open{motion::contrast(accent)}else{TEXT},DT_CENTER|DT_VCENTER|DT_SINGLELINE);
      if let Some((id, label)) = secondary() {
          button(ui, back_box(), label, 1, hot(id));
      }
@@ -7504,99 +8057,91 @@ diff --git a/src/ui/pearl.rs b/src/ui/pearl.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/ui/pearl.rs
-@@ -0,0 +1,147 @@
-+//! Software counterpart of the Wisp shader. Coordinates run top to bottom,
-+//! colour inputs are Windows COLORREF, output is premultiplied BGRA8.
+@@ -0,0 +1,137 @@
++//! Software counterpart of Wisp's four-layer shader. Input is a Windows
++//! COLORREF, output is top-down premultiplied BGRA8.
 +
 +const PERIOD: f32 = 8.0;
 +
 +#[inline]
-+fn lobe(x: f32) -> f32 { (-x * x).exp2() }
-+
-+#[inline]
 +fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
 +
-+/// Render a square in physical pixels, with time measured in seconds.
++/// Signed distance to the two moving arcs, including their shared throat and tips.
++#[inline]
++fn divide(x: f32, y: f32, h: f32, width: f32) -> f32 {
++    let side = if x < 0.0 { -1.0 } else { 1.0 };
++    let vx = x / (width + 0.042 * side);
++    let vy = y - 0.5 * (h + side);
++    let arc = side * ((vx * vx + vy * vy).sqrt() - 0.5 * (1.0 - side * h));
++    let end_y = (y - h).abs().min((1.0 - y.abs()).abs());
++    let mut d = arc.abs().min((x * x + end_y * end_y).sqrt());
++    if y.abs() > 1.0 { d = d.min(x.abs()); }
++    if arc < 0.0 { -d } else { d }
++}
++
++/// Render a square in physical pixels. Only the interior moves during the eight-second loop.
 +pub(crate) fn shade(size: usize, colorref: u32, time: f32) -> Vec<u8> {
 +    if size == 0 { return Vec::new(); }
 +    let mut pixels = vec![0; size * size * 4];
-+    let center = size as f32 * 0.5;
-+    let radius = 0.46 * size as f32;
++    let center = 0.5 * size as f32;
++    let radius = center - 0.35;
 +    let inv = radius.recip();
-+
-+    // All motion is periodic. Reducing the phase before the trigonometry
-+    // gives the same pixels at the two ends of the loop.
 +    let beat = std::f32::consts::FRAC_PI_4 * time.rem_euclid(PERIOD);
-+    let (a, b, c) = (beat.sin(), (2.0 * beat).sin(), (3.0 * beat).sin());
-+    let base = 1.0 - 0.042 * a * a;
-+    let (squeeze, tilt, crest) = (0.045 * b, 0.085 * a, 0.029 * c);
-+    let (orbit, curl) = (0.78 * a + 0.26 * b, 0.82 * b - 0.33 * c);
-+    let neck = 0.29 * b + 0.07 * a;
-+    let sweep = 0.82 * (beat - 0.8).sin();
++    let (a, b) = (beat.sin(), (2.0 * beat).sin());
 +
-+    // Keep the three channels in output order. The high byte of a
-+    // COLORREF is never a channel or a style override in the application.
++    // Left study. Keep the geometry and gradient parameters together.
++    let (h, width, angle) = (0.095 * a, 1.0 - 0.052 * b, 0.11 * b);
++    let (lower_slope, upper_slope, depth) = (0.29, 0.19, 0.20);
++    let (sn, cs) = angle.sin_cos();
++
++    // Blend in straight colour, in output channel order, before resolving coverage.
 +    let accent = [16, 8, 0].map(|s| ((colorref >> s) & 255u32) as f32 / 255.0);
-+    let mid = (accent[2] + accent[1] + accent[0]) / 3.0;
-+    let vivid = accent.map(|v| (v + (v - mid) * 0.86).clamp(0.0, 1.0));
-+    let warm = [0.966, 0.982, 1.0];
-+    let dark = [0, 1, 2].map(|i| [0.035, 0.025, 0.025][i] + 0.685 * vivid[i]);
-+    let pearl = [0, 1, 2].map(|i| mix(accent[i], warm[i], 0.84));
-+    let shine = [0, 1, 2].map(|i| mix(accent[i], warm[i], 0.56));
-+
++    let lum = 0.213 * accent[2] + 0.715 * accent[1] + 0.072 * accent[0];
++    let t = ((lum - 0.81) / 0.19).clamp(0.0, 1.0);
++    let contrast = 0.32 * t * t * (3.0 - 2.0 * t);
++    let shadow = [0, 1, 2].map(|i| accent[i] * [0.31, 0.20, 0.22][i] + [0.05, 0.030, 0.028][i]);
++    let outside = (radius + 0.71) * (radius + 0.71);
 +    for (row, line) in pixels.chunks_exact_mut(size * 4).enumerate() {
-+        let v = (row as f32 + 0.5 - center) * inv;
-+        let v2 = v * v;
++        let y = row as f32 + 0.5 - center;
++        let v = y * inv;
++        let vy = v * cs;
++        let vx = v * sn;
 +        for (column, out) in line.chunks_exact_mut(4).enumerate() {
-+            let u = (column as f32 + 0.5 - center) * inv;
-+            let len = (u * u + v2).sqrt();
-+            let norm = len.max(0.00001).recip();
-+            let (ux, uy) = (u * norm, v * norm);
-+            let ux2 = ux * ux;
-+            let edge = base + squeeze * (ux2 - uy * uy) + tilt * (2.0 * ux * uy)
-+                + crest * ux * (4.0 * ux2 - 3.0);
-+            let coverage = (0.5 + (edge - len) * radius).clamp(0.0, 1.0);
-+            if coverage == 0.0 { continue; }
-+
-+            // Orbit the tips and twist the neck independently. Shading uses
-+            // the same moving coordinates as the two tangent semicircles.
-+            let inv_edge = edge.recip();
-+            let r = len * inv_edge;
-+            let turn = orbit - (1.0 - r * r).max(0.0) * curl;
-+            let (sn, cs) = turn.sin_cos();
-+            let x = (cs * u + sn * v) * inv_edge;
-+            let y = (cs * v - sn * u) * inv_edge;
-+            let x2 = x * x;
-+            let side = if x < 0.0 { -1.0 } else { 1.0 };
-+            let arc_y = y - 0.5 * (neck + side);
-+            let arc = ((x2 + arc_y * arc_y).sqrt() - 0.5 * (1.0 - side * neck)).abs();
-+            let tip = y.abs() - 1.0;
-+            let dy = y - neck;
-+            let d = arc.min((x2 + (tip * tip).min(dy * dy)).sqrt());
-+            // Continue the tangent into the subpixel feather at either tip.
-+            let d = if tip > 0.0 { d.min(x.abs()) } else { d };
-+            let split = (dy.abs() * (1.0 - dy.signum() * y)).max(0.0).sqrt().copysign(dy);
-+            let signed = if x >= split { d } else { -d };
-+            let f = (0.5 + signed * radius * edge / 1.32).clamp(0.0, 1.0);
-+            let light = f * f * (3.0 - 2.0 * f);
-+
-+            let wave = x + 0.66 * y + 0.15 * (3.0 * y + beat).sin();
-+            let ridge = wave - sweep;
-+            let gleam = lobe(ridge * 2.9);
-+            let ribbon = lobe((ridge + 0.05) * 11.5);
-+            let drift = 0.5 + 0.5 * (3.7 * wave - 2.0 * beat).sin();
-+            let rim = lobe((1.0 - r) * 36.0) * (0.5 + 0.5 * (3.2 * x + 2.4 * y - beat).cos());
-+            let glint = 0.048 * gleam + 0.045 * ribbon + 0.090 * rim;
-+            let shadow = 1.0 - 0.22 * lobe(d * 10.5);
-+            let warmth = (0.035 + 0.30 * gleam + 0.09 * drift + 0.21 * lobe(d * 6.0)).min(1.0);
-+            let highlight = 0.105 * ribbon + 0.07 * rim;
-+            let alpha = 255.0 * coverage;
-+            for i in 0..3 {
-+                let deep = (dark[i] + [0.076, 0.065, 0.063][i] * drift + glint * shine[i]) * shadow;
-+                let pale = mix(pearl[i], warm[i], warmth) + highlight;
-+                out[i] = (mix(deep, pale, light).clamp(0.0, 1.0) * alpha).round_ties_even() as u8;
++            let x = column as f32 + 0.5 - center;
++            let r2 = x * x + y * y;
++            if r2 >= outside { continue; }
++            let u = x * inv;
++            let distance = divide(cs * u + vx, vy - sn * u, h, width);
++            // The circular aperture is independent of the animated split.
++            // Use four quarter-pixel samples only near either boundary.
++            let (mut alpha, mut mask) = (1.0, if distance >= 0.0 { 1.0 } else { 0.0 });
++            if r2.sqrt() > radius - 0.8 || distance.abs() * radius < 1.1 {
++                alpha = 0.0;
++                mask = 0.0;
++                for qy in [y - 0.25, y + 0.25] {
++                    for qx in [x - 0.25, x + 0.25] {
++                        let coverage = (0.5 + (radius - (qx * qx + qy * qy).sqrt()) * 2.0).clamp(0.0, 1.0);
++                        let d = divide((cs * qx + sn * qy) * inv, (cs * qy - sn * qx) * inv, h, width);
++                        alpha += coverage;
++                        mask += coverage * (0.5 + d * radius * 2.0).clamp(0.0, 1.0);
++                    }
++                }
++                mask /= alpha.max(0.00001);
++                alpha *= 0.25;
 +            }
-+            out[3] = alpha.round_ties_even() as u8;
++
++            let shade = (0.43 + 0.35 * v + 0.24 * u + 0.055 * a).clamp(0.0, 1.0);
++            let fold = (-9.5 * distance.abs()).exp2();
++            let lower_t = (contrast + lower_slope * shade + depth * fold).clamp(0.0, 1.0);
++            let pearl = (0.47 + 0.56 * u - 0.24 * v - 0.065 * b).clamp(0.0, 1.0);
++            let upper_t = (upper_slope * pearl * pearl).clamp(0.0, 1.0);
++            let opacity = 255.0 * alpha;
++            for i in 0..3 {
++                let lower = mix(accent[i], shadow[i], lower_t);
++                let upper = mix(1.0, accent[i], upper_t);
++                out[i] = (mix(lower, upper, mask) * opacity).round_ties_even() as u8;
++            }
++            out[3] = opacity.round_ties_even() as u8;
 +        }
 +    }
 +    pixels
@@ -7607,38 +8152,36 @@ new file mode 100644
 +    use super::*;
 +
 +    #[test]
-+    fn wisp_corners_and_premultiplied_alpha() {
++    fn wisp_round_outline_is_stationary_and_premultiplied() {
 +        assert!(shade(0, 0, 0.0).is_empty());
 +        for n in [1, 16, 21, 44, 96] {
-+            for time in [0.0, 0.5, 1.0, 3.0, 5.25, 7.75] {
-+                let image = shade(n, 0xf7a6cb, time);
-+                assert_eq!(image.len(), n * n * 4);
-+                for px in image.chunks_exact(4) {
-+                    assert!(px[..3].iter().all(|&c| c <= px[3]));
++            let rest = shade(n, 0xf7a6cb, 0.0);
++            assert_eq!(rest.len(), 4 * n * n);
++            if n > 1 {
++                for corner in [0, n - 1, n * (n - 1), n * n - 1] {
++                    assert_eq!(&rest[4 * corner..4 * corner + 4], &[0; 4]);
 +                }
-+                if n > 1 {
-+                    for corner in [0, n - 1, n * (n - 1), n * n - 1] {
-+                        assert_eq!(&image[4 * corner..4 * corner + 4], &[0; 4]);
-+                    }
++                assert!(rest.chunks_exact(4).any(|px| (1..255).contains(&px[3])));
++            }
++            for time in [0.5, 1.0, 2.0, 3.0, 5.25, 7.75] {
++                let image = shade(n, 0xf7a6cb, time);
++                for (i, px) in image.chunks_exact(4).enumerate() {
++                    let mirror = (i % n) * n + i / n;
++                    assert_eq!(px[3], rest[i * 4 + 3]);
++                    assert_eq!(px[3], rest[mirror * 4 + 3]);
++                    assert!(px[..3].iter().all(|&c| c <= px[3]));
 +                }
 +            }
 +        }
 +    }
 +
 +    #[test]
-+    fn wisp_contour_and_both_lobes_move() {
-+        let rest = shade(96, 0, 0.0);
-+        let a = shade(96, 0, 1.0);
-+        let b = shade(96, 0, 3.0);
-+        let changed = rest.chunks_exact(4).zip(a.chunks_exact(4)).filter(|(x, y)| x[3] != y[3]).count();
-+        assert!(changed > 200);
-+        // Two interior points cross the seam in opposite directions, well
-+        // away from both the antialiased silhouette and the moving glints.
-+        for (x, y, from, to) in [(47, 57, &rest, &a), (50, 30, &b, &rest)] {
-+            let offset = (y * 96 + x) * 4;
-+            assert_eq!((from[offset + 3], to[offset + 3]), (255, 255));
-+            assert!(from[offset + 1] < 85 && to[offset + 1] > 115);
-+        }
++    fn wisp_center_switches_between_silhouettes() {
++        let light = shade(97, 0, 2.0);
++        let dark = shade(97, 0, 6.0);
++        let middle = (48 * 97 + 48) * 4;
++        assert!(light[middle] > 200 && dark[middle] < 20);
++        assert_eq!((light[middle + 3], dark[middle + 3]), (255, 255));
 +    }
 +
 +    #[test]
@@ -7648,23 +8191,26 @@ new file mode 100644
 +        }
 +        let blue = shade(40, 0xff0000, 0.0);
 +        let red = shade(40, 0x0000ff, 0.0);
-+        let deep = (28 * 40 + 10) * 4;
-+        assert!(blue[deep] > red[deep] && blue[deep + 2] < red[deep + 2]);
++        let lower = (28 * 40 + 10) * 4;
++        assert!(blue[lower] > red[lower] && blue[lower + 2] < red[lower + 2]);
 +    }
 +}
 diff --git a/src/ui/preview.rs b/src/ui/preview.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/ui/preview.rs
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,291 @@
 +//! Render the actual output of the Wisp encoder, with Windows handling masks and alpha.
 +use super::*;
 +use std::cell::RefCell;
 +use std::time::Instant;
-+pub const COMPONENTS:usize=43;
-+pub const WISP:usize=44;
++pub const COMPONENTS:usize=47;
++pub const WISP:usize=48;
 +pub const LIGHT:usize=45;
 +pub const DARK:usize=46;
++pub const POINTERS:[usize;4]=[3,4,5,8];
++pub const CHANNELS:[usize;7]=[0,1,2,3,4,5,8];
++const _:()=assert!(motion::SWATCH+POINTERS.len()==motion::REVERSE && motion::LINK+CHANNELS.len()<=LIGHT && motion::TRANSPARENT<ID_GEAR);
 +pub const PRESET:usize=80;
 +pub const CUSTOM:usize=90;
 +pub const APPLY:usize=91;
@@ -7791,7 +8337,8 @@ new file mode 100644
 +pub fn hit(inside:impl Fn(Box4)->bool)->Option<usize>{
 +    if inside(primary_box()){return Some(motion::DONE);}
 +    if ACTIVE.get(){
-+        for i in 0..3{if inside(motion::swatch(i)){return Some(motion::SWATCH+i);}}
++        for i in 0..POINTERS.len(){if inside(motion::swatch(i)){return Some(motion::SWATCH+i);}}
++        if inside(motion::ALPHA_BOX){return Some(motion::TRANSPARENT);}
 +        if inside(motion::DIR){return Some(motion::REVERSE);}
 +        if inside([49.,508.,180.,549.]){return Some(DARK);}
 +        if inside([182.,508.,315.,549.]){return Some(LIGHT);}
@@ -7800,10 +8347,10 @@ new file mode 100644
 +        for i in 0..COLOURS.len(){if inside(swatch(i)){return Some(PRESET+i);}}
 +        if inside(CUSTOM_BOX){return Some(CUSTOM);}
 +        if !cursor::linked() && inside(APPLY_BOX){return Some(APPLY);}
-+        for i in 0..6{
-+            let y=103.+77.*i as f32;
-+            if inside([615.,y+10.,728.,y+60.]){return Some(motion::TINT+i);}
-+            if inside([737.,y+10.,931.,y+60.]){return Some(motion::LINK+i);}
++        for i in 0..CHANNELS.len(){
++            let (_,edit,link)=motion::colour_row(i);
++            if inside(edit){return Some(motion::TINT+i);}
++            if inside(link){return Some(motion::LINK+i);}
 +        }
 +    }
 +    None
@@ -7847,16 +8394,22 @@ new file mode 100644
 +    let wisp=ACTIVE.get();
 +    u.text(if wisp{t!("Курсоры Wisp","Wisp cursors")}else{t!("Цвет акцента","Accent colour")},[49.,102.,320.,145.],18.,600,TEXT,left);
 +    if wisp{
-+        u.text(t!("Настройка указателей","Pointer settings"),[49.,141.,320.,171.],14.,400,GRAY,left);
-+        for (i,label) in [t!("Заливка","Fill"),t!("Контур","Outline"),t!("Загрузка","Loading")].into_iter().enumerate(){
++        u.text(t!("Индикатор загрузки","Loading indicator"),[49.,243.,315.,276.],14.,500,GRAY,left);
++        let labels=[t!("Заливка","Fill"),t!("Контур","Outline"),t!("Цвет индикатора","Spinner colour"),t!("Фон индикатора","Spinner background")];
++        for (i,label) in labels.into_iter().enumerate(){
 +            let b=motion::swatch(i);
-+            u.text(label,[49.,b[1],195.,b[3]],13.5,500,TEXT,left);
-+            let c=cursor::color(i+3);
++            u.text(label,[49.,b[1],187.,b[3]],13.5,500,TEXT,left);
++            let c=cursor::color(POINTERS[i]);
 +            u.gel(b,19.,c,motion::warmth(motion::SWATCH+i));
 +            u.text(t!("Изменить","Edit"),b,13.,600,motion::contrast(c),mid);
 +        }
-+        u.text(t!("Вращение","Rotation"),[49.,358.,195.,401.],13.5,500,TEXT,left);
-+        button(u,motion::DIR,if cursor::options().reverse{t!("Обратное","Reverse")}else{t!("Прямое","Forward")},1,hot==Some(motion::REVERSE));
++        let opt=cursor::options();
++        let [_,top,_,bottom]=motion::ALPHA_BOX;
++        u.shape(motion::ALPHA_BOX,19.,argb(TEXT,(motion::warmth(motion::TRANSPARENT)*20.)as u8));
++        u.text(t!("Прозрачный фон","Transparent background"),[49.,top,266.,bottom],13.5,500,TEXT,left);
++        switch(u,[273.,top+8.,315.,bottom-8.],opt.transparent,false,motion::ALPHA_SLIDE);
++        u.text(t!("Вращение","Rotation"),[49.,motion::DIR[1],187.,motion::DIR[3]],13.5,500,TEXT,left);
++        button(u,motion::DIR,if opt.reverse{t!("Обратное","Reverse")}else{t!("Прямое","Forward")},1,hot==Some(motion::REVERSE));
 +        u.text(t!("Фон предпросмотра","Preview background"),[49.,457.,315.,496.],14.,400,GRAY,left);
 +        u.shape([45.,504.,319.,553.],24.,argb(TEXT,19));
 +        for (id,b,name) in [(DARK,[49.,508.,180.,549.],t!("Тёмный","Dark")),(LIGHT,[182.,508.,315.,549.],t!("Светлый","Light"))]{
@@ -7904,17 +8457,21 @@ new file mode 100644
 +            u.shape([x,467.,x+129.,550.],18.,argb(if j==0{rgb(33,35,42)}else{rgb(232,234,241)},255));
 +            face(u,x+64.5,508.5);
 +        }
-+        for (i,name) in [t!("Smooth и WinRust","Smooth and WinRust"),t!("Рамки окон","Window borders"),t!("Установщик","Installer"),t!("Заливка курсора","Pointer fill"),t!("Контур курсора","Pointer outline"),t!("Индикатор загрузки","Loading indicator")].into_iter().enumerate(){
-+            let y=103.+77.*i as f32;let c=cursor::color(i);
-+            u.shape([372.,y+1.,946.,y+69.],16.,argb(TEXT,17));
-+            u.text(name,[389.,y,612.,y+70.],13.5,500,TEXT,left);
-+            let b=[615.,y+14.,728.,y+56.];
++        for (i,name) in [t!("Smooth и WinRust","Smooth and WinRust"),t!("Рамки окон","Window borders"),t!("Установщик","Installer"),t!("Заливка курсора","Pointer fill"),t!("Контур курсора","Pointer outline"),t!("Индикатор загрузки","Loading indicator"),t!("Фон индикатора","Spinner background")].into_iter().enumerate(){
++            let channel=CHANNELS[i];
++            let c=cursor::color(channel);
++            let (row,b,link)=motion::colour_row(i);
++            u.shape(row,16.,argb(TEXT,17));
++            u.text(name,[389.,row[1],612.,row[3]],13.5,500,TEXT,left);
 +            u.gel(b,21.,c,motion::warmth(motion::TINT+i));
 +            u.text(t!("Изменить","Edit"),b,13.,600,motion::contrast(c),mid);
-+            let linked=!cursor::manual(i);
-+            let b=[737.,y+14.,931.,y+56.];
-+            u.shape(b,21.,argb(if linked{accent}else{TEXT},(if linked{44}else{15})+(motion::warmth(motion::LINK+i)*32.) as u8));
-+            u.text(if linked{t!("Общий акцент","Shared accent")}else{t!("Взять общий","Use shared")},b,14.,500,TEXT,mid);
++            let linked=!cursor::manual(channel);
++            let text=match (POINTERS.contains(&channel),linked){
++                (true,true)=>t!("Из темы","From theme"),(true,false)=>t!("Взять из темы","Use theme"),
++                (false,true)=>t!("Общий акцент","Shared accent"),(false,false)=>t!("Взять общий","Use shared"),
++            };
++            u.shape(link,21.,argb(if linked{accent}else{TEXT},(if linked{44}else{15})+(motion::warmth(motion::LINK+i)*32.) as u8));
++            u.text(text,link,14.,500,TEXT,mid);
 +        }
 +    }
 +    let info=if FAILED.get(){t!("Не удалось загрузить указатель","Pointer preview unavailable")}else if wisp{t!("Показаны все 17 указателей из выбранной схемы","All 17 pointers from the selected scheme")}else{t!("Для каждого элемента можно выбрать свой цвет","Each element can use its own colour")};
@@ -7938,8 +8495,9 @@ diff --git a/src/ui/prism.hlsl b/src/ui/prism.hlsl
 new file mode 100644
 --- /dev/null
 +++ b/src/ui/prism.hlsl
-@@ -0,0 +1,73 @@
-+// Wisp. Top-down screen coordinates, one packed premultiplied BGRA8 word per texel.
+@@ -0,0 +1,80 @@
++// Two solid silhouettes, each with its own clipped gradient. Straight RGB
++// until the final resolve. The screen-space edge stays perfectly circular.
 +cbuffer Frame : register(b0) {
 +    uint size;
 +    uint colorref;
@@ -7948,69 +8506,75 @@ new file mode 100644
 +};
 +RWStructuredBuffer<uint> pixels : register(u0);
 +
-+float lobe(float x) { return exp2(-x * x); }
-+
-+[numthreads(8, 8, 1)]
++// Signed distance to two tangent arcs. Use a shared normal at the throat.
++// Distances to the tips make the falloff continuous on both half-planes.
++float divide(float2 p, float h, float width) {
++    float side = p.x < 0 ? -1.0 : 1.0;
++    float rx = width + 0.042 * side;
++    float2 v = float2(p.x/rx, p.y - 0.5*(h+side));
++    float arc = side * (length(v) - 0.5*(1.0 - side*h));
++    float endY = min(abs(p.y-h), abs(1.0-abs(p.y)));
++    float d = min(abs(arc), length(float2(p.x, endY)));
++    if (abs(p.y)>1.0) d = min(d, abs(p.x));
++    return arc<0 ? -d : d;
++}
++float3 withGradient(float3 base, float3 tint, float opacity) {
++    return lerp(base, tint, saturate(opacity));
++}
++[numthreads(8,8,1)]
 +void main(uint3 gid : SV_DispatchThreadID) {
 +    if (gid.x >= size || gid.y >= size) return;
 +    uint idx = gid.y * size + gid.x;
-+    // Sculpt the perimeter from the angular harmonics of a fluid drop.
-+    // In the resting pose the two lobes have exactly the same radius.
-+    float beat = 0.7853981634 * time;
-+    float a = sin(beat), b = sin(2.0 * beat), harmonic = sin(3.0 * beat);
-+    float radius = 0.46 * size;
-+    float2 uv = (float2(gid.xy) + 0.5 - 0.5 * size) / radius;
-+    float len = length(uv);
-+    float2 unit = uv / max(len, 0.00001);
-+    float cosine2 = unit.x * unit.x - unit.y * unit.y;
-+    float sine2 = 2.0 * unit.x * unit.y;
-+    float cosine3 = unit.x * (4.0 * unit.x * unit.x - 3.0);
-+    float edge = 1.0 - 0.042 * a * a + 0.045 * b * cosine2 + 0.085 * a * sine2 + 0.029 * harmonic * cosine3;
-+    float coverage = saturate(0.5 + (edge - len) * radius);
-+    if (coverage <= 0.0) { pixels[idx] = 0; return; }
-+    float r = len / edge;
-+    // The tips orbit the outside while the neck curls at a different rate.
-+    // This is an implicit surface with two tangent moving arcs, no texture.
-+    float turn = 0.78 * a + 0.26 * b - saturate(1.0 - r * r) * (0.82 * b - 0.33 * harmonic);
-+    float sn, cs;
-+    sincos(turn, sn, cs);
-+    float2 p = float2(cs * uv.x + sn * uv.y, cs * uv.y - sn * uv.x) / edge;
-+    float neck = 0.29 * b + 0.07 * a;
-+    float side = p.x < 0.0 ? -1.0 : 1.0;
-+    float2 v = p - float2(0.0, 0.5 * (neck + side));
-+    float arc = abs(length(v) - 0.5 * (1.0 - side * neck));
-+    float tips = length(float2(p.x, abs(p.y) - 1.0));
-+    float d = min(arc, min(tips, length(p - float2(0.0, neck))));
-+    // Continue the tangent into the subpixel feather at either tip.
-+    // A signed zero on different devices must not flip the last texel.
-+    if (abs(p.y) > 1.0) d = min(d, abs(p.x));
-+    float dy = p.y - neck;
-+    float split = sign(dy) * sqrt(max(0.0, abs(dy) * (1.0 - sign(dy) * p.y)));
-+    float light = smoothstep(-0.66, 0.66, (p.x >= split ? d : -d) * radius * edge);
-+
-+    float3 accent = float3(colorref & 255, (colorref >> 8) & 255, (colorref >> 16) & 255) / 255.0;
-+    float mid = (accent.r + accent.g + accent.b) / 3.0;
-+    float3 vivid = saturate(accent + (accent - mid) * 0.86);
-+    float3 warm = float3(1.0, 0.982, 0.966);
-+    float3 dark = float3(0.025, 0.025, 0.035) + 0.685 * vivid;
-+    float3 pearl = lerp(accent, warm, 0.84);
-+    float wave = p.x + 0.66 * p.y + 0.15 * sin(3.0 * p.y + beat);
-+    float ridge = wave - 0.82 * sin(beat - 0.8);
-+    float gleam = lobe(ridge * 2.9);
-+    float ribbon = lobe((ridge + 0.05) * 11.5);
-+    float drift = 0.5 + 0.5 * sin(3.7 * wave - 2.0 * beat);
-+    float rim = lobe((1.0 - r) * 36.0);
-+    float rimLight = 0.5 + 0.5 * cos(3.2 * p.x + 2.4 * p.y - beat);
-+
-+    dark += float3(0.063, 0.065, 0.076) * drift;
-+    dark += (0.048 * gleam + 0.045 * ribbon + 0.090 * rim * rimLight) * lerp(accent, warm, 0.56);
-+    dark *= 1.0 - 0.22 * lobe(d * 10.5);
-+    pearl = lerp(pearl, warm, saturate(0.035 + 0.30 * gleam + 0.09 * drift + 0.21 * lobe(d * 6.0)));
-+    pearl += 0.105 * ribbon + 0.07 * rim * rimLight;
-+
-+    float3 rgb = saturate(lerp(dark, pearl, light));
-+    uint4 c = (uint4)round(float4(rgb, 1.0) * (255.0 * coverage));
-+    pixels[idx] = c.b | (c.g << 8) | (c.r << 16) | (c.a << 24);
++    float t = time * 0.7853981634;
++    float a = sin(t);
++    float b = sin(2.0*t);
++    float h, width, angle;
++    float lowerSlope, upperSlope, depth;
++    h = 0.095*a;
++    width = 1.0 - 0.052*b;
++    angle = 0.11*b;
++    lowerSlope = 0.29; upperSlope = 0.19; depth = 0.20;
++    float sn,cs;
++    sincos(angle,sn,cs);
++    float radius = 0.5*size - 0.35;
++    float2 center = float2(gid.xy)+0.5-0.5*size;
++    float2 uv = center/radius;
++    float2 p = float2(cs*uv.x+sn*uv.y,cs*uv.y-sn*uv.x);
++    float distance = divide(p,h,width);
++    float r = length(center);
++    if (r >= radius+0.71) { pixels[idx] = 0; return; }
++    float alpha = 1.0;
++    float mask = step(0.0,distance);
++    if (r > radius-0.8 || abs(distance)*radius < 1.1) {
++        alpha = 0.0;
++        mask = 0.0;
++        // Estimate signed coverage only on the two edges.
++        [unroll] for (int j=0;j<2;j++) {
++            [unroll] for (int i=0;i<2;i++) {
++                float2 q = center + (float2(i,j)-0.5)*0.5;
++                float coverage = saturate(0.5+(radius-length(q))*2.0);
++                float2 z = float2(cs*q.x+sn*q.y,cs*q.y-sn*q.x)/radius;
++                alpha += coverage;
++                mask += coverage * saturate(0.5+divide(z,h,width)*radius*2.0);
++            }
++        }
++        mask /= max(alpha,0.00001);
++        alpha *= 0.25;
++    }
++    float3 accent = float3(colorref&255,(colorref>>8)&255,(colorref>>16)&255)/255.0;
++    // First silhouette and its gradient. Light comes from the upper left.
++    float lum = dot(accent,float3(0.213,0.715,0.072));
++    float contrast = 0.32*smoothstep(0.81,1.0,lum);
++    float shade = saturate(0.43+0.35*uv.y+0.24*uv.x+0.055*a);
++    float fold = exp2(-9.5*abs(distance));
++    float3 shadow = accent*float3(0.22,0.20,0.31)+float3(0.028,0.030,0.05);
++    float3 lower = withGradient(accent,shadow,contrast+lowerSlope*shade+depth*fold);
++    // Second silhouette and its gradient. The white tip is left unpainted.
++    float pearl = saturate(0.47+0.56*uv.x-0.24*uv.y-0.065*b);
++    float3 upper = withGradient(float3(1,1,1),accent,upperSlope*pearl*pearl);
++    float3 rgb = lerp(lower,upper,mask);
++    uint4 pix = (uint4)round(float4(rgb,1.0)*(255.0*alpha));
++    pixels[idx] = pix.b | (pix.g<<8) | (pix.r<<16) | (pix.a<<24);
 +}
 diff --git a/src/ui/prism.rs b/src/ui/prism.rs
 new file mode 100644

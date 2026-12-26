@@ -296,7 +296,7 @@ fn main(){
                         colors=load(&path);
                         if let Ok(cfg)=std::fs::read_to_string(&theme){
                             let v:Vec<_>=cfg.split_whitespace().filter_map(|x|x.parse::<u32>().ok()).collect();
-                            if v.len()==8{
+                            if matches!(v.len(),8|10){
                                 colors.0=if v[0]&2!=0{v[2]&0xffffff}else{sys};
                             }
                         }else if colors.0==hex_to_colorref("accent"){colors.0=sys;}
@@ -316,7 +316,7 @@ fn main(){
                 }
                 let mode=if !enabled.tiling{"Off"}else if state.master{"Master"}else{"Dwindle"};
                 let visual=if enabled.borders{"Native DWM border"}else{"Borders off"};
-                let status=format!("Wisp 0.14\n{mode} · {} px\nWallpaper reload {notified}\nWork area {} {} {} {}\nTiled windows {}\nAccent {:06x} / {:08x}\n{visual}\nCtrl+Alt+Space {mode_key}\nHotkeys {:?}",
+                let status=format!("Wisp 0.15\n{mode} · {} px\nWallpaper reload {notified}\nWork area {} {} {} {}\nTiled windows {}\nAccent {:06x} / {:08x}\n{visual}\nCtrl+Alt+Space {mode_key}\nHotkeys {:?}",
                     if enabled.tiling{12}else{0},prev.left,prev.top,prev.right,prev.bottom,state.count(),colors.0,colors.1,keys);
                 if report!=status{let _=std::fs::write(root.join("layout-status.txt"),&status);report=status;}
                 check=now+Duration::from_millis(950);
