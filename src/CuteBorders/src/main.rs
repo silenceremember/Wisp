@@ -174,10 +174,16 @@ fn load(path:&std::path::Path)->(u32,u32){
 fn system_accent()->u32{
     use windows_sys::Win32::System::Registry::*;
     let w=|s:&str|s.encode_utf16().chain([0]).collect::<Vec<_>>();
-    let mut c=0u32;let mut len=4u32;
-    if unsafe{RegGetValueW(HKEY_CURRENT_USER,w(r"Software\Microsoft\Windows\DWM").as_ptr(),w("AccentColor").as_ptr(),RRF_RT_REG_DWORD,std::ptr::null_mut(),(&mut c as *mut u32).cast(),&mut len)}==0{
-        c&0xffffff
-    }else{hex_to_colorref("accent")}
+    for (key,name) in [
+        (r"Software\Microsoft\Windows\DWM","AccentColor"),
+        (r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent","AccentColorMenu"),
+    ]{
+        let mut c=0u32;let mut len=4u32;
+        if unsafe{RegGetValueW(HKEY_CURRENT_USER,w(key).as_ptr(),w(name).as_ptr(),RRF_RT_REG_DWORD,std::ptr::null_mut(),(&mut c as *mut u32).cast(),&mut len)}==0{
+            return c&0xffffff;
+        }
+    }
+    hex_to_colorref("accent")
 }
 fn main(){
     use std::time::{Duration,Instant};
@@ -283,19 +289,15 @@ fn main(){
                     let stamp=path.metadata().ok().and_then(|m|m.modified().ok());
                     let theme=root.join("appearance.ini");
                     let stamp2=theme.metadata().ok().and_then(|m|m.modified().ok());
-                    let sys=system_accent();
+                    let sys=std::fs::read_to_string(root.join("accent.color")).ok()
+                        .and_then(|v|v.trim().parse::<u32>().ok()).filter(|&v|v<=0xffffff)
+                        .unwrap_or_else(system_accent);
                     if stamp!=last||stamp2!=last_theme||last_system!=Some(sys){
                         colors=load(&path);
                         if let Ok(cfg)=std::fs::read_to_string(&theme){
                             let v:Vec<_>=cfg.split_whitespace().filter_map(|x|x.parse::<u32>().ok()).collect();
                             if v.len()==8{
                                 colors.0=if v[0]&2!=0{v[2]&0xffffff}else{sys};
-                                if last_system.is_some_and(|prev|prev!=sys)&&v[0]&56!=56 {
-                                    if let Ok(exe)=std::env::current_exe(){
-                                        let manager=if exe.with_file_name("WinRustSmooth.exe").exists(){"WinRustSmooth.exe"}else{"WinRust.exe"};
-                                        let _=std::process::Command::new(exe.with_file_name(manager)).arg("--recolor").spawn();
-                                    }
-                                }
                             }
                         }else if colors.0==hex_to_colorref("accent"){colors.0=sys;}
                         last=stamp;last_theme=stamp2;last_system=Some(sys);
@@ -314,7 +316,7 @@ fn main(){
                 }
                 let mode=if !enabled.tiling{"Off"}else if state.master{"Master"}else{"Dwindle"};
                 let visual=if enabled.borders{"Native DWM border"}else{"Borders off"};
-                let status=format!("Wisp 0.13\n{mode} · {} px\nWallpaper reload {notified}\nWork area {} {} {} {}\nTiled windows {}\nAccent {:06x} / {:08x}\n{visual}\nCtrl+Alt+Space {mode_key}\nHotkeys {:?}",
+                let status=format!("Wisp 0.14\n{mode} · {} px\nWallpaper reload {notified}\nWork area {} {} {} {}\nTiled windows {}\nAccent {:06x} / {:08x}\n{visual}\nCtrl+Alt+Space {mode_key}\nHotkeys {:?}",
                     if enabled.tiling{12}else{0},prev.left,prev.top,prev.right,prev.bottom,state.count(),colors.0,colors.1,keys);
                 if report!=status{let _=std::fs::write(root.join("layout-status.txt"),&status);report=status;}
                 check=now+Duration::from_millis(950);

@@ -20,13 +20,17 @@ Only restored application windows participate in tiling. Maximized windows occup
 
 Open the Smooth page of the shared system settings to choose panel opacity, shadow intensity, and linked or independent window shadows. The resources are prepared by brand.py. Select the Dwindle or Master diagram, or use Ctrl Alt Space. Drag a title bar onto another tile to swap the windows. A passive tint shows the destination when transparency is enabled. Maximized and fullscreen windows keep native behavior.
 
-## Windows Tweaks
+## Windows Preferences and accent
 
-Change Windows Snap, user-level time formats and selection colours from Settings. The audio keep-alive feature sends silence to the default output until switched off or the session closes. The taskbar switch operates only on an existing Windows taskbar. The Explorer material is applied to Rust Explorer. The context-menu editor is excluded.
+Windows Preferences reads 17 visual effects from the current account. Change them individually or choose Full quality, Optimized or Full performance. Opening the page never applies a profile.
+
+The Colours tab shows the current Windows palette. Choose a shared preset or a custom colour, or keep following Windows. Separate overrides remain available for the shell, borders, setup and three cursor colours. Only Apply to Windows writes the accent to the system profile, which switches off wallpaper-based automatic accent selection.
+
+The four panes of Start use the live Smooth accent with a lightness adjustment where contrast requires it. The animated Wisp disc in setup uses a Direct3D 11 compute shader. A small Rust renderer provides the same lighting in Smooth and on machines without a compatible GPU. Reduced motion keeps the lighting still. The Windows file icon is a static multi-resolution resource.
 
 CuteBorders and Window Tiling are independent choices. They share one host only while either is enabled. Existing installations keep both until changed. The internal WinRustSmooth directory is retained so updates preserve local preferences. The source for Wisp branding is under src/Wisp/brand. Run export.ps1 there to regenerate the ICO from the original artwork.
 
 ## Components
 The two patches are applied to the original Git archives. Full source snapshots and license notices are included in the installer. Smooth and its changes are GPLv3, WinRust is MIT or Apache 2.0, CuteBorders is MIT. Wisp artwork and cursor resources are separate from these software licenses.
 
-[Инструкция на русском](README-0.13.txt)
+[Инструкция на русском](README-0.14.txt)

@@ -47,7 +47,8 @@ impl Look {
         let base=values.next().flatten().unwrap_or(0x19161a);
         let line=values.next().flatten().unwrap_or(mix(base,0xffffff,0.09));
         let cfg=text("appearance.ini");
-        let manual=cfg.split_whitespace().next().and_then(|s|s.parse::<u32>().ok()).is_some_and(|mask|mask&2!=0);
+        let manual=cfg.split_whitespace().next().and_then(|s|s.parse::<u32>().ok()).is_some_and(|mask|mask&2!=0)
+            || text("accent.color").trim().parse::<u32>().is_ok_and(|v|v<=0xffffff);
         let (motion,high_contrast)=motion_preferences(root);
         let key:Vec<u16>=r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize".encode_utf16().chain([0]).collect();
         let field:Vec<u16>="EnableTransparency\0".encode_utf16().collect();

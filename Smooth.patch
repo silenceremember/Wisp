@@ -249,18 +249,7 @@ diff --git a/crates/compose/src/painter.rs b/crates/compose/src/painter.rs
 diff --git a/crates/core/src/config.rs b/crates/core/src/config.rs
 --- a/crates/core/src/config.rs
 +++ b/crates/core/src/config.rs
-@@ -138,6 +138,10 @@
-     pub name: String,
-     pub size: Size,
-     pub replace_taskbar: bool,
-+    /// Wisp audio is deliberately session-only. Never resume playback at login.
-+    #[serde(skip)]
-+    pub keep_audio: bool,
-+    pub explorer_acrylic: bool,
-     pub win_key: bool,
-     pub alt_tab: bool,
-     pub media_keys: bool,
-@@ -157,6 +161,10 @@
+@@ -157,6 +157,10 @@
      pub glass: Glass,
      /// 0.3 (clear) – 0.95 (nearly solid).
      pub tint: f32,
@@ -271,16 +260,7 @@ diff --git a/crates/core/src/config.rs b/crates/core/src/config.rs
      /// `#rrggbb`; empty follows the wallpaper.
      pub accent: String,
      pub font: String,
-@@ -293,6 +301,8 @@
-             name: String::new(),
-             size: Size::Normal,
-             replace_taskbar: true,
-+            keep_audio: false,
-+            explorer_acrylic: true,
-             win_key: true,
-             alt_tab: true,
-             media_keys: true,
-@@ -310,6 +320,10 @@
+@@ -310,6 +314,10 @@
              theme: Theme::Auto,
              glass: Glass::Live,
              tint: 0.62,
@@ -291,7 +271,7 @@ diff --git a/crates/core/src/config.rs b/crates/core/src/config.rs
              accent: String::new(),
              font: String::new(),
              style: MotionStyle::Springy,
-@@ -431,6 +445,9 @@
+@@ -431,6 +439,9 @@
                  self.bar.order.insert(at.min(self.bar.order.len()), must);
              }
          }
@@ -397,7 +377,7 @@ diff --git a/crates/platform/src/fusion.rs b/crates/platform/src/fusion.rs
 new file mode 100644
 --- /dev/null
 +++ b/crates/platform/src/fusion.rs
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,223 @@
 +//! Only WinRust handles file lookup, directory navigation and the system shortcuts below.
 +use crate::files::Hit;
 +use std::{path::Path,process::Command,sync::OnceLock};
@@ -504,15 +484,13 @@ new file mode 100644
 +    }
 +}
 +
-+/// Custom accents use the same COLORREF representation as Windows.
-+pub fn bar_color()->Option<u32>{
++/// The shared file stores COLORREF. Smooth uses RGB throughout the UI.
++pub fn shared_accent()->Option<u32>{
 +    if !active(){return None;}
-+    let path=std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("WinRustSmooth/appearance.ini");
-+    let cfg=std::fs::read_to_string(path).ok()?;
-+    let mut items=cfg.split_whitespace();
-+    if items.next()?.parse::<u32>().ok()?&1==0{return None;}
-+    let c=items.next()?.parse::<u32>().ok()?;
-+    Some(c.swap_bytes()>>8)
++    winrust_common::style::shared_accent().map(|c|c.swap_bytes()>>8)
++}
++pub fn bar_color(a:[u32;8],shared:Option<u32>)->Option<u32>{
++    if a[0]&1!=0 {Some(a[1].swap_bytes()>>8)} else {shared}
 +}
 +
 +// Both applications share the same per-user settings. Re-read before changing a single channel.
@@ -553,21 +531,40 @@ new file mode 100644
 +    }else{return Err(std::io::Error::other("Unknown colour channel"));}
 +    Ok(a)
 +}
++/// Only refresh cursors when Wisp owns the active scheme. The manager also
++/// checks every cursor role before replacing any installed assets.
++pub fn recolor()->std::io::Result<()>{
++    let e=std::env::current_exe()?;
++    let arrow=e.with_file_name("wisp-normal_select.cur");
++    if !arrow.is_file() || !winrust_common::reg::get_text(r"HKCU\Control Panel\Cursors","Arrow")
++        .is_some_and(|path|path.eq_ignore_ascii_case(&arrow.to_string_lossy())){return Ok(());}
++    let file=if e.with_file_name("WinRustSmooth.exe").is_file(){"WinRustSmooth.exe"}else{"WinRust.exe"};
++    if !run(file,&["--recolor"]){return Err(std::io::Error::other("Cannot refresh Wisp"));}
++    Ok(())
++}
 +pub fn channel(i:usize,c:Option<u32>)->std::io::Result<[u32;8]>{
++    if c.is_some_and(|v|v>0xffffff){return Err(std::io::Error::other("Invalid RGB colour"));}
++    if i==7{
++        let shared=c.map(|v|(v.swap_bytes()>>8).to_string()).unwrap_or_default();
++        save("accent.color",&shared)?;
++        let a=appearance();
++        if a[0]&56!=56{recolor()?;}
++        return Ok(a);
++    }
 +    let text=std::fs::read_to_string(prefs("appearance.ini")?)?;
 +    let a=change(parse_channels(&text).ok_or_else(||std::io::Error::other("Invalid appearance settings"))?,i,c)?;
 +    save("appearance.ini",&a.map(|v|v.to_string()).join(" "))?;
-+    if i>=3{
-+        let e=std::env::current_exe()?;
-+        let file=if e.with_file_name("WinRustSmooth.exe").is_file(){"WinRustSmooth.exe"}else{"WinRust.exe"};
-+        if !run(file,&["--recolor"]){return Err(std::io::Error::other("Cannot refresh Wisp"));}
-+    }
++    if i>=3{recolor()?;}
 +    Ok(a)
 +}
 +#[cfg(test)] mod appearance_tests{
 +    use super::*;
 +    #[test] fn independent_preferences(){
 +        let original=parse_channels("8 1 2 3 4 5 6 1").unwrap();
++        assert_eq!(bar_color(original,None),None);
++        assert_eq!(bar_color(original,Some(0)),Some(0));
++        let panel=change(original,0,Some(0x123456)).unwrap();
++        assert_eq!(bar_color(panel,Some(0x112233)),Some(0x123456));
 +        let a=change(original,1,Some(0x112233)).unwrap();
 +        assert_eq!(a,[10,1,0x332211,3,4,5,6,1]);
 +        assert_eq!(change(a,1,None).unwrap()[0],8);
@@ -601,7 +598,7 @@ new file mode 100644
 +    let Ok(path)=prefs("smooth.palette") else{return;};
 +    let value=format!("{} {}",u8::from(dark),colors.map(|v|v.to_string()).join(" "));
 +    if std::fs::read_to_string(&path).ok().as_deref()!=Some(&value){
-+        let _=save("smooth.palette",&value);
++        if save("smooth.palette",&value).is_ok(){winrust_common::style::broadcast();}
 +    }
 +}
 diff --git a/crates/platform/src/keys.rs b/crates/platform/src/keys.rs
@@ -751,6 +748,15 @@ diff --git a/crates/platform/src/tray.rs b/crates/platform/src/tray.rs
 diff --git a/crates/platform/src/util.rs b/crates/platform/src/util.rs
 --- a/crates/platform/src/util.rs
 +++ b/crates/platform/src/util.rs
+@@ -161,7 +161,7 @@
+             h24,
+             polish: windows::Win32::Globalization::GetUserDefaultUILanguage() & 0x3ff == 0x15 || text(&lang).starts_with("pl"),
+             // Kept as 0xaabbggrr.
+-            accent: reg_u32(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\DWM", "AccentColor").map(|c| c.swap_bytes() >> 8),
++            accent: winrust_common::style::windows_accent().map(|c| c.swap_bytes() >> 8),
+         }
+     }
+ }
 @@ -225,9 +225,16 @@
  
  /// Open anything the shell can open: a path, a link, `ms-settings:` pages.
@@ -836,7 +842,7 @@ diff --git a/crates/shell/src/acts.rs b/crates/shell/src/acts.rs
              Act::None | Act::Slide(_) => {}
              Act::Open(What::Menu(m)) => {
                  // A menu of the bar has nothing to do with the panel that is open next to it.
-@@ -388,19 +392,29 @@
+@@ -388,19 +392,24 @@
                  self.close(false);
                  crate::pick::colour(&self.link);
              }
@@ -855,12 +861,7 @@ diff --git a/crates/shell/src/acts.rs b/crates/shell/src/acts.rs
 +                    Err(e)=>self.say("Wisp",&e.to_string()),
 +                }
 +            }
-+            Act::StyleChannel(i,value)=>{
-+                match smooth_platform::fusion::channel(i,value){
-+                    Ok(a)=>{self.st.appearance=a;self.look();self.restyle();self.dirty|=topic::VIEW;}
-+                    Err(e)=>self.say("Wisp",&e.to_string()),
-+                }
-+            }
++            Act::StyleChannel(i,value)=>self.style_channel(i,value),
              Act::Quit => self.quit(),
 -            Act::RestartExplorer => util::thread("explorer", || {
 -                let mut pids: Vec<u32> = taskbar::explorer_bars().into_iter().map(wins::pid).collect();
@@ -911,7 +912,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
              Tick::Tip => self.show_tip(),
              Tick::Unhover => {
                  if self.soft {
-@@ -604,6 +618,14 @@
+@@ -604,6 +618,15 @@
                  if matches!(self.panel(), Some(What::Quick(Quick::Wifi | Quick::Bluetooth))) {
                      let _ = self.to.net.send(net::Cmd::Scan);
                      self.after(Tick::Rescan, 10_000);
@@ -920,13 +921,14 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
 +                    if smooth_platform::fusion::active(){
 +                        self.st.master=smooth_platform::fusion::master();
 +                        self.st.appearance=smooth_platform::fusion::appearance();
++                        self.st.shared_accent=smooth_platform::fusion::shared_accent();
 +                        self.dirty|=topic::VIEW;
 +                    }
 +                    self.after(Tick::Rescan, if self.st.sharing_pending||self.st.net.sharing==net::Hotspot::Switching{900}else{6000});
                  }
              }
              Tick::Weather => {
-@@ -690,6 +712,37 @@
+@@ -690,6 +713,31 @@
                      let _ = self.to.clips.send(());
                  }
              }
@@ -942,20 +944,14 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
 +                            let page=[Page::Bar,Page::Ai,Page::Feeds,Page::Privacy,Page::Alerts,Page::Keys][usize::from(key-100)];
 +                            self.open_panel(What::Settings(page),None,None);
 +                        }
-+                        80..=86=>{
-+                            match smooth_platform::fusion::channel((key-80)as usize,(n<=0xffffff).then_some(n)){
-+                                Ok(ch)=>{self.st.appearance=ch;self.look();self.restyle();self.dirty|=topic::VIEW;}
-+                                Err(e)=>self.say("Wisp",&e.to_string()),
-+                            }
++                        80..=87 if n<=0x1000000=>{
++                            self.style_channel((key-80)as usize,(n<=0xffffff).then_some(n));
 +                        }
-+                        55 if n<=1 && !self.run.trial && !self.run.hands_off=>{
-+                            if crate::wisp::keep_audio(n != 0) {
-+                                self.st.cfg.general.keep_audio = n != 0;
-+                            } else {
-+                                self.say("Wisp", "Could not change the silent audio stream. Check the default output.");
-+                            }
++                        89 if n==0=>{
++                            // Setup has written the files and refreshed the cursor itself.
++                            self.refresh_appearance();
 +                        }
-+                        1..=54 | 56..=57 if n<=100=>self.set(|c|{let _=crate::preferences::edit(c,key,n as u8);}),
++                        1..=54 | 56 if n<=100=>self.set(|c|{let _=crate::preferences::edit(c,key,n as u8);}),
 +                        _=>{}
 +                    }
 +                    crate::preferences::publish(&self.st.cfg,self.st.master);
@@ -964,6 +960,20 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
              Ev::Settings(what) => {
                  // SPI_SETDESKWALLPAPER
                  if what == 0x14 {
+@@ -697,8 +745,13 @@
+                 }
+                 let look = util::system_look();
+                 if look != self.st.look {
++                    let accent_changed=look.accent!=self.st.look.accent;
+                     self.st.look = look;
+                     self.look();
++                    if accent_changed && smooth_platform::fusion::active() && self.st.shared_accent.is_none()
++                        && self.st.appearance[0]&56!=56 && !self.run.hands_off && !self.run.trial {
++                        let _=smooth_platform::fusion::recolor();
++                    }
+                     self.restyle();
+                     self.wallpaper();
+                 }
 @@ -722,7 +775,9 @@
              Ev::Explorer => {
                  // A new taskbar knows nothing about the old one, nor about our strips.
@@ -994,13 +1004,34 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                      self.after(Tick::Cover, 300);
                  }
              }
-@@ -1081,10 +1139,12 @@
+@@ -1069,6 +1127,17 @@
+     // The desktop around.
+ 
+     /// Everything about how it looks: language, colours, motion.
++    pub(crate) fn style_channel(&mut self,i:usize,value:Option<u32>){
++        if let Err(e)=smooth_platform::fusion::channel(i,value){self.say("Wisp",&e.to_string());}
++        self.refresh_appearance();
++    }
++    fn refresh_appearance(&mut self){
++        // A system accent reset may arrive before WM_SETTINGCHANGE.
++        self.st.look=util::system_look();
++        self.look();
++        self.restyle();
++        self.dirty|=topic::VIEW;
++    }
+     pub fn look(&mut self) {
+         let (cfg, sys) = (&self.st.cfg, self.st.look);
+         smooth_core::i18n::set_polish(match cfg.general.language {
+@@ -1081,10 +1150,15 @@
              Theme::Light => false,
              Theme::Auto => sys.dark,
          };
 -        let accent = match cfg.look.accent.as_str() {
 +        let accent = if smooth_platform::fusion::active(){
-+            smooth_platform::fusion::bar_color().or(sys.accent).map(smooth_core::color::rgb)
++            self.st.appearance=smooth_platform::fusion::appearance();
++            self.st.shared_accent=smooth_platform::fusion::shared_accent();
++            smooth_platform::fusion::bar_color(self.st.appearance,self.st.shared_accent)
++                .or(sys.accent).map(smooth_core::color::rgb)
 +        }else{match cfg.look.accent.as_str() {
              "windows" => sys.accent.map(|c| smooth_core::color::readable(smooth_core::color::rgb(c))),
              c => Color::parse(c),
@@ -1009,11 +1040,15 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          let accent = accent.unwrap_or(self.st.accent);
          self.motion = Motion {
              style: if cfg.look.style == MotionStyle::Calm { Style::Calm } else { Style::Springy },
-@@ -1096,13 +1156,26 @@
+@@ -1096,13 +1170,30 @@
              reduced: !sys.animations,
          };
          self.st.pal = Palette::new(dark, accent, cfg.look.tint);
 +        if smooth_platform::fusion::active(){
++            // Use the same swatch on light and dark surfaces. Pick contrasting ink.
++            self.st.pal.accent=accent;
++            let ink=smooth_core::color::rgb(0x101014);
++            self.st.pal.on_accent=if accent.contrast(ink)>=accent.contrast(Color::WHITE){ink}else{Color::WHITE};
 +            let p=&self.st.pal;
 +            let base=p.solid;
 +            let over=|c:Color|base.mix(c,c.a);
@@ -1038,7 +1073,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
      }
      pub fn restyle(&mut self) {
          let solid = self.solid();
-@@ -1198,8 +1271,11 @@
+@@ -1198,8 +1289,11 @@
          } else {
              keys::stop();
          }
@@ -1051,7 +1086,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
              self.after(Tick::Cover, 500);
              // Better before there is a tray host of ours in between, but not at any price.
              taskbar::finish(Duration::from_millis(300));
-@@ -1215,7 +1291,7 @@
+@@ -1215,7 +1309,7 @@
      fn reserve(&mut self) {
          let c = &self.st.cfg;
          wins::FOLLOW.store(c.bar.hide == Hide::Covered, Relaxed);
@@ -1060,7 +1095,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          for s in &mut self.screens {
              s.reserve(&self.st, on);
          }
-@@ -1464,6 +1540,24 @@
+@@ -1464,6 +1558,24 @@
  
      /// Open a panel. `from`: what it belongs to; found out when not given.
      pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
@@ -1085,7 +1120,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          self.clear_tray_menu();
          self.close_menu();
          self.cancel(Tick::Unhover);
-@@ -1554,7 +1648,7 @@
+@@ -1554,7 +1666,7 @@
                          self.after(Tick::Rescan, 0);
                      }
                      Quick::Main => {
@@ -1094,7 +1129,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                      }
                      _ => {}
                  }
-@@ -1570,7 +1664,10 @@
+@@ -1570,7 +1682,10 @@
                  self.st.top.clear();
                  self.later(Tick::Stats, 0);
              }
@@ -1106,7 +1141,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                  let c = &self.st.cfg;
                  for (f, t) in [(Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github)] {
                      self.st.drafts.insert(f, TextBox::new(t));
-@@ -1929,6 +2026,15 @@
+@@ -1929,6 +2044,15 @@
          }
          self.unsaved.config = true;
          self.after(Tick::Save, 400);
@@ -1122,22 +1157,17 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          if was.look != now.look || was.general.language != now.general.language {
              if was.look.font != now.look.font {
                  self.gfx.shared.set_family(&now.look.font);
-@@ -2022,6 +2128,14 @@
+@@ -2022,6 +2146,9 @@
          self.quit = true;
      }
      fn leave(&mut self) {
 +        if smooth_platform::fusion::active() && !self.run.hands_off && !self.run.trial {
 +            crate::wisp::native_bar(false);
-+            if self.st.cfg.general.keep_audio {
-+                crate::wisp::keep_audio(false);
-+                self.st.cfg.general.keep_audio=false;
-+                crate::preferences::publish(&self.st.cfg,self.st.master);
-+            }
 +        }
          self.screen_time();
          self.save();
          audio::stop_listening();
-@@ -2029,7 +2143,8 @@
+@@ -2029,7 +2156,8 @@
          tray::stop();
          self.screens.clear();
          if !self.run.trial {
@@ -1323,11 +1353,115 @@ new file mode 100644
 +    (0.0, 0.76), (0.0, 0.14), (0.0, 0.14),
 +    (0.0, 0.062680128), (0.062680128, 0.0), (0.14, 0.0),
 +]
+diff --git a/crates/shell/src/pearl.rs b/crates/shell/src/pearl.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/shell/src/pearl.rs
+@@ -0,0 +1,99 @@
++//! Wisp's software fragment shader. Keep the light model in sync with prism.hlsl.
++//! Coordinates are top down, bytes are premultiplied BGRA for Direct2D and GDI+.
++
++#[inline]
++fn lobe(x: f32) -> f32 { (-x * x).exp2() }
++
++#[inline]
++fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
++
++/// Render a square in physical pixels. The input is a Windows COLORREF and elapsed seconds.
++pub(crate) fn shade(size: usize, colorref: u32, time: f32) -> Vec<u8> {
++    if size == 0 { return Vec::new(); }
++    let mut pixels = vec![0; size * size * 4];
++    let mid = size as f32 * 0.5;
++    let radius = 0.48 * size as f32;
++    let inv = 1.0 / radius;
++    let accent = [16, 8, 0].map(|shift| ((colorref >> shift) & 255u32) as f32 / 255.0);
++    let warm = [0.93, 0.977, 1.0];
++    let dark = [0, 1, 2].map(|i| mix([0.41, 0.245, 0.24][i], accent[i], 0.18));
++    let pearl = [0, 1, 2].map(|i| mix([1.0, 0.95, 0.959][i], accent[i], 0.165));
++    let shine = [0, 1, 2].map(|i| mix(accent[i], warm[i], 0.56));
++    let sweep = 0.82 * (0.91 * time - 0.8).sin();
++
++    for (row, line) in pixels.chunks_exact_mut(size * 4).enumerate() {
++        let y = (row as f32 + 0.5 - mid) * inv;
++        let y2 = y * y;
++        let split = (y.abs() - y2).max(0.0).sqrt().copysign(y);
++        let tip = y.abs() - 1.0;
++        let offset = 0.66 * y + 0.15 * (3.0 * y + 0.7 * time).sin();
++        let phase = 2.4 * y - 1.1 * time;
++        for (column, out) in line.chunks_exact_mut(4).enumerate() {
++            let x = (column as f32 + 0.5 - mid) * inv;
++            let x2 = x * x;
++            let r = (x2 + y2).sqrt();
++            let coverage = (0.5 + (1.0 - r) * radius).clamp(0.0, 1.0);
++            if coverage == 0.0 { continue; }
++
++            // A circle on each side, clipped to its semicircle. Include both
++            // endpoints so the seam is smooth even at the horizontal tangent.
++            let v = y - if x < 0.0 { -0.5 } else { 0.5 };
++            let arc = ((x2 + v * v).sqrt() - 0.5).abs();
++            let distance = arc.min(r).min((x2 + tip * tip).sqrt());
++            let signed = if x >= split { distance } else { -distance };
++            let f = (0.5 + signed * radius / 1.32).clamp(0.0, 1.0);
++            let light = f * f * (3.0 - 2.0 * f);
++
++            let wave = x + offset;
++            let ridge = wave - sweep;
++            let gleam = lobe(ridge * 2.9);
++            let ribbon = lobe((ridge + 0.05) * 11.5);
++            let drift = 0.5 + 0.5 * (3.7 * wave - 1.4 * time).sin();
++            let rim = lobe((1.0 - r) * 36.0) * (0.5 + 0.5 * (3.2 * x + phase).cos());
++            let glint = 0.048 * gleam + 0.045 * ribbon + 0.090 * rim;
++            let shadow = 1.0 - 0.22 * lobe(distance * 10.5);
++            let warmth = (0.14 + 0.45 * gleam + 0.23 * drift + 0.28 * lobe(distance * 6.0)).min(1.0);
++            let highlight = 0.045 * ribbon + 0.05 * rim;
++            let alpha = 255.0 * coverage;
++            for i in 0..3 {
++                let deep = (dark[i] + [0.080, 0.071, 0.044][i] * drift + glint * shine[i]) * shadow;
++                let pale = mix(pearl[i], warm[i], warmth) + highlight;
++                out[i] = (mix(deep, pale, light).clamp(0.0, 1.0) * alpha).round() as u8;
++            }
++            out[3] = alpha.round() as u8;
++        }
++    }
++    pixels
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn wisp_is_premultiplied_and_the_outline_never_moves() {
++        for n in [0, 1, 16, 21, 44, 96] {
++            let a = shade(n, 0xf7a6cb, 0.0);
++            let b = shade(n, 0xf7a6cb, 1.5);
++            assert_eq!(a.len(), n * n * 4);
++            for (x, y) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
++                assert_eq!(x[3], y[3]);
++                assert!(x[..3].iter().all(|&c| c <= x[3]));
++            }
++            if n >= 16 {
++                assert_eq!(&a[..4], &[0; 4]);
++                assert_ne!(a, b);
++            }
++        }
++    }
++
++    #[test]
++    fn wisp_light_is_upper_right_and_colorref_is_bgr() {
++        let blue = shade(40, 0xff0000, 0.0);
++        let red = shade(40, 0x0000ff, 0.0);
++        let deep = (28 * 40 + 10) * 4;
++        let pale = (11 * 40 + 29) * 4;
++        assert!(blue[pale] > blue[deep] + 50);
++        assert!(blue[deep] > red[deep] && blue[deep + 2] < red[deep + 2]);
++    }
++}
 diff --git a/crates/shell/src/preferences.rs b/crates/shell/src/preferences.rs
 new file mode 100644
 --- /dev/null
 +++ b/crates/shell/src/preferences.rs
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,157 @@
 +//! Versioned snapshot of display preferences. No account names, paths or credentials.
 +use smooth_core::config::*;
 +pub const N:usize=58;
@@ -1388,9 +1522,9 @@ new file mode 100644
 +        c.general.media_keys as u8,
 +        c.general.clips_key as u8,
 +        Lang::ALL.iter().position(|v|*v==c.general.language).unwrap_or(0)as u8,
-+        c.general.keep_audio as u8,
++        0, // 55 reserved
 +        c.general.replace_taskbar as u8,
-+        c.general.explorer_acrylic as u8
++        0, // 57 reserved
 +    ]
 +}
 +pub fn edit(c:&mut Config,key:u8,n:u8)->bool{
@@ -1448,9 +1582,7 @@ new file mode 100644
 +        51 if n<=1=>c.general.alt_tab=n!=0,
 +        52 if n<=1=>c.general.media_keys=n!=0,
 +        53 if n<=1=>c.general.clips_key=n!=0,
-+        55 if n<=1=>c.general.keep_audio=n!=0,
 +        56 if n<=1=>c.general.replace_taskbar=n!=0,
-+        57 if n<=1=>c.general.explorer_acrylic=n!=0,
 +        54=>if let Some(v)=Lang::ALL.get(n as usize){c.general.language=*v;}else{return false},
 +        _=>return false,
 +    }
@@ -1467,6 +1599,11 @@ new file mode 100644
 +        let width=[2, 101, 101, 2, 101, 3, 101, 3, 2, 3, 2, 2, 3, 2, 3, 2, 2, 2, 2, 4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 5, 4, 2, 2, 2, 2, 2, 4, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2];
 +        for key in 1..N{
 +            let mut cfg=Config::default();
++            if matches!(key,55|57){
++                assert_eq!(read(&cfg,false)[key],0);
++                assert!(!edit(&mut cfg,key as u8,1));
++                continue;
++            }
 +            for n in 0..width[key]{
 +                assert!(edit(&mut cfg,key as u8,n));
 +                cfg.repair();
@@ -1588,12 +1725,13 @@ diff --git a/crates/shell/src/state.rs b/crates/shell/src/state.rs
      Quit,
      RestartExplorer,
  }
-@@ -364,12 +368,16 @@
+@@ -364,12 +368,17 @@
      pub sound: os::audio::Sound,
      pub mixer: bool,
      pub net: os::net::Net,
 +    pub sharing_pending:bool,
 +    pub appearance:[u32;8],
++    pub shared_accent:Option<u32>,
 +    pub master:bool,
      pub battery: Option<os::power::Battery>,
      pub screens: Vec<os::power::Screen>,
@@ -1605,12 +1743,13 @@ diff --git a/crates/shell/src/state.rs b/crates/shell/src/state.rs
      pub stats: os::stats::Stats,
      pub cpu: VecDeque<f32>,
      pub traffic: VecDeque<(f32, f32)>,
-@@ -454,11 +462,15 @@
+@@ -454,11 +463,16 @@
              sound: Default::default(),
              mixer: false,
              net: Default::default(),
 +            sharing_pending:false,
 +            appearance:os::fusion::appearance(),
++            shared_accent:os::fusion::shared_accent(),
 +            master:os::fusion::master(),
              battery: None,
              screens: vec![],
@@ -1624,7 +1763,42 @@ diff --git a/crates/shell/src/state.rs b/crates/shell/src/state.rs
 diff --git a/crates/shell/src/surface.rs b/crates/shell/src/surface.rs
 --- a/crates/shell/src/surface.rs
 +++ b/crates/shell/src/surface.rs
-@@ -480,7 +480,7 @@
+@@ -29,6 +29,8 @@
+ }
+ 
+ const TILE: f32 = 480.0;
++// A slow specular reflection needs no full-window or monitor-rate redraw.
++const PEARL_FRAME: Duration = Duration::from_millis(40);
+ /// How much an icon grows right under the pointer.
+ const GROWTH: f32 = 1.4;
+ 
+@@ -239,6 +241,7 @@
+     wave: Option<(Rect, Color, Wave)>,
+     marquee: Option<(Rect, String, Marquee)>,
+     sprites: HashMap<String, Live>,
++    pearl: Option<(Instant, Color, f32)>,
+     /// On their way out: from where to take them, and when.
+     gone: Vec<(ContainerVisual, Visual, Instant)>,
+     turned: bool,
+@@ -268,6 +271,7 @@
+             wave: None,
+             marquee: None,
+             sprites: HashMap::new(),
++            pearl: None,
+             gone: vec![],
+             turned: false,
+             held: None,
+@@ -312,6 +316,9 @@
+         self.out = out;
+         self.parts(cx)?;
+         self.sprites(cx)?;
++        self.pearl = if !cx.motion.reduced && self.sprites.contains_key(views::welcome::PEARL) {
++            Some((Instant::now() + PEARL_FRAME, cx.st.pal.accent, k))
++        } else { None };
+         match self.out.body {
+             Some((area, total)) => {
+                 if swap || self.body.as_ref().is_none_or(|b| b.area != area || b.total != total) {
+@@ -480,7 +487,7 @@
                      }
                      if fresh {
                          // It stands on the edge of the screen; the mark turns around its middle.
@@ -1633,7 +1807,7 @@ diff --git a/crates/shell/src/surface.rs b/crates/shell/src/surface.rs
                          l.visual.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: ground, Z: 0.0 })?;
                      }
                      if fresh && s.magnify {
-@@ -561,13 +561,13 @@
+@@ -561,13 +568,13 @@
          }
          Ok(())
      }
@@ -1650,7 +1824,25 @@ diff --git a/crates/shell/src/surface.rs b/crates/shell/src/surface.rs
              None => Ok(()),
          }
      }
-@@ -779,6 +779,10 @@
+@@ -762,7 +769,16 @@
+             }
+             now < *t
+         });
+-        self.gone.iter().map(|g| g.2).min()
++        if let Some((_, accent, scale)) = self.pearl.filter(|(due, _, _)| now >= *due) {
++            self.pearl = self.sprites.get(views::welcome::PEARL).and_then(|live| {
++                let (_, layer) = live.pic.as_ref()?;
++                let area = px(live.sprite.r, scale);
++                let image = crate::ui::brand_mark(area.w.min(area.h), accent, true);
++                layer.paint(area.w, area.h, 1.0, |p| p.image_fit(&image, p.area(), 1.0)).ok()?;
++                Some((now + PEARL_FRAME, accent, scale))
++            });
++        }
++        self.gone.iter().map(|g| g.2).chain(self.pearl.map(|state| state.0)).min()
+     }
+ }
+ 
+@@ -779,6 +795,10 @@
  }
  
  impl Surface {
@@ -1661,7 +1853,7 @@ diff --git a/crates/shell/src/surface.rs b/crates/shell/src/surface.rs
      /// `anchor`: the point that stays while the glass grows.
      pub fn new(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32)) -> Result<Surface> {
          let glass = Glass::new(cx.gfx, overlay)?;
-@@ -786,6 +790,7 @@
+@@ -786,6 +806,7 @@
              glass.over()?;
          }
          glass.style(style, &cx.st.pal)?;
@@ -1669,7 +1861,7 @@ diff --git a/crates/shell/src/surface.rs b/crates/shell/src/surface.rs
          glass.set_anchor(anchor.0, anchor.1)?;
          let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
          s.glass.move_to(s.shape(cx, r), None)?;
-@@ -797,6 +802,7 @@
+@@ -797,6 +818,7 @@
      }
      /// Show `what` at `r`. Paints only when `dirty` touches what is shown.
      pub fn update(&mut self, cx: &Cx, what: &What, r: Rect, dirty: u32, spring: Option<Spring>) -> Result<()> {
@@ -1677,7 +1869,7 @@ diff --git a/crates/shell/src/surface.rs b/crates/shell/src/surface.rs
          let key = views::key(cx.st, what);
          let mut change = views::change(&self.key, &key);
          let other = self.what != *what;
-@@ -847,6 +853,7 @@
+@@ -847,6 +869,7 @@
      /// Colours or sizes changed: start over, without a transition.
      pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
          self.glass.style(style, &cx.st.pal)?;
@@ -1685,6 +1877,14 @@ diff --git a/crates/shell/src/surface.rs b/crates/shell/src/surface.rs
          for (p, _) in self.old.drain(..) {
              p.remove(&self.glass);
          }
+@@ -871,6 +894,7 @@
+             now < *t
+         });
+         let a = self.glass.tick(now).ok().flatten();
++        if self.glass.leaving() { self.page.pearl = None; }
+         let b = self.page.tick(now);
+         self.old.iter().map(|o| o.1).chain(a).chain(b).min()
+     }
 diff --git a/crates/shell/src/ui.rs b/crates/shell/src/ui.rs
 --- a/crates/shell/src/ui.rs
 +++ b/crates/shell/src/ui.rs
@@ -1714,7 +1914,7 @@ diff --git a/crates/shell/src/ui.rs b/crates/shell/src/ui.rs
              _ => false,
          }
      }
-@@ -392,15 +393,40 @@
+@@ -392,15 +393,39 @@
          Drawn::Icon(b, o) => p.image_fit(b, r, *o),
          Drawn::Letter(n) => letter(p, c, n, r),
          Drawn::Dot(col) => p.fill(r, r.h / 2.0, *col),
@@ -1749,18 +1949,17 @@ diff --git a/crates/shell/src/ui.rs b/crates/shell/src/ui.rs
 +    }
 +}
 +
-+/// The launcher keeps its four panes. The application uses the original
-+/// Wisp symbol, decoded once per UI thread and shared by the welcome panes.
-+pub fn brand_mark(p: &Painter, c: &Palette, r: Rect) {
-+    thread_local! {
-+        static WISP: Option<Rc<Bitmap>> = smooth_platform::image::decode(
-+            include_bytes!("../res/wisp.png"), 256
-+        ).ok().map(|v| Bitmap::new(v.w, v.h, v.bgra));
-+    }
-+    WISP.with(|icon| match icon {
-+        Some(b) => p.image_fit(b, r, 1.0),
-+        None => start_mark(p, c.accent, c.text, r),
-+    });
++#[path = "pearl.rs"]
++mod pearl;
++
++/// Wisp is distinct from the four-pane Start button. Shade only its physical pixels.
++pub(crate) fn brand_mark(pixels: f32, accent: Color, animated: bool) -> Rc<Bitmap> {
++    thread_local! { static ORIGIN: std::time::Instant = std::time::Instant::now(); }
++    let time = if animated { ORIGIN.with(|t| t.elapsed().as_secs_f32()) } else { 0.0 };
++    let side = pixels.round().clamp(1.0, 256.0) as u32;
++    let byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u32;
++    let colorref = byte(accent.r) | byte(accent.g) << 8 | byte(accent.b) << 16;
++    Bitmap::new(side, side, pearl::shade(side as usize, colorref, time))
  }
  
  /// `1,5 GB` style, short.
@@ -1871,12 +2070,56 @@ diff --git a/crates/shell/src/views/bar.rs b/crates/shell/src/views/bar.rs
              return;
          }
          _ => {}
-@@ -456,7 +472,7 @@
+@@ -450,13 +466,51 @@
+     }
+ }
+ 
++/// The same sprite is used at rest, on hover and while the menu turns it.
++/// Keep the selected colour wherever possible. On low contrast, move only
++/// lightness towards the foreground, preserving the user's hue and saturation.
++fn start_accent(c: Palette) -> Color {
++    let hover = c.solid.mix(c.glow, c.glow.a);
++    let press = hover.mix(c.glow, (c.glow.a * 3.2).min(0.5));
++    let visible = |v: Color| v.contrast(hover) >= 3.0 && v.contrast(press) >= 2.0;
++    if visible(c.accent) {
++        return c.accent;
++    }
++    let (h, s, mut low) = c.accent.hsl();
++    let mut high = if c.dark { 1.0 } else { 0.0 };
++    for _ in 0..8 {
++        let mid = (low + high) * 0.5;
++        if visible(Color::from_hsl(h, s, mid)) { high = mid; } else { low = mid; }
++    }
++    Color::from_hsl(h, s, high)
++}
++
++#[cfg(test)]
++#[test]
++fn start_uses_live_accent_on_both_themes() {
++    use smooth_core::color::rgb;
++    for dark in [false, true] {
++        let mut c = Palette::new(dark, rgb(0x80a4ff), 0.6);
++        let hover = c.solid.mix(c.glow, c.glow.a);
++        for accent in [0, 0xffffff, 0x80a4ff, 0xe46a95, 0x29427c, 0x3c8060] {
++            c.accent = rgb(accent);
++            let out = start_accent(c);
++            assert!(out.contrast(c.solid) >= 3.0);
++            assert!(out.contrast(hover) >= 3.0);
++            if dark && accent == 0x80a4ff || !dark && accent == 0x29427c {
++                assert_eq!(out, c.accent);
++            }
++        }
++    }
++}
++
+ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
+     let c = f.c;
+     let icon = st.cfg.bar.icon_size;
      f.gap(5.0);
      f.add(SLOT, |ui, r| {
          let a = r.center(36.0, 32.0);
 -        ui.out.sprites.push(Sprite { key: START.into(), r: a.center(icon, icon), draw: Drawn::Mark, magnify: true });
-+        ui.out.sprites.push(Sprite { key: START.into(), r: a.center(icon, icon), draw: Drawn::Mark(c.accent, c.text), magnify: true });
++        ui.out.sprites.push(Sprite { key: START.into(), r: a.center(icon, icon), draw: Drawn::Mark(start_accent(c), c.text), magnify: true });
          let s = ui.spot(a, tr("Start"), 11.0, Act::Toggle(What::Start));
          s.alt = Act::Open(What::Menu(Menu::Power));
          s.pic = Some(START.into());
@@ -2080,6 +2323,14 @@ diff --git a/crates/shell/src/views/quick.rs b/crates/shell/src/views/quick.rs
 diff --git a/crates/shell/src/views/settings.rs b/crates/shell/src/views/settings.rs
 --- a/crates/shell/src/views/settings.rs
 +++ b/crates/shell/src/views/settings.rs
+@@ -1,6 +1,6 @@
+ //! Settings. Each page is a list of rows; every change applies at once.
+ use super::bar::{limit, utc};
+-use super::welcome::mark;
++use super::welcome::moving_mark as mark;
+ use crate::state::*;
+ use crate::ui::*;
+ use smooth_core::config::*;
 @@ -41,7 +41,7 @@
      top.cut_left(8.0);
      mark(ui, top.cut_left(22.0).center(20.0, 20.0));
@@ -2158,27 +2409,29 @@ diff --git a/crates/shell/src/views/settings.rs b/crates/shell/src/views/setting
              l.section(tr("Basics"));
              l.pick(tr("Language"), "", picks!(cfg.general.language, general.language; tr("Automatic") => Lang::Auto, "English" => Lang::En, "Polski" => Lang::Pl));
              l.field(tr("What to call you"), "", Field::Name, st.user.split(' ').next().unwrap_or(""));
-@@ -212,7 +267,11 @@
+@@ -212,7 +267,12 @@
                  let r = rect(q.right() - 220.0, q.cy() - 15.0, 220.0, 30.0);
                  l.ui.slider(r, (cfg.look.tint - 0.3) / 0.65, None, tr("Tint"), Slide::Tint);
              }
 -            accent(l);
 +            if smooth_platform::fusion::active(){
 +                l.section("Shared colours");
++                channel(l,7,"Shared accent");
 +                for (i,label) in ["Panel and WinRust","Window borders","Installer","Pointer fill","Pointer outline","Loading indicator"].into_iter().enumerate(){channel(l,i,label);}
 +                l.switch("Reverse spin","Wisp loading and background indicators",st.appearance[7]==1,Act::StyleChannel(6,None));
 +            }else{accent(l);}
              l.field(tr("Typeface"), tr("Name of an installed font; empty for the system one"), Field::Font, "Segoe UI");
              l.section(tr("Motion"));
              l.pick(tr("Character"), "", picks!(cfg.look.style, look.style; tr("Springy") => MotionStyle::Springy, tr("Calm") => MotionStyle::Calm));
-@@ -468,6 +527,29 @@
+@@ -468,6 +528,30 @@
  /// Limits from anywhere, in the format of `usage::own`.
  const EXAMPLE: &str = r#"{"name": "Budget", "windows": [{"label": "Tokens", "used": 40, "of": 200, "resets_at": "2027-02-01", "minutes": 43200}]}"#;
  
 +fn channel(l:&mut List,i:usize,title:&str){
 +    let a=l.ui.st.appearance;
-+    let linked=a[0]&(1<<i)==0;
-+    let custom=a[i+1].swap_bytes()>>8;
++    let value=if i==7{l.ui.st.shared_accent}else{(a[0]&(1<<i)!=0).then(||a[i+1].swap_bytes()>>8)};
++    let linked=value.is_none();
++    let custom=value.unwrap_or(0);
 +    let Some(q)=l.row(title,"",327.)else{return;};
 +    let accent=l.ui.c.accent;
 +    let mut x=q.right();
@@ -2195,8 +2448,8 @@ diff --git a/crates/shell/src/views/settings.rs b/crates/shell/src/views/setting
 +    }
 +    let b=rect(x-103.,q.cy()-15.,97.,30.);
 +    l.ui.p.fill(b,15.,if linked{accent.alpha(0.21)}else{l.ui.c.line});
-+    l.ui.center("Windows",b,12.,500,l.ui.c.text);
-+    l.ui.spot(b,"Use Windows colour",15.,Act::StyleChannel(i,None)).role=Role::Radio(linked);
++    l.ui.center(if i==7{"Windows"}else{"Shared"},b,12.,500,l.ui.c.text);
++    l.ui.spot(b,if i==7{"Use Windows colour"}else{"Use shared accent"},15.,Act::StyleChannel(i,None)).role=Role::Radio(linked);
 +}
  fn accent(l: &mut List) {
      let st = l.ui.st;
@@ -2204,7 +2457,16 @@ diff --git a/crates/shell/src/views/settings.rs b/crates/shell/src/views/setting
 diff --git a/crates/shell/src/views/welcome.rs b/crates/shell/src/views/welcome.rs
 --- a/crates/shell/src/views/welcome.rs
 +++ b/crates/shell/src/views/welcome.rs
-@@ -85,11 +85,6 @@
+@@ -19,7 +19,7 @@
+     let next = foot.cut_right(140.0);
+     match step {
+         0 => {
+-            mark(ui, rect(a.x, a.y, 44.0, 44.0));
++            moving_mark(ui, rect(a.x, a.y, 44.0, 44.0));
+             a.cut_top(62.0);
+             ui.text(&format!("{} {}", tr("This is"), smooth_core::APP), a.cut_top(36.0), 26.0, 600, c.text);
+             a.cut_top(6.0);
+@@ -85,11 +85,16 @@
      ui.text(sub, a.cut_top(24.0), 13.5, 400, ui.c.dim);
      a.cut_top(18.0);
  }
@@ -2215,8 +2477,18 @@ diff --git a/crates/shell/src/views/welcome.rs b/crates/shell/src/views/welcome.
 -    for (i, col) in [c.accent, c.accent.mix(c.text, 0.55), c.accent.mix(c.text, 0.55), c.accent].into_iter().enumerate() {
 -        ui.p.fill(rect(r.x + (i % 2) as f32 * (s + gap), r.y + (i / 2) as f32 * (s + gap), s, s), s * 0.38, col);
 -    }
-+    brand_mark(ui.p, &ui.c, r);
++    let picture = brand_mark(r.w.min(r.h) * ui.p.scale, ui.c.accent, false);
++    ui.p.image_fit(&picture, r, 1.0);
  }
++
++pub(crate) const PEARL: &str = "wisp:pearl";
++
++/// Use a dedicated layer on long-lived pages. Notifications remain still.
++pub(crate) fn moving_mark(ui: &mut Ui, r: Rect) {
++    if !ui.st.look.animations { return mark(ui, r); }
++    let picture = brand_mark(r.w.min(r.h) * ui.p.scale, ui.c.accent, true);
++    ui.out.sprites.push(Sprite { key: PEARL.into(), r, draw: Drawn::Icon(picture, 1.0), magnify: false });
++}
 diff --git a/crates/shell/src/win.rs b/crates/shell/src/win.rs
 --- a/crates/shell/src/win.rs
 +++ b/crates/shell/src/win.rs
@@ -2238,17 +2510,24 @@ diff --git a/crates/shell/src/win.rs b/crates/shell/src/win.rs
              WM_MOUSEMOVE => {
                  if WATCHED.replace(me) != me {
                      let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+@@ -177,6 +181,7 @@
+             }
+             WM_CLIPBOARDUPDATE => push(Ev::Clipboard),
+             WM_SETTINGCHANGE => push(Ev::Settings(w.0 as u32)),
++            0x0320 => push(Ev::Settings(0)), // WM_DWMCOLORIZATIONCOLORCHANGED
+             WM_DISPLAYCHANGE | WM_DPICHANGED => push(Ev::Display),
+             WM_POWERBROADCAST => match w.0 as u32 {
+                 PBT_APMRESUMEAUTOMATIC => push(Ev::Resumed),
 diff --git a/crates/shell/src/wisp.rs b/crates/shell/src/wisp.rs
 new file mode 100644
 --- /dev/null
 +++ b/crates/shell/src/wisp.rs
-@@ -0,0 +1,61 @@
-+//! Wisp services. Both helpers live inside the shell, only while enabled.
-+use std::cell::{Cell,RefCell};
+@@ -0,0 +1,27 @@
++//! Native taskbar visibility during the Wisp session.
++use std::cell::RefCell;
 +use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
 +thread_local! {
 +    static COVERED: RefCell<Vec<(HWND,u32)>> = const {RefCell::new(Vec::new())};
-+    static PLAYING: Cell<bool> = const {Cell::new(false)};
 +}
 +/// Hide only an existing Explorer bar. Do not start Explorer, touch appbar
 +/// settings or restore other applications' hidden windows on close.
@@ -2270,37 +2549,4 @@ new file mode 100644
 +            }
 +        }
 +    })
-+}
-+#[link(name="winmm")]
-+unsafe extern "system" {
-+    fn PlaySoundW(sound:*const u8,module:*mut std::ffi::c_void,flags:u32)->i32;
-+}
-+/// One second of stereo PCM. WinMM retains the pointer during asynchronous
-+/// playback. The buffer has process lifetime and is allocated only on demand.
-+fn silence()->&'static [u8] {
-+    static PCM:std::sync::OnceLock<Vec<u8>>=std::sync::OnceLock::new();
-+    PCM.get_or_init(|| {
-+        let bytes=48_000u32*4;
-+        let mut v=Vec::with_capacity(bytes as usize+44);
-+        v.extend(b"RIFF"); v.extend((bytes+36).to_le_bytes()); v.extend(b"WAVEfmt ");
-+        v.extend(16u32.to_le_bytes());v.extend(1u16.to_le_bytes());v.extend(2u16.to_le_bytes());
-+        v.extend(48_000u32.to_le_bytes());v.extend(bytes.to_le_bytes());
-+        v.extend(4u16.to_le_bytes());v.extend(16u16.to_le_bytes());v.extend(b"data");
-+        v.extend(bytes.to_le_bytes());v.resize(bytes as usize+44,0);v
-+    })
-+}
-+pub fn keep_audio(on:bool)->bool {
-+    if PLAYING.get()==on{return true;}
-+    let (p,flags)=if on{(silence().as_ptr(),0x0f)}else{(std::ptr::null(),0)};
-+    if unsafe{PlaySoundW(p,std::ptr::null_mut(),flags)}==0{return false;}
-+    PLAYING.set(on);true
-+}
-+#[cfg(test)]mod tests{
-+    #[test]fn keep_alive_is_silence_without_playback(){
-+        let v=super::silence();
-+        assert_eq!(v.len(),192044);
-+        assert_eq!(&v[36..40],b"data");
-+        assert!(v[44..].iter().all(|&s|s==0));
-+        assert!(!super::PLAYING.get());
-+    }
 +}
