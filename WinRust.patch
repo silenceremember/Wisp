@@ -24,6 +24,30 @@ diff --git a/Cargo.toml b/Cargo.toml
  windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_Security", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Environment", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Services", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
  
  [build-dependencies]
+diff --git a/common/src/style/fonts.rs b/common/src/style/fonts.rs
+--- a/common/src/style/fonts.rs
++++ b/common/src/style/fonts.rs
+@@ -120,6 +120,9 @@
+         return intern_face(&custom);
+     }
+     static VARIABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    if style()==Style::Normal && super::palette::smooth_palette().is_some() && *VARIABLE.get_or_init(||font_file("SegUIVar.ttf")){
++        return "Segoe UI Variable Text";
++    }
+     let face = windows_face();
+     if face.eq_ignore_ascii_case("Segoe UI") && *VARIABLE.get_or_init(|| font_file("SegUIVar.ttf")) { "Segoe UI Variable Text" } else { face }
+ }
+diff --git a/common/src/style/mod.rs b/common/src/style/mod.rs
+--- a/common/src/style/mod.rs
++++ b/common/src/style/mod.rs
+@@ -150,6 +150,7 @@
+     }
+     /// Dark text on a light background.
+     pub fn light(self) -> bool {
++        if self==Style::Normal{return palette::smooth_palette().is_some_and(|(dark,_)|!dark);}
+         matches!(self, Style::Road | Style::Win98 | Style::Win11Light | Style::Sakura) || (self == Style::Mac && mac_light())
+     }
+ }
 diff --git a/common/src/style/palette.rs b/common/src/style/palette.rs
 --- a/common/src/style/palette.rs
 +++ b/common/src/style/palette.rs
@@ -38,11 +62,40 @@ diff --git a/common/src/style/palette.rs b/common/src/style/palette.rs
      // terminal: green on black
      Pal { bg: rgb(8, 11, 9), line: rgb(30, 48, 35), hover: rgb(16, 28, 20), active: rgb(22, 38, 27), accent: rgb(74, 222, 128), text: rgb(204, 232, 212), dim: rgb(98, 132, 108) },
      // dock: midnight ink with indigo
-@@ -53,9 +53,33 @@
+@@ -53,9 +53,66 @@
  pub const WARN: u32 = rgb(255, 214, 10);
  pub const BAD: u32 = rgb(255, 69, 58);
  
 +// Read the same per-user channel as Smooth. No file or registry I/O on the paint hot path.
++fn decode_smooth(text:&str)->Option<(bool,[u32;7])>{
++    let [d,a,b,c,e,f,g,h]:[u32;8]=text.split_whitespace().map(str::parse).collect::<Result<Vec<_>,_>>().ok()?.try_into().ok()?;
++    let colors=[a,b,c,e,f,g,h];
++    (d<=1&&colors.iter().all(|&v|v<=0xffffff)).then_some((d==1,colors))
++}
++pub(super) fn smooth_palette()->Option<(bool,[u32;7])>{
++    use std::sync::Mutex;
++    use std::time::{Duration,Instant};
++    type Entry=Option<(Instant,Option<(bool,[u32;7])>)>;
++    static CACHE:Mutex<Entry>=Mutex::new(None);
++    let mut cache=CACHE.lock().ok()?;
++    if let Some((then,v))=*cache{
++        if then.elapsed()<Duration::from_millis(640){return v;}
++    }
++    let read=||{
++        let p=std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("WinRustSmooth/smooth.palette");
++        decode_smooth(&std::fs::read_to_string(p).ok()?)
++    };
++    let v=read();
++    *cache=Some((Instant::now(),v));
++    v
++}
++#[cfg(test)]
++#[test]
++fn smooth_palette_protocol(){
++    assert_eq!(decode_smooth("1 1 2 3 4 5 6 7"),Some((true,[1,2,3,4,5,6,7])));
++    assert_eq!(decode_smooth("1 3 5"),None);
++    assert_eq!(decode_smooth("0 1 2 3 4 16777216 6 7"),None);
++}
 +fn smooth_accent() -> u32 {
 +    use std::sync::atomic::{AtomicU32,AtomicU64,Ordering::Relaxed};
 +    static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -68,7 +121,11 @@ diff --git a/common/src/style/palette.rs b/common/src/style/palette.rs
      let base = if style() == Style::Mac && mac_light() { &MAC_LIGHT } else { &PALS[ALL.iter().position(|&s| s == style()).unwrap_or(0)] };
 -    let Some(o) = custom_colors() else { return base };
 +    let mut o = custom_colors().unwrap_or([u32::MAX; 7]);
-+    if style() == Style::Normal && o[4] == u32::MAX { o[4] = smooth_accent(); }
++    if style() == Style::Normal {
++        if let Some((_,colors))=smooth_palette(){
++            for (slot,v) in o.iter_mut().zip(colors){if *slot==u32::MAX{*slot=v;}}
++        }else if o[4]==u32::MAX{o[4]=smooth_accent();}
++    }
 +    if o == [u32::MAX; 7] {return base;}
      // one leaked copy per (style, overrides): a handful at most, and pal() has to hand out a reference
      static CACHE: std::sync::Mutex<Vec<(usize, [u32; 7], &'static Pal)>> = std::sync::Mutex::new(Vec::new());
@@ -1711,7 +1768,7 @@ diff --git a/src/ui/desk.rs b/src/ui/desk.rs
          (0, a) => (tf!("Установить ({a})", "Install ({a})", ja: "インストール ({a})", pt: "Instalar ({a})", zh: "安装（{a}）", es: "Instalar ({a})", de: "Installieren ({a})", fr: "Installer ({a})", tr: "Yükle ({a})", tw: "安裝（{a}）", uk: "Установити ({a})"), 0),
          (r, 0) => (tf!("Удалить ({r})", "Remove ({r})", ja: "削除 ({r})", pt: "Remover ({r})", zh: "移除（{r}）", es: "Quitar ({r})", de: "Entfernen ({r})", fr: "Supprimer ({r})", tr: "Kaldır ({r})", tw: "移除（{r}）", uk: "Видалити ({r})"), 2),
          (r, a) => (tf!("Применить +{a} −{r}", "Apply +{a} −{r}", ja: "適用 +{a} −{r}", pt: "Aplicar +{a} −{r}", zh: "应用 +{a} −{r}", es: "Aplicar +{a} −{r}", de: "Anwenden +{a} −{r}", fr: "Appliquer +{a} −{r}", tr: "Uygula +{a} -{r}", tw: "套用 +{a} −{r}", uk: "Застосувати +{a} −{r}"), 0),
-@@ -118,165 +118,150 @@
+@@ -118,165 +118,148 @@
      }
  }
  
@@ -1830,14 +1887,10 @@ diff --git a/src/ui/desk.rs b/src/ui/desk.rs
 +    let white=rgb(244,245,249);
 +    let muted=preview::GRAY;
 +    let lilac=cursor::accent();
-+    let blue=lerp(lilac,white,0.23);
-+    let rose=rgb(245,154,171);
-+    glass::backdrop(ui,lilac,preview::ACTIVE.get()||motion::PALETTE.get());
-+    // Interleaved panes in the mark echo the two split directions.
-+    for (b,c) in [([29.,24.,46.,61.],blue),([50.,24.,68.,40.],lilac),([50.,44.,68.,61.],white)] {
-+        ui.gel(b,5.5,c,0.);
-+    }
-+    ui.text("WinRustSmooth",[82.,16.,316.,68.],25.,630,TEXT,left);
++    let rose=rgb(247,149,144);
++    glass::backdrop(ui,lilac,false);
++    for b in [[26.,29.,37.,55.],[40.,29.,52.,40.],[40.,43.,52.,55.]]{ui.shape(b,4.,argb(lilac,255));}
++    ui.text("WinRustSmooth",[64.,18.,316.,66.],19.,600,TEXT,left);
 +    let updating=s.upd&&s.page==0;
 +    let count=if updating{picked().len()}else if s.page==0{rows().filter(|&i|s.look(i).on).count()}else{rows().filter(|&i|INSTALLED[i].load(Relaxed)).count()};
 +    let label=if updating{t!("К обновлению","Updates")}else if s.page==0{t!("Выбрано","Selected")}else{t!("Установлено","Installed")};
@@ -1846,34 +1899,36 @@ diff --git a/src/ui/desk.rs b/src/ui/desk.rs
 +    if preview::ACTIVE.get()||motion::PALETTE.get(){
 +        preview::board(ui,hover);return;
 +    }
-+    ui.text(t!("Указатели","Pointers"),[47.,92.,326.,141.],19.,600,TEXT,left);
-+    // The miniature and full gallery share the native cursor decoder.
++    ui.text(t!("Указатели","Pointers"),[27.,81.,326.,127.],15.,600,TEXT,left);
 +    preview::samples(ui);
 +    if s.page==0{
 +        button(ui,preview::OPEN_WISP,t!("Настроить Wisp","Customise Wisp"),1,hover==Some(preview::WISP));
 +    }
-+    for (x,label) in [(363.,t!("Оболочка","Workspace")),(664.,t!("Приложения","Applications"))]{
-+        ui.text(label,[x+20.,92.,x+270.,141.],19.,600,TEXT,left);
++    for (x,label) in [(357.,t!("Оболочка","Workspace")),(662.,t!("Приложения","Applications"))]{
++        ui.text(label,[x+4.,81.,x+270.,127.],15.,600,TEXT,left);
 +    }
 +    for i in rows(){
 +        let p=&PLUGINS[i];
 +        let l=s.look(i);
 +        let [x,y,r,b]=part_box(p.name);
-+        let rise=if p.name=="wisp"{0.}else{(1.-motion::reveal(((y-140.)/71.)as usize))*11.};
++        let rise=if p.name=="wisp"{0.}else{(1.-motion::reveal(((y-132.)/76.)as usize))*11.};
 +        let (y,b)=(y+rise,b+rise);
 +        let cy=(b+y)*0.5;
 +        let glow=if l.faded{0.}else{motion::warmth(ID_CHECK+i)};
 +        let bad=l.word.is_some_and(|w|w.1);
 +        let color=if bad{rose}else if l.faded{muted}else{lerp(lilac,TEXT,0.34)};
-+        if glow>0. {
-+            let inset=(1.-glow)*3.;
-+            ui.wash([x+inset,y+inset,r-inset,b-inset],16.,argb(white,(glow*37.)as u8),argb(lilac,(glow*23.)as u8));
-+        }
-+        if b<555.&&p.name!="wisp"{ui.shape([x+55.,b+1.,r-8.,b+2.],0.5,argb(white,17));}
 +        let text=if l.faded{muted}else{TEXT};
-+        let lift=1.6*glow;
-+        ui.frost([x+7.-lift,cy-18.-lift,x+43.+lift,cy+18.+lift],12.,lerp(rgb(24,26,44),color,if l.on{0.24}else{0.05}),174);
-+        if p.name=="wisp"{preview::face(ui,x+25.,cy);}else{ui.text_in(p.glyph,[x+7.,cy-18.,x+43.,cy+18.],18.+glow,400,color,mid,face);}
++        let q=if s.page==0{motion::switch_pos(i,l.on)}else if l.on{1.}else{0.};
++        let tint=if bad{rose}else{lilac};
++        let v=if l.faded{0.}else{q};
++        ui.shape([x,y,r,b],16.,argb(white,(17.+glow*16.)as u8));
++        ui.shape([x,y,r,b],16.,argb(tint,if bad{42}else{(v*42.)as u8}));
++        let cx=x+29.;
++        let radius=18.+glow;
++        let disk=if p.name=="wisp"{rgb(62,60,74)}else{lerp(rgb(69,68,78),tint,v)};
++        ui.shape([cx-radius,cy-radius,cx+radius,cy+radius],radius,argb(disk,255));
++        let glyph=match p.name{"rs-wallpaper"=>"\u{E714}","photoview"=>"\u{EB9F}","cute-borders"=>"\u{E8A1}",_=>p.glyph};
++        if p.name=="wisp"{preview::face(ui,cx,cy);}else{ui.text_in(glyph,[cx-18.,cy-18.,cx+18.,cy+18.],16.,400,lerp(TEXT,motion::contrast(tint),v),mid,face);}
 +        let (name,desc)=match p.name{
 +            "smooth"=>("Smooth",t!("Панель задач","Taskbar")),
 +            "rust-explorer-app"=>("Rust Explorer",t!("Проводник","File manager")),
@@ -1891,13 +1946,13 @@ diff --git a/src/ui/desk.rs b/src/ui/desk.rs
 +        };
 +        let state=if p.name=="wisp" && !INSTALLED[i].load(Relaxed) && s.upd && l.on {Some((t!("Будет установлен","Will be installed"),false))}else if s.page==0 && !s.upd && STALE[i].load(Relaxed)&&!bad{Some((t!("Обновление","Update available"),false))}
 +            else if s.page!=0||s.upd||bad{l.word}else{None};
-+        ui.text(name,[x+54.,cy-23.,r-49.,cy+2.],15.,570,text,left);
-+        ui.text(state.map_or(desc,|v|v.0),[x+54.,cy+1.,r-48.,cy+23.],13.,400,if state.is_some(){color}else{muted},left);
-+        if s.page==0{switch(ui,[r-44.,cy-10.,r-8.,cy+10.],l.on,l.faded,i);}
++        ui.text(name,[x+57.,cy-20.,r-58.,cy+1.],13.5,600,text,left);
++        ui.text(state.map_or(desc,|v|v.0),[x+57.,cy,r-58.,cy+20.],12.,400,if state.is_some(){color}else{muted},left);
++        if s.page==0{switch(ui,[r-52.,cy-12.,r-10.,cy+12.],l.on,l.faded,i);}
 +        else if l.now{ui.shape([r-32.,cy-5.,r-22.,cy+5.],5.,argb(ACCENT,90+(165.*pulse())as u8));}
 +        else if l.on||bad{ui.text_in(if bad{"\u{E711}"}else{"\u{E73E}"},[r-48.,y,r-6.,b],16.,400,color,mid,face);}
 +    }
-+    ui.shape([48.,434.,326.,435.],0.5,argb(white,22));
++
 +
 +    headline(ui,&s,hover.filter(|&v|v>=ID_CHECK).map(|v|v-ID_CHECK));
 +    footer(ui,&s,hover);
@@ -1925,7 +1980,7 @@ diff --git a/src/ui/desk.rs b/src/ui/desk.rs
 +            let (sub, fg) = if let Some(i) = over.filter(|&i|i<PLUGINS.len()) {
 +                (match PLUGINS[i].name{
 +                    "cute-borders"=>t!("Ctrl + Alt + пробел переключает раскладки Dwindle и Master. Перетащите окно на соседнее, чтобы поменять их местами.","Ctrl + Alt + Space switches between Dwindle and Master. Drag a window onto another to swap their positions."),
-+                    "smooth"=>t!("Нажмите на индикатор Git в панели, чтобы проверить обновления всех трёх репозиториев.","Click the Git badge to check all three repositories for new commits."),
++                    "smooth"=>t!("Откройте быстрые настройки Smooth, чтобы проверить обновления трёх репозиториев.","Click the Git badge to check all three repositories for new commits."),
 +                    _=>PLUGINS[i].desc.get()
 +                }.to_string(),SOFT)
              } else if !msg.is_empty() {
@@ -1953,8 +2008,9 @@ diff --git a/src/ui/desk.rs b/src/ui/desk.rs
 +            let head = if all { t!("Удаление WinRustSmooth", "Removing WinRustSmooth", ja: "WinRust を削除しています", pt: "Removendo a WinRust", zh: "正在移除 WinRust", es: "Quitando WinRust", de: "WinRust wird entfernt", fr: "Désinstallation de WinRust", tr: "WinRust kaldırılıyor", tw: "正在移除 WinRust", uk: "Видалення WinRust") } else { t!("Установка WinRustSmooth", "Installing WinRustSmooth", ja: "WinRust をインストールしています", pt: "Instalando a WinRust", zh: "正在安装 WinRust", es: "Instalando WinRust", de: "WinRust wird installiert", fr: "Installation de WinRust", tr: "WinRust yükleniyor", tw: "正在安裝 WinRust", uk: "Установлення WinRust") };
              let now = match s.steps.iter().position(|&(i, _)| i == s.job) {
                  _ if all => t!("Возвращаются стандартные части Windows…", "Bringing the stock Windows parts back…", ja: "Windows 標準の部品を戻しています…", pt: "Trazendo de volta as partes originais do Windows…", zh: "正在恢复系统自带的 Windows 部件…", es: "Devolviendo las partes originales de Windows…", de: "Die Standardteile von Windows werden wiederhergestellt …", fr: "Restauration des composants Windows d’origine…", tr: "Windows'un kendi bileşenleri geri getiriliyor…", tw: "正在還原 Windows 原廠元件…", uk: "Повертаються стандартні компоненти Windows…").to_string(),
-                 Some(q) => format!("{}: {}  ({} / {})", if s.steps[q].1 { t!("Устанавливается", "Installing", ja: "インストール中", pt: "Instalando", zh: "正在安装", es: "Instalando", de: "Wird installiert", fr: "Installation en cours", tr: "Yükleniyor", tw: "正在安裝", uk: "Встановлюється") } else { t!("Удаляется", "Removing", ja: "削除中", pt: "Removendo", zh: "正在移除", es: "Quitando", de: "Wird entfernt", fr: "Suppression", tr: "Kaldırılıyor", tw: "正在移除", uk: "Видаляється") }, PLUGINS[s.job].title.get(), q + 1, s.steps.len()),
+-                Some(q) => format!("{}: {}  ({} / {})", if s.steps[q].1 { t!("Устанавливается", "Installing", ja: "インストール中", pt: "Instalando", zh: "正在安装", es: "Instalando", de: "Wird installiert", fr: "Installation en cours", tr: "Yükleniyor", tw: "正在安裝", uk: "Встановлюється") } else { t!("Удаляется", "Removing", ja: "削除中", pt: "Removendo", zh: "正在移除", es: "Quitando", de: "Wird entfernt", fr: "Suppression", tr: "Kaldırılıyor", tw: "正在移除", uk: "Видаляється") }, PLUGINS[s.job].title.get(), q + 1, s.steps.len()),
 -                None => t!("Подготовка и точка восстановления…", "Preparing and making a restore point…", ja: "準備と復元ポイントの作成中…", pt: "Preparando e criando um ponto de restauração…", zh: "正在准备并创建还原点…", es: "Preparando y creando un punto de restauración…", de: "Vorbereitung und Erstellen eines Wiederherstellungspunkts …", fr: "Préparation et création d’un point de restauration…", tr: "Hazırlanıyor ve geri yükleme noktası oluşturuluyor…", tw: "正在準備並建立還原點…", uk: "Підготовка й створення точки відновлення…").to_string(),
++                Some(q) => format!("{}  {}", if s.steps[q].1 { t!("Устанавливается", "Installing", ja: "インストール中", pt: "Instalando", zh: "正在安装", es: "Instalando", de: "Wird installiert", fr: "Installation en cours", tr: "Yükleniyor", tw: "正在安裝", uk: "Встановлюється") } else { t!("Удаляется", "Removing", ja: "削除中", pt: "Removendo", zh: "正在移除", es: "Quitando", de: "Wird entfernt", fr: "Suppression", tr: "Kaldırılıyor", tw: "正在移除", uk: "Видаляється") }, PLUGINS[s.job].title.get()),
 +                None => t!("Подготовка файлов…","Preparing files…").to_string(),
              };
              (head, format!("{now}\n{}", t!("Не закрывайте окно до конца. Экран может мигнуть, пока меняются части Windows.", "Keep the window open until it finishes. The screen may flicker while Windows parts are swapped.", ja: "完了するまでウィンドウを閉じないでください。Windows の部品を入れ替える間、画面がちらつくことがあります。", pt: "Mantenha a janela aberta até terminar. A tela pode piscar enquanto partes do Windows são trocadas.", zh: "完成之前请不要关闭窗口。替换 Windows 部件时屏幕可能会闪烁。", es: "Deja la ventana abierta hasta que termine. La pantalla puede parpadear mientras se cambian partes de Windows.", de: "Lassen Sie das Fenster geöffnet, bis der Vorgang abgeschlossen ist. Der Bildschirm kann flackern, während Windows-Teile ausgetauscht werden.", fr: "Gardez cette fenêtre ouverte jusqu’à la fin. L’écran peut clignoter pendant le remplacement des composants Windows.", tr: "İşlem bitene kadar pencereyi açık tut. Windows bileşenleri değişirken ekran titreyebilir.", tw: "完成前請勿關閉此視窗。取代 Windows 元件時，螢幕可能會閃爍。", uk: "Не закривайте вікно до завершення. Екран може блимнути, поки замінюються компоненти Windows.")), SOFT)
@@ -1983,8 +2039,8 @@ diff --git a/src/ui/desk.rs b/src/ui/desk.rs
 -    ui.text(head, [40.0, SAY_T, DESK_W - 40.0, SAY_T + 30.0], 21.0, 600, TEXT, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 -    ui.text(&sub, [60.0, SAY_T + 32.0, DESK_W - 60.0, BAR_T - 4.0], 13.0, 400, fg, DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
 -}
-+    ui.text(head,[47.,445.,329.,476.],16.,600,TEXT,DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
-+    ui.text(&sub,[47.,482.,327.,563.],13.5,400,fg,DT_LEFT|DT_WORDBREAK|DT_EDITCONTROL|DT_END_ELLIPSIS);
++    ui.text(head,[27.,441.,334.,476.],14.,600,TEXT,DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
++    ui.text(&sub,[27.,478.,337.,569.],12.5,400,fg,DT_LEFT|DT_WORDBREAK|DT_EDITCONTROL|DT_END_ELLIPSIS);
 +}
 diff --git a/src/ui/draw.rs b/src/ui/draw.rs
 --- a/src/ui/draw.rs
@@ -2032,7 +2088,7 @@ diff --git a/src/ui/draw.rs b/src/ui/draw.rs
          let of = SelectObject(self.dc, f);
          let mut r: RECT = zeroed();
          DrawTextW(self.dc, wide(s).as_ptr(), -1, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-@@ -117,25 +125,30 @@
+@@ -117,25 +125,26 @@
  /// A button: `kind` 0 = primary (accent), 1 = secondary (outlined), 2 = danger (red), 3 = disabled.
  pub(crate) unsafe fn button(ui: &Ui, b: Box4, label: &str, kind: u8, hot: bool) {
      let (fill, line, fg, wt) = match kind {
@@ -2045,35 +2101,35 @@ diff --git a/src/ui/draw.rs b/src/ui/draw.rs
      };
 -    let (fill, line) = if hot && kind != 3 { (lerp(fill, rgb(255, 255, 255), 0.12), lerp(line, rgb(255, 255, 255), 0.2)) } else { (fill, line) };
 -    ui.round(b, 4.0, fill, line);
+-    ui.text(label, b, 13.5, wt, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 +    let focus=if hot && kind!=3{HOVER.get().map(motion::warmth).unwrap_or(0.)}else{0.};
-+    let (fill,line)=(lerp(fill,TEXT,0.14*focus),lerp(line,TEXT,0.23*focus));
-+    let b=[b[0]-focus,b[1]-focus,b[2]+focus,b[3]+focus];
-+    if kind==1 || kind==3 {ui.frost(b,19.,lerp(fill,line,0.55),168);}
-+    else {ui.gel(b,19.,fill,0.);}
-     ui.text(label, b, 13.5, wt, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
++    if kind==1 || kind==3{ui.shape(b,19.,argb(TEXT,if kind==3{14}else{25+(focus*21.)as u8}));}
++    else{ui.gel(b,19.,lerp(fill,line,0.15),focus);}
++    ui.text(label,b,13.,wt,fg,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
  }
  
- /// The on/off switch of the settings panel.
+-/// The on/off switch of the settings panel.
 -pub(crate) unsafe fn switch(ui: &Ui, b: Box4, on: bool, dim: bool) {
 -    let track = if on { ACCENT } else { rgb(72, 72, 74) };
-+pub(crate) unsafe fn switch(ui: &Ui, b: Box4, on: bool, dim: bool, i:usize) {
-+    let q=motion::switch_pos(i,on);
-+    let track=lerp(rgb(78,77,99),cursor::accent(),q);
-     let track = if dim { lerp(track, PANEL, 0.5) } else { track };
-     let h = b[3] - b[1];
+-    let track = if dim { lerp(track, PANEL, 0.5) } else { track };
+-    let h = b[3] - b[1];
 -    ui.round(b, h / 2.0, track, track);
 -    let k = h - 4.0;
 -    let x = if on { b[2] - 2.0 - k } else { b[0] + 2.0 };
 -    ui.round([x, b[1] + 2.0, x + k, b[3] - 2.0], k / 2.0, rgb(255, 255, 255), rgb(255, 255, 255));
-+    ui.gel(b,10.,track,0.);
-+    let k=h-4.+3.5*(4.*q*(1.-q));
-+    let x=b[0]+2.+(b[2]-b[0]-4.-k)*q;
-+    ui.shape([x-0.5,b[1]+2.5,x+k+0.5,b[3]-0.5],9.,argb(BG,60));
-+    ui.wash([x,b[1]+2.,x+k,b[3]-2.],8.,argb(rgb(255,255,255),255),argb(rgb(244,244,252),255));
++/// Match Smooth's 42 by 24 switches, including the moving contrast thumb.
++pub(crate) unsafe fn switch(ui:&Ui,b:Box4,on:bool,dim:bool,i:usize){
++    let q=motion::switch_pos(i,on);
++    let accent=cursor::accent();
++    let alpha=if dim{100}else{255};
++    ui.shape(b,12.,argb(TEXT,31));
++    ui.shape(b,12.,argb(accent,(q*alpha as f32)as u8));
++    let x=b[0]+3.5+18.*q;
++    ui.shape([x,b[1]+3.5,x+17.,b[3]-3.5],8.5,argb(lerp(TEXT,motion::contrast(accent),q),alpha));
  }
  
  /// The colour of a component's picture.
-@@ -143,14 +156,14 @@
+@@ -143,14 +152,14 @@
      match name {
          "rust-search" => rgb(10, 132, 255),
          "rtaskmgr-win32" => rgb(48, 209, 88),
@@ -2095,57 +2151,25 @@ diff --git a/src/ui/glass.rs b/src/ui/glass.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/ui/glass.rs
-@@ -0,0 +1,107 @@
-+//! Frosted glass over a generated accent-colour backdrop. Never reads the user's desktop.
+@@ -0,0 +1,45 @@
++//! Translucent Smooth controls over an opaque base. No desktop capture.
 +use super::*;
 +use std::cell::RefCell;
-+const W:usize=980;
-+const H:usize=664;
-+type Pixel=[f32;3];
++const W:usize=WIN_W as usize;
++const H:usize=WIN_H as usize;
 +struct Backdrop { tint:u32, panels:bool, pixels:Vec<u32> }
 +thread_local!{ static CACHE:RefCell<Vec<Backdrop>>=const{RefCell::new(Vec::new())}; }
-+fn bell(x:f32)->f32{let q=1.+x*x;1./(q*q)}
-+fn generate(tint:u32,panels:bool)->Backdrop {
-+    let accent=[(tint&255)as f32,((tint>>8)&255)as f32,((tint>>16)&255)as f32];
-+    let tone:Pixel=std::array::from_fn(|k|accent[k]*0.76+[52.,78.,136.][k]*0.24);
-+    let mut pixels=vec![0;W*H];
-+    for x in 0..W{
-+        let u=x as f32+0.5;
-+        let main=352.+156.*(u*0.0059-1.55).sin()-u*0.22;
-+        let curve=485.+127.*(u*0.006-3.35).sin()+u*0.04;
-+        let warm=bell((u-130.)/390.);
-+        let cold=bell((u-894.)/370.);
-+        let rim=bell((u-110.)/110.)+bell((u-593.)/148.)+bell((u-920.)/103.);
-+        let planes:&[(f32,f32)]=if panels{&[(25.,339.),(363.,955.)]}else{&[(25.,349.),(363.,654.),(664.,955.)]};
-+        let &(l,r)=planes.iter().min_by_key(|&&(a,b)|((a-u).max(u-b)*100.) as i32).unwrap();
-+        let dx=(l+27.-u).max(u-r+27.);
-+        for y in 0..H{
-+            let v=y as f32+0.5;
-+            let dy=(111.-v).max(v-554.);
-+            let d=dx.max(dy).min(0.)+((dx.max(0.)*dx.max(0.))+(dy.max(0.)*dy.max(0.))).sqrt()-27.;
-+            let inside=(0.5-d).clamp(0.,1.);
-+            let bend=bell((d+1.)/3.)*14.;
-+            let offset=(v-main)+bend;
-+            let fold=(v-curve)-bend;
-+            let diffuse=0.095+0.30*warm*bell((v-80.)/325.)+0.17*cold*bell((v-455.)/270.);
-+            let veil=diffuse+0.31*bell(offset/95.)+0.17*bell(fold/72.);
-+            let ridge=(0.165*bell(offset/17.)+0.115*bell((offset+3.)/4.5)+0.27*bell(fold/24.))*(1.-inside);
-+            let light=(veil+ridge)*(1.-0.67*inside);
-+            let shadow=(1.-inside)*bell((d-2.)/15.)*0.34;
-+            let edge=bell((d+0.5)/0.88)*(0.115+rim*0.18+0.19*bell((v-90.)/49.)+0.10*bell((v-551.)/42.));
-+            let shine=inside*(0.074*bell((v-84.)/50.)+0.034*bell((d+1.)/5.));
-+            let mut noise=(x as u32).wrapping_mul(0x27d4eb2d)^(y as u32).wrapping_mul(0x165667b1);
-+            noise=(noise^(noise>>15)).wrapping_mul(0x85ebca6b);
-+            let grain=((noise>>24)as f32/255.-0.5)*2.1;
-+            let mut pixel=0;
-+            let blue=bell(fold/110.)*(1.-0.52*inside);
-+            for k in 0..3{
-+                let base=[10.,12.,22.][k]+[4.,6.,7.][k]*inside;
-+                let cool=[-7.,13.,29.][k]*blue;
-+                let c=(base+light*tone[k]+cool)*(1.-shadow)+[230.,235.,255.][k]*(edge+shine)+grain;
-+                pixel=(pixel<<8)|c.clamp(0.,255.) as u32;
-+            }
-+            pixels[y*W+x]=pixel;
++fn generate(tint:u32,panels:bool)->Backdrop{
++    // Low contrast base under translucent controls. No desktop capture during setup.
++    let mut pixels=Vec::with_capacity(W*H);
++    for y in 0..H{
++        let v=y as f32/H as f32;
++        let left=lerp(rgb(32,37,55),rgb(24,26,39),v);
++        let right=lerp(rgb(51,39,53),rgb(37,28,42),v);
++        for x in 0..W{
++            let u=x as f32/W as f32;
++            let c=lerp(lerp(left,right,u*u*(3.-2.*u)),tint,0.012);
++            pixels.push((c&255)<<16|(c&0xff00)|(c>>16)&255);
 +        }
 +    }
 +    Backdrop{tint,panels,pixels}
@@ -2170,38 +2194,8 @@ new file mode 100644
 +    });
 +}
 +impl Ui {
-+    pub unsafe fn wash(&self,b:Box4,rad:f32,top:u32,bottom:u32) {
-+        use windows_sys::Win32::Graphics::GdiPlus::LinearGradientModeVertical;
-+        let s=self.s;
-+        let mut path=null_mut();
-+        let r=RectF{X:b[0]*s,Y:b[1]*s,Width:(b[2]-b[0])*s,Height:(b[3]-b[1])*s};
-+        let (x,y,w,h)=(r.X,r.Y,r.Width,r.Height);
-+        if w<=0. || h<=0. {return;}
-+        let d=(2.*rad*s).min(w).min(h).max(0.01);
-+        GdipCreatePath(FillModeAlternate,&mut path);
-+        for (l,t,a) in [(x,y,180.),(x+w-d,y,270.),(x+w-d,y+h-d,0.),(x,y+h-d,90.)] {
-+            GdipAddPathArc(path,l,t,d,d,a,90.);
-+        }
-+        GdipClosePathFigure(path);
-+        let mut brush=null_mut();
-+        if GdipCreateLineBrushFromRect(&r,top,bottom,LinearGradientModeVertical,WrapModeTileFlipXY,&mut brush)==0{
-+            GdipFillPath(self.g,brush.cast(),path); GdipDeleteBrush(brush.cast());
-+        }
-+        GdipDeletePath(path);
-+    }
-+    pub unsafe fn frost(&self,b:Box4,r:f32,color:u32,opacity:u8){
-+        let white=rgb(255,255,255);
-+        self.wash(b,r,argb(white,40),argb(white,8));
-+        let i=0.9/self.s;
-+        self.wash([b[0]+i,b[1]+i,b[2]-i,b[3]-i],r-i,argb(color,opacity),argb(lerp(color,rgb(5,8,18),0.25),opacity));
-+    }
-+    pub unsafe fn gel(&self,b:Box4,r:f32,color:u32,hover:f32){
-+        let white=rgb(255,255,255);
-+        let c=lerp(color,white,hover*0.075);
-+        let i=1./self.s;
-+        self.wash(b,r,argb(lerp(c,white,0.58),255),argb(lerp(c,BG,0.22),255));
-+        self.wash([b[0]+i,b[1]+i,b[2]-i,b[3]-i],r-i,argb(lerp(c,white,0.13),255),argb(c,255));
-+    }
++    pub unsafe fn frost(&self,b:Box4,r:f32,c:u32,alpha:u8){self.shape(b,r,argb(c,alpha));}
++    pub unsafe fn gel(&self,b:Box4,r:f32,c:u32,hover:f32){self.shape(b,r,argb(lerp(c,TEXT,hover*0.12),255));}
 +}
 diff --git a/src/ui/input.rs b/src/ui/input.rs
 --- a/src/ui/input.rs
@@ -2417,7 +2411,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
 +        WM_NCHITTEST=>{
 +            let mut pt=POINT{x:(lp&65535) as i16 as i32,y:((lp>>16)&65535) as i16 as i32};
 +            ScreenToClient(hwnd,&mut pt);
-+            if (pt.y as f32)<80.*scale() && (pt.x as f32)<857.*scale() && !(pt.x as f32>=316.*scale() && pt.x as f32<=664.*scale()){return HTCAPTION as isize;}
++            if (pt.y as f32)<78.*scale() && (pt.x as f32)<857.*scale() && !(pt.x as f32>=316.*scale() && pt.x as f32<=664.*scale()){return HTCAPTION as isize;}
 +            return HTCLIENT as isize;
 +        }
 +        WM_NCLBUTTONDBLCLK=>return 0,
@@ -2540,7 +2534,7 @@ diff --git a/src/ui/lang.rs b/src/ui/lang.rs
 -    SetLayeredWindowAttributes(list, 0, 0, LWA_ALPHA);
 -    LANG_ANIM.set(Some((std::time::Instant::now(), pt.x, pt.y)));
 -    SetTimer(list, 1, 10, None);
-+    let corner=(27.*s).round() as i32;
++    let corner=(50.*s).round() as i32;
 +    let region=CreateRoundRectRgn(0,0,w+1,h+1,corner,corner);
 +    if !region.is_null() && SetWindowRgn(list,region,1)==0{DeleteObject(region);}
 +    if motion::enabled(){
@@ -2589,11 +2583,11 @@ diff --git a/src/ui/layout.rs b/src/ui/layout.rs
 -    Some([l, t, l + w, t + h])
 +    let index=["rust-explorer","smooth","rust-explorer-app","cute-borders","rust-search","rust-settings",
 +        "rtaskmgr-win32","rust-shortcuts","wintools","photoview","wiztree","rs-wallpaper"].iter().position(|n|*n==name);
-+    if name=="wisp"{return Some([39.,324.,335.,382.]);}
++    if name=="wisp"{return Some([24.,329.,341.,391.]);}
 +    let index=index?;
-+    let x=373.0+301.0*(index/6) as f32;
-+    let y=143.0+71.0*(index%6) as f32;
-+    Some([x,y,x+271.,y+68.])
++    let x=357.0+304.0*(index/6) as f32;
++    let y=132.0+76.0*(index%6) as f32;
++    Some([x,y,x+295.,y+68.])
  }
 -
  #[cfg(test)]
@@ -2761,14 +2755,14 @@ new file mode 100644
 +    if PAGE.get()==0{preview::tabs(u,hover);}
 +    if !preview::ACTIVE.get() && !PALETTE.get(){
 +    u.text(label,[669.,21.,791.,63.],13.5,500,preview::GRAY,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
-+    u.shape([801.,24.,850.,60.],18.,argb(cursor::accent(),38));
-+    u.text(&n.to_string(),[801.,24.,850.,60.],16.,600,TEXT,mid);
++    u.shape([801.,24.,850.,60.],18.,argb(cursor::accent(),45));
++    u.text(&n.to_string(),[801.,24.,850.,60.],14.,600,TEXT,mid);
 +    }
 +    for (id,x) in [(MIN,868.),(CLOSE,917.)]{
 +        let hot=hover==Some(id);
-+        u.shape([x,22.,x+40.,62.],20.,argb(if hot&&id==CLOSE{rgb(236,119,161)}else{white},(17.+63.*warmth(id)) as u8));
-+        if id==MIN{u.shape([x+13.,41.,x+27.,43.],1.,argb(white,240));}
-+        else{for k in [-1.,1.]{u.polyline(&[(x+14.,42.-6.*k),(x+26.,42.+6.*k)],1.7,argb(white,245));}}
++        u.shape([x,22.,x+40.,62.],20.,argb(if hot&&id==CLOSE{rgb(236,119,161)}else{white},(53.*warmth(id)) as u8));
++        if id==MIN{u.shape([x+14.,41.4,x+26.,42.6],1.,argb(white,240));}
++        else{for k in [-1.,1.]{u.polyline(&[(x+14.,42.-6.*k),(x+26.,42.+6.*k)],1.25,argb(white,230));}}
 +    }
 +}
 +pub const THEME:usize=28;
@@ -2948,12 +2942,11 @@ diff --git a/src/ui/paint.rs b/src/ui/paint.rs
      EndPaint(hwnd, &ps);
  }
  
-@@ -91,23 +146,21 @@
+@@ -91,45 +146,44 @@
  pub(crate) unsafe fn footer(ui: &Ui, s: &State, hover: Option<usize>) {
      let hot = |id: usize| hover == Some(id);
      let icons = winrust_common::style::icon_face();
 -    ui.shape([0.0, DESK_H, WIN_W, WIN_H + 1.0], 0.0, argb(HEAD, 255));
-+    ui.wash([0.,DESK_H,WIN_W,WIN_H+1.],0.,argb(rgb(12,15,24),68),argb(rgb(8,10,16),149));
      let link = |id: usize| if hot(id) { TEXT } else { LIT };
      let left = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
  
@@ -2962,23 +2955,25 @@ diff --git a/src/ui/paint.rs b/src/ui/paint.rs
 -        ui.text(&tf!("Новая версия {} ›", "New version {} ›", ja: "新しいバージョン {} ›", pt: "Nova versão {} ›", zh: "新版本 {} ›", es: "Nueva versión {} ›", de: "Neue Version {} ›", fr: "Nouvelle version {} ›", tr: "Yeni sürüm {} kapıda ›", tw: "新版本 {} ›", uk: "Нова версія {} ›", v), update_box(), 12.0, 600, link(ID_UPDATE), left);
 -    }
 +
-+    ui.text(t!("Проверить GitHub","Check GitHub"), update_box(), 13.0, 560, link(ID_UPDATE), left);
++    if s.page!=2{ui.text(t!("Проверить GitHub","Check GitHub"), update_box(), 12.5, 400, link(ID_UPDATE), left);}
      match s.page {
          0 if s.upd => {}
          0 if rows().any(|i| INSTALLED[i].load(Relaxed)) => {
 -            ui.text(t!("Удалить WinRust", "Remove WinRust", ja: "WinRust を削除", pt: "Remover a WinRust", zh: "移除 WinRust", es: "Quitar WinRust", de: "WinRust entfernen", fr: "Désinstaller WinRust", tr: "WinRust'u kaldır", tw: "移除 WinRust", ko: "WinRust 제거", uk: "Видалити WinRust"), rollback_box(), 13.0, 400, if hot(ID_ROLLBACK) { TEXT } else { rgb(255, 138, 128) }, left);
 -            if winrust_common::shortcuts::tool_exe().is_some() {
+-                ui.text(t!("Горячие клавиши…", "Shortcuts…", ja: "ショートカット…", pt: "Atalhos…", zh: "快捷键设置…", es: "Accesos directos.", tw: "快速鍵…", uk: "Гарячі клавіші…"), shortcuts_box(), 13.0, 600, link(ID_SHORTCUTS), left);
 +            ui.text(t!("Удалить сборку", "Uninstall", ja: "WinRust を削除", pt: "Remover a WinRust", zh: "移除 WinRust", es: "Quitar WinRust", de: "WinRust entfernen", fr: "Désinstaller WinRust", tr: "WinRust'u kaldır", tw: "移除 WinRust", ko: "WinRust 제거", uk: "Видалити WinRust"), rollback_box(), 13.0, 400, if hot(ID_ROLLBACK) { TEXT } else { rgb(255, 138, 128) }, left);
 +            if installed("rust-shortcuts") {
-                 ui.text(t!("Горячие клавиши…", "Shortcuts…", ja: "ショートカット…", pt: "Atalhos…", zh: "快捷键设置…", es: "Accesos directos.", tw: "快速鍵…", uk: "Гарячі клавіші…"), shortcuts_box(), 13.0, 600, link(ID_SHORTCUTS), left);
++                ui.text(t!("Горячие клавиши…", "Shortcuts…", ja: "ショートカット…", pt: "Atalhos…", zh: "快捷键设置…", es: "Accesos directos.", tw: "快速鍵…", uk: "Гарячі клавіші…"), shortcuts_box(), 12.5, 400, link(ID_SHORTCUTS), left);
              }
          }
 -        0 => ui.text(t!("Попробовать 15 минут без установки", "Try for 15 minutes without installing", ja: "インストールせずに 15 分間試す", pt: "Testar por 15 minutos sem instalar", zh: "免安装试用 15 分钟", es: "Probar 15 minutos sin instalar", de: "15 Minuten ohne Installation testen", fr: "Essayer pendant 15 minutes sans installer", tr: "Yüklemeden 15 dakika dene", tw: "免安裝試用 15 分鐘", ko: "설치 없이 15분 동안 사용해 보기", uk: "Спробувати 15 хвилин без встановлення"), wide_link_box(), 13.0, 600, link(ID_TRY), left),
-+        0 => ui.text(t!("Сохранить исходники…", "Save source code…"), wide_link_box(), 13.0, 600, link(ID_TRY), left),
-         3 if show_default_link() => ui.text(t!("Сделать Блокнот WinRust программой по умолчанию…", "Make WinRust Notepad the default app…", ja: "WinRust メモ帳を既定のアプリにする…", pt: "Definir o Bloco de Notas WinRust como padrão…", zh: "将 WinRust 记事本设为默认应用…", es: "Hacer de WinRust Bloc de notas la app predeterminada…", de: "WinRust Editor als Standard-App festlegen…", fr: "Faire de WinRust Bloc-notes l’app par défaut…", tr: "WinRust Not Defteri'ni varsayılan uygulama yap…", tw: "將 WinRust 記事本設為預設應用程式…", uk: "Зробити Блокнот WinRust програмою за замовчуванням…"), wide_link_box(), 13.0, 600, link(ID_DEFAULT_APPS), left),
+-        3 if show_default_link() => ui.text(t!("Сделать Блокнот WinRust программой по умолчанию…", "Make WinRust Notepad the default app…", ja: "WinRust メモ帳を既定のアプリにする…", pt: "Definir o Bloco de Notas WinRust como padrão…", zh: "将 WinRust 记事本设为默认应用…", es: "Hacer de WinRust Bloc de notas la app predeterminada…", de: "WinRust Editor als Standard-App festlegen…", fr: "Faire de WinRust Bloc-notes l’app par défaut…", tr: "WinRust Not Defteri'ni varsayılan uygulama yap…", tw: "將 WinRust 記事本設為預設應用程式…", uk: "Зробити Блокнот WinRust програмою за замовчуванням…"), wide_link_box(), 13.0, 600, link(ID_DEFAULT_APPS), left),
++        0 => ui.text(t!("Сохранить исходники", "Save source code"), wide_link_box(), 12.5, 400, link(ID_TRY), left),
++        3 if show_default_link() => ui.text(t!("Сделать Блокнот WinRust программой по умолчанию…", "Make WinRust Notepad the default app…", ja: "WinRust メモ帳を既定のアプリにする…", pt: "Definir o Bloco de Notas WinRust como padrão…", zh: "将 WinRust 记事本设为默认应用…", es: "Hacer de WinRust Bloc de notas la app predeterminada…", de: "WinRust Editor als Standard-App festlegen…", fr: "Faire de WinRust Bloc-notes l’app par défaut…", tr: "WinRust Not Defteri'ni varsayılan uygulama yap…", tw: "將 WinRust 記事本設為預設應用程式…", uk: "Зробити Блокнот WinRust програмою за замовчуванням…"), wide_link_box(), 12.5, 400, link(ID_DEFAULT_APPS), left),
          _ => {}
      }
-@@ -115,21 +168,23 @@
+ 
      if s.page == 2 {
          // the bar along the footer's top edge: how many steps are behind, or a sweep when there are none to count
          let (a, b) = match s.steps.iter().position(|&(i, _)| i == s.job) {
@@ -2986,16 +2981,17 @@ diff --git a/src/ui/paint.rs b/src/ui/paint.rs
 +            Some(q) if !REMOVING_ALL.get() => (0.0, motion::progress((q as f32 + 0.5) / s.steps.len() as f32)),
              _ => ((-0.3 + 1.3 * clock(1400)).max(0.0), (1.3 * clock(1400)).min(1.0)),
          };
-         ui.shape([0.0, DESK_H, WIN_W, DESK_H + 5.0], 0.0, argb(rgb(52, 66, 82), 255));
+-        ui.shape([0.0, DESK_H, WIN_W, DESK_H + 5.0], 0.0, argb(rgb(52, 66, 82), 255));
 -        ui.shape([WIN_W * a, DESK_H, WIN_W * b, DESK_H + 5.0], 0.0, argb(ACCENT, 255));
-+        ui.shape([WIN_W * a, DESK_H, WIN_W * b, DESK_H + 5.0], 0.0, argb(cursor::accent(), 255));
++        ui.shape([24.,611.,956.,649.],19.,argb(TEXT,31));
++        if b>a{ui.shape([24.+894.*a,611.,62.+894.*b,649.],19.,argb(cursor::accent(),255));}
          return;
      }
 +    motion::reset_progress();
      let lb = lang_box();
      let open = LANG_OPEN.get().is_some();
 -    ui.round(lb, 4.0, if hot(ID_LANG) || open { rgb(38, 54, 72) } else { HEAD }, if open { LIT } else { rgb(82, 98, 116) });
-+    ui.frost(lb,15.,if hot(ID_LANG)||open{rgb(62,65,87)}else{rgb(25,27,42)},153);
++    ui.shape(lb,15.,argb(TEXT,if hot(ID_LANG)||open{36}else{20}));
      ui.text(i18n::lang().name(), [lb[0] + 10.0, lb[1], lb[2] - 26.0, lb[3]], 13.0, 400, TEXT, left);
      ui.text_in(if open { "\u{E70D}" } else { "\u{E70E}" }, [lb[2] - 22.0, lb[1], lb[2] - 8.0, lb[3]], 9.0, 400, DIM, DT_RIGHT | DT_SINGLELINE | DT_VCENTER, icons); // the list opens upwards
      if let Some((id, label)) = secondary() {
@@ -3019,7 +3015,7 @@ new file mode 100644
 +pub const WISP:usize=44;
 +pub const LIGHT:usize=45;
 +pub const DARK:usize=46;
-+pub const OPEN_WISP:Box4=[47.,387.,327.,423.];
++pub const OPEN_WISP:Box4=[24.,401.,341.,439.];
 +pub const TABS:[(usize,Box4);3]=[(COMPONENTS,[320.,22.,464.,62.]),(WISP,[465.,22.,548.,62.]),(motion::THEME,[549.,22.,660.,62.])];
 +thread_local! {
 +    pub static ACTIVE:Cell<bool>=const{Cell::new(false)};
@@ -3106,18 +3102,18 @@ new file mode 100644
 +    })
 +}
 +pub unsafe fn face(u:&Ui,x:f32,y:f32){stamp(u,0,x,y);}
-+pub const GRAY:u32=rgb(194,198,216);
++pub const GRAY:u32=rgb(201,201,213);
 +pub unsafe fn tabs(u:&Ui,hot:Option<usize>){
 +    let active=if ACTIVE.get(){WISP}else if motion::PALETTE.get(){motion::THEME}else{COMPONENTS};
-+    u.frost([316.,18.,664.,66.],24.,rgb(13,16,29),205);
++    u.shape([316.,18.,664.,66.],24.,argb(TEXT,18));
 +    let target=TABS.iter().find(|x|x.0==active).unwrap().1;
 +    let knob=motion::indicator(target);
-+    u.frost(knob,20.,lerp(rgb(24,28,48),cursor::accent(),0.39),211);
++    u.shape(knob,20.,argb(cursor::accent(),255));
 +    for ((id,b),name) in TABS.into_iter().zip([t!("Компоненты","Components"),"Wisp",t!("Цвета","Colours")]){
 +        if hot==Some(id)&&active!=id{
 +            u.shape(b,20.,argb(TEXT,(motion::warmth(id)*24.)as u8));
 +        }
-+        u.text(name,b,14.,if id==active{600}else{400},if id==active{TEXT}else{GRAY},DT_CENTER|DT_SINGLELINE|DT_VCENTER);
++        u.text(name,b,13.,if id==active{600}else{400},if id==active{motion::contrast(cursor::accent())}else{GRAY},DT_CENTER|DT_SINGLELINE|DT_VCENTER);
 +    }
 +}
 +pub unsafe fn select(hwnd:HWND,id:usize){
@@ -3154,7 +3150,7 @@ new file mode 100644
 +    let y=90.+81.*(i/3) as f32;
 +    [x+4.,y+4.,x+w-4.,y+77.]
 +}
-+fn surface()->u32{if PALE.get(){rgb(232,234,241)}else{rgb(40,43,60)}}
++fn surface()->u32{if PALE.get(){rgb(232,234,241)}else{rgb(53,51,65)}}
 +pub unsafe fn frame(hwnd:HWND){
 +    if !ACTIVE.get()||motion::fade().is_some()||IsIconic(hwnd)!=0||IsWindowVisible(hwnd)==0{return;}
 +    // Refresh only the two 32px animated images. No full-window invalidation.
@@ -3182,20 +3178,20 @@ new file mode 100644
 +    let mid=DT_CENTER|DT_VCENTER|DT_SINGLELINE;
 +    let accent=cursor::accent();
 +    let wisp=ACTIVE.get();
-+    u.text(if wisp{"Wisp"}else{t!("Цвет акцента","Accent colour")},[49.,102.,320.,145.],23.,600,TEXT,left);
++    u.text(if wisp{"Wisp"}else{t!("Цвет акцента","Accent colour")},[49.,102.,320.,145.],18.,600,TEXT,left);
 +    if wisp{
 +        u.text(t!("Настройка указателей","Pointer settings"),[49.,141.,320.,171.],14.,400,GRAY,left);
 +        for (i,label) in [t!("Заливка","Fill"),t!("Контур","Outline"),t!("Загрузка","Loading")].into_iter().enumerate(){
 +            let b=motion::swatch(i);
-+            u.text(label,[49.,b[1],195.,b[3]],15.,500,TEXT,left);
++            u.text(label,[49.,b[1],195.,b[3]],13.5,500,TEXT,left);
 +            let c=cursor::color(i+3);
 +            u.gel(b,19.,c,motion::warmth(motion::SWATCH+i));
 +            u.text(t!("Изменить","Edit"),b,13.,600,motion::contrast(c),mid);
 +        }
-+        u.text(t!("Вращение","Rotation"),[49.,358.,195.,401.],15.,500,TEXT,left);
++        u.text(t!("Вращение","Rotation"),[49.,358.,195.,401.],13.5,500,TEXT,left);
 +        button(u,motion::DIR,if cursor::options().reverse{t!("Обратное","Reverse")}else{t!("Прямое","Forward")},1,hot==Some(motion::REVERSE));
 +        u.text(t!("Фон предпросмотра","Preview background"),[49.,457.,315.,496.],14.,400,GRAY,left);
-+        u.frost([45.,504.,319.,553.],24.,rgb(14,16,25),196);
++        u.shape([45.,504.,319.,553.],24.,argb(TEXT,19));
 +        for (id,b,name) in [(DARK,[49.,508.,180.,549.],t!("Тёмный","Dark")),(LIGHT,[182.,508.,315.,549.],t!("Светлый","Light"))]{
 +            if PALE.get()==(id==LIGHT)||hot==Some(id){u.shape(b,20.,argb(accent,if PALE.get()==(id==LIGHT){53}else{21}));}
 +            u.text(name,b,14.,500,TEXT,mid);
@@ -3203,9 +3199,9 @@ new file mode 100644
 +        let labels=[t!("Указатель","Pointer"),t!("Справка","Help"),t!("Фоновая работа","Working"),t!("Загрузка","Busy"),t!("Точность","Precision"),t!("Текст","Text"),t!("Рукописный ввод","Handwriting"),t!("Недоступно","Unavailable"),t!("Высота","Vertical resize"),t!("Ширина","Horizontal resize"),t!("Диагональ влево","Diagonal left"),t!("Диагональ вправо","Diagonal right"),t!("Перемещение","Move"),t!("Выбор","Alternate"),t!("Ссылка","Link"),t!("Место","Location"),t!("Человек","Person")];
 +        for (i,name) in labels.into_iter().enumerate(){
 +            let b=box_for(i);let [x,y,r,d]=b;
-+            u.round(b,16.,surface(),lerp(surface(),TEXT,0.11));
++            u.shape(b,16.,argb(surface(),255));
 +            stamp(u,i,(x+r)*0.5,y+22.);
-+            u.text(name,[x,y+39.,r,d-6.],13.5,450,if PALE.get(){rgb(39,41,51)}else{rgb(214,216,227)},mid);
++            u.text(name,[x,y+39.,r,d-6.],12.,400,if PALE.get(){rgb(39,41,51)}else{rgb(214,216,227)},mid);
 +        }
 +    }else{
 +        u.text(t!("Системный цвет Windows","Windows accent colour"),[49.,148.,320.,178.],14.,400,GRAY,left);
@@ -3219,8 +3215,8 @@ new file mode 100644
 +        }
 +        for (i,name) in [t!("Smooth и WinRust","Smooth and WinRust"),t!("Рамки окон","Window borders"),t!("Установщик","Installer"),t!("Заливка курсора","Pointer fill"),t!("Контур курсора","Pointer outline"),t!("Индикатор загрузки","Loading indicator")].into_iter().enumerate(){
 +            let y=103.+77.*i as f32;let c=cursor::color(i);
-+            if i!=0{u.shape([390.,y-4.,928.,y-3.],0.5,argb(TEXT,19));}
-+            u.text(name,[389.,y,612.,y+70.],15.,460,TEXT,left);
++            u.shape([372.,y+1.,946.,y+69.],16.,argb(TEXT,17));
++            u.text(name,[389.,y,612.,y+70.],13.5,500,TEXT,left);
 +            let b=[615.,y+14.,728.,y+56.];
 +            u.gel(b,21.,c,motion::warmth(motion::TINT+i));
 +            u.text(t!("Изменить","Edit"),b,13.,600,motion::contrast(c),mid);
@@ -3238,10 +3234,10 @@ new file mode 100644
 +
 +pub unsafe fn samples(u:&Ui){
 +    for (i,role) in [0,5,14,12,8,9,10,11,4].into_iter().enumerate(){
-+        let x=47.+96.*(i%3)as f32;
-+        let y=144.+59.*(i/3)as f32;
-+        u.frost([x,y,x+88.,y+52.],15.,rgb(22,25,43),145);
-+        stamp(u,role,x+44.,y+26.);
++        let x=24.+108.*(i%3)as f32;
++        let y=132.+65.*(i/3)as f32;
++        u.shape([x,y,x+101.,y+57.],15.,argb(TEXT,17));
++        stamp(u,role,x+50.5,y+28.5);
 +    }
 +}
 diff --git a/src/ui/state.rs b/src/ui/state.rs
@@ -3329,8 +3325,8 @@ new file mode 100644
 +    unsafe fn run(&mut self,r:&Run,scale:f32)->Result<()> {
 +        let icon=r.face!="Segoe UI";
 +        let family=if icon{r.face.as_str()}else if r.size>=18.{"Segoe UI Variable Display"}else{"Segoe UI Variable Text"};
-+        let sz=(if icon{r.size}else{r.size.max(12.5)})*scale;
-+        let weight=if icon {r.weight} else {match r.weight {400=>430,500=>470,v=>v}};
++        let sz=r.size*scale;
++        let weight=r.weight;
 +        let flags=r.flags;
 +        let key=(family.to_string(),(sz*64.).round() as i32,weight,flags);
 +        if !self.formats.contains_key(&key) {

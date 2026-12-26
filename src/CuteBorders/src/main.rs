@@ -73,17 +73,18 @@ use windows_sys::Win32::UI::Accessibility::*;
 thread_local! {static DIRTY:RefCell<HashSet<HWND>>=RefCell::new(HashSet::new());}
 unsafe extern "system" fn changed(_:HWINEVENTHOOK,ev:u32,h:HWND,obj:i32,child:i32,_:u32,_:u32){
     if h.is_null() || obj!=0 || child!=0 || (ev!=EVENT_SYSTEM_FOREGROUND && GetAncestor(h,GA_ROOT)!=h){return;}
-    if ev==EVENT_SYSTEM_MINIMIZEEND{RESTORED.with_borrow_mut(|v|v.push(h));}
+    
     if ev==EVENT_SYSTEM_MOVESIZESTART || ev==EVENT_SYSTEM_MOVESIZEEND {
         DRAG.with_borrow_mut(|v|v.push((h,ev==EVENT_SYSTEM_MOVESIZESTART)));
     }
-    if ev==EVENT_OBJECT_LOCATIONCHANGE && h!=GetForegroundWindow() && IsZoomed(h)==0{return;}
+    // A background window can be restored before receiving foreground activation.
+    if ev==EVENT_OBJECT_LOCATIONCHANGE && GetWindowLongW(h,GWL_STYLE) as u32 & WS_THICKFRAME==0{return;}
     DIRTY.with_borrow_mut(|v|{v.insert(h);});
 }
 unsafe fn draw(h:HWND,active:HWND,colors:(u32,u32)){
     if h.is_null() || IsWindowVisible(h)==0 || GetWindowLongW(h,GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW!=0 ||
         GetWindowLongW(h,GWL_STYLE) as u32 & WS_CAPTION==0{return;}
-    let col=if h==active{colors.0}else{colors.1};
+    let col=if IsZoomed(h)!=0{DWMWA_COLOR_DEFAULT}else if h==active{colors.0}else{colors.1};
     let mut old=0u32;
     if DwmGetWindowAttribute(h,DWMWA_BORDER_COLOR as u32,(&mut old as *mut u32).cast(),4)<0 || old!=col {
         DwmSetWindowAttribute(h,DWMWA_BORDER_COLOR as u32,(&col as *const u32).cast(),4);
@@ -101,7 +102,7 @@ fn palette(yaml:&str)->Option<(u32,u32)>{
     Some((hex_to_colorref(&s.active_border_color),hex_to_colorref(&s.inactive_border_color)))
 }
 
-thread_local!{static RESTORED:RefCell<Vec<HWND>>=const{RefCell::new(vec![])};}
+
 thread_local!{static DRAG:RefCell<Vec<(HWND,bool)>>=const{RefCell::new(vec![])};}
 fn load(path:&std::path::Path)->(u32,u32){
     let old=std::fs::read_to_string(path).unwrap_or_default();
@@ -153,6 +154,8 @@ fn main(){
         loop {
             let now=Instant::now();
             if now>=check{
+                // Monitor work area changes can be confined to a non-primary screen.
+                if !state.moving() && next.is_none(){next=Some(now);}
                 // During live upgrades the outgoing instance still owns this key for a moment.
                 if !mode_key { mode_key=RegisterHotKey(std::ptr::null_mut(),9,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_SPACE.into())!=0; }
                 if let Ok(mode)=std::fs::read_to_string(root.join("layout.mode")){
@@ -191,7 +194,7 @@ fn main(){
                     if (work.left,work.top,work.right,work.bottom)!=(prev.left,prev.top,prev.right,prev.bottom){prev=work;next=Some(now);}
                 }
                 let mode=if state.master{"Master"}else{"Dwindle"};
-                let status=format!("WinRustSmooth 0.8\n{mode} · 12 DIP\nWallpaper reload {notified}\nWork area {} {} {} {}\nTiled windows {}\nAccent {:06x} / {:08x}\nNative DWM border\nCtrl+Alt+Space {mode_key}\nHotkeys {:?}",prev.left,prev.top,prev.right,prev.bottom,state.count(),colors.0,colors.1,keys);
+                let status=format!("WinRustSmooth 0.8\n{mode} · 12 px\nWallpaper reload {notified}\nWork area {} {} {} {}\nTiled windows {}\nAccent {:06x} / {:08x}\nNative DWM border\nCtrl+Alt+Space {mode_key}\nHotkeys {:?}",prev.left,prev.top,prev.right,prev.bottom,state.count(),colors.0,colors.1,keys);
                 if report!=status{let _=std::fs::write(root.join("layout-status.txt"),&status);report=status;}
                 check=now+Duration::from_secs(2);
             }
@@ -214,12 +217,12 @@ fn main(){
                 if msg.message==WM_HOTKEY{if msg.wParam==9{state.toggle();let _=std::fs::write(root.join("layout.mode"),if state.master{"Master"}else{"Dwindle"});}else{state.key(msg.wParam);}next=Some(Instant::now());}
                 else{TranslateMessage(&msg);DispatchMessageW(&msg);}
             }
-            state.arrive.extend(RESTORED.with(|v|v.take()));
+
             for (h,start) in DRAG.with(|v|v.take()){if start{state.begin(h);}else{state.end();}}
             let current=GetForegroundWindow();
             let mut dirty=DIRTY.with(|v|v.take());
             if current!=active{dirty.insert(active);dirty.insert(current);active=current;}
-            if !dirty.is_empty()&&next.is_none(){next=Some(Instant::now()+Duration::from_millis(45));}
+            if !dirty.is_empty()&&next.is_none(){next=Some(Instant::now()+Duration::from_millis(24));}
             for h in dirty{draw(h,active,colors);}
         }
         for h in hooks{UnhookWinEvent(h);}

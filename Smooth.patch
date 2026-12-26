@@ -106,7 +106,7 @@ diff --git a/crates/platform/src/fusion.rs b/crates/platform/src/fusion.rs
 new file mode 100644
 --- /dev/null
 +++ b/crates/platform/src/fusion.rs
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,177 @@
 +//! Only WinRust handles file lookup, directory navigation and the system shortcuts below.
 +use crate::files::Hit;
 +use std::{path::Path,process::Command,sync::OnceLock};
@@ -159,15 +159,12 @@ new file mode 100644
 +    if top{r.top+=height;}else{r.bottom-=height;}
 +    Some(r)
 +}
-+fn pad(mut r:RECT,px:i32)->RECT{
-+    let gap=px.clamp(0,((r.right-r.left).min(r.bottom-r.top)/5).max(0));
-+    r.left+=gap; r.top+=gap; r.right-=gap; r.bottom-=gap; r
-+}
 +#[cfg(test)] #[test] fn check_margins(){
-+    let left=pad(area(-1920,0,1920,1080,false,60).unwrap(),12);
-+    assert_eq!((left.left,left.top,left.right,left.bottom),(-1908,12,-12,1008));
-+    let hi=pad(area(0,0,2560,1440,true,96).unwrap(),18);
-+    assert_eq!((hi.left,hi.top,hi.right,hi.bottom),(18,114,2542,1422));
++    // Maximised windows get the whole work area. The tiler pads restored windows only.
++    let left=area(-1920,0,1920,1080,false,54).unwrap();
++    assert_eq!((left.left,left.top,left.right,left.bottom),(-1920,0,0,1026));
++    let hi=area(0,0,2560,1440,true,81).unwrap();
++    assert_eq!((hi.left,hi.top,hi.right,hi.bottom),(0,81,2560,1440));
 +}
 +pub fn clear_area(){
 +    if !active() || !crate::taskbar::explorer_bars().is_empty(){return;}
@@ -177,8 +174,7 @@ new file mode 100644
 +    }
 +}
 +pub fn reserve(m:&crate::util::Monitor,top:bool,height:i32){
-+    let Some(r)=area(m.x,m.y,m.w,m.h,top,height) else{return;};
-+    let mut r=pad(r,(12.0*m.scale).round() as i32);
++    let Some(mut r)=area(m.x,m.y,m.w,m.h,top,height) else{return;};
 +    let mut info=MONITORINFO{cbSize:std::mem::size_of::<MONITORINFO>() as _,..Default::default()};
 +    unsafe {
 +        if GetMonitorInfoW(HMONITOR(m.id as _),&mut info).as_bool() && info.rcWork!=r {
@@ -276,6 +272,16 @@ new file mode 100644
 +        assert_eq!(change(a,1,None).unwrap()[0],8);
 +        assert_eq!(change(a,6,None).unwrap(),[10,1,0x332211,3,4,5,6,0]);
 +        assert!(parse_channels("8 broken 2 3 4 5 6 0").is_none());
++    }
++}
++
++/// Publish resolved Smooth colours in COLORREF order for WinRust's shared style.
++pub fn publish_palette(dark:bool,colors:[u32;7]){
++    if !active(){return;}
++    let Ok(path)=prefs("smooth.palette") else{return;};
++    let value=format!("{} {}",u8::from(dark),colors.map(|v|v.to_string()).join(" "));
++    if std::fs::read_to_string(&path).ok().as_deref()!=Some(&value){
++        let _=save("smooth.palette",&value);
 +    }
 +}
 diff --git a/crates/platform/src/keys.rs b/crates/platform/src/keys.rs
@@ -451,6 +457,30 @@ diff --git a/crates/platform/src/util.rs b/crates/platform/src/util.rs
  }
  
  /// Ask Windows for the right to bring a window forward. It is granted to whoever sent the last input.
+diff --git a/crates/platform/src/wins.rs b/crates/platform/src/wins.rs
+--- a/crates/platform/src/wins.rs
++++ b/crates/platform/src/wins.rs
+@@ -177,7 +177,8 @@
+         let w = hwnd(h);
+         // Windows refuses this for programs that run as administrator, but lets us switch to them,
+         // which brings them back as well.
+-        if IsIconic(w).as_bool() && !ShowWindowAsync(w, SW_RESTORE).as_bool() {
++        if IsIconic(w).as_bool() && PostMessageW(Some(w), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0)).is_err()
++            && !ShowWindowAsync(w, SW_RESTORE).as_bool() {
+             crate::util::earn_foreground();
+             SwitchToThisWindow(w, true);
+         }
+@@ -294,8 +295,8 @@
+ pub fn minimize(h: isize) {
+     unsafe {
+         // A program that runs as administrator does not take this from us, but it does take the command of its own menu.
+-        if !ShowWindowAsync(hwnd(h), SW_MINIMIZE).as_bool() {
+-            let _ = PostMessageW(Some(hwnd(h)), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
++        if PostMessageW(Some(hwnd(h)), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0)).is_err() {
++            let _ = ShowWindowAsync(hwnd(h), SW_MINIMIZE);
+         }
+     }
+ }
 diff --git a/crates/shell/src/acts.rs b/crates/shell/src/acts.rs
 --- a/crates/shell/src/acts.rs
 +++ b/crates/shell/src/acts.rs
@@ -583,7 +613,23 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          let accent = accent.unwrap_or(self.st.accent);
          self.motion = Motion {
              style: if cfg.look.style == MotionStyle::Calm { Style::Calm } else { Style::Springy },
-@@ -1199,7 +1220,7 @@
+@@ -1096,6 +1117,15 @@
+             reduced: !sys.animations,
+         };
+         self.st.pal = Palette::new(dark, accent, cfg.look.tint);
++        if smooth_platform::fusion::active(){
++            let p=&self.st.pal;
++            let base=p.solid;
++            let over=|c:Color|base.mix(c,c.a);
++            let selected=over(p.card).mix(p.accent,0.17);
++            let colors=[base,over(p.line),over(p.card),selected,p.accent,p.text,over(p.dim)];
++            let byte=|v:f32|(v*255.).round()as u32;
++            smooth_platform::fusion::publish_palette(dark,colors.map(|c|byte(c.r)|(byte(c.g)<<8)|(byte(c.b)<<16)));
++        }
+     }
+     /// Without transparency in Windows there is nothing to blur.
+     fn solid(&self) -> bool {
+@@ -1199,7 +1229,7 @@
              keys::stop();
          }
          if on && g.replace_taskbar {
@@ -592,7 +638,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
              self.after(Tick::Cover, 500);
              // Better before there is a tray host of ours in between, but not at any price.
              taskbar::finish(Duration::from_millis(300));
-@@ -1215,7 +1236,7 @@
+@@ -1215,7 +1245,7 @@
      fn reserve(&mut self) {
          let c = &self.st.cfg;
          wins::FOLLOW.store(c.bar.hide == Hide::Covered, Relaxed);
@@ -601,7 +647,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          for s in &mut self.screens {
              s.reserve(&self.st, on);
          }
-@@ -1554,7 +1575,7 @@
+@@ -1554,7 +1584,7 @@
                          self.after(Tick::Rescan, 0);
                      }
                      Quick::Main => {
@@ -610,7 +656,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                      }
                      _ => {}
                  }
-@@ -1570,7 +1591,10 @@
+@@ -1570,7 +1600,10 @@
                  self.st.top.clear();
                  self.later(Tick::Stats, 0);
              }
@@ -622,7 +668,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                  let c = &self.st.cfg;
                  for (f, t) in [(Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github)] {
                      self.st.drafts.insert(f, TextBox::new(t));
-@@ -2029,7 +2053,8 @@
+@@ -2029,7 +2062,8 @@
          tray::stop();
          self.screens.clear();
          if !self.run.trial {
@@ -684,6 +730,18 @@ diff --git a/crates/shell/src/jobs.rs b/crates/shell/src/jobs.rs
      });
  }
  
+diff --git a/crates/shell/src/layout.rs b/crates/shell/src/layout.rs
+--- a/crates/shell/src/layout.rs
++++ b/crates/shell/src/layout.rs
+@@ -11,7 +11,7 @@
+ pub const GAP: f32 = 8.0;
+ pub const MARGIN: f32 = 8.0;
+ /// The strip kept free for the bar.
+-pub const STRIP: f32 = bar::PILL_H + MARGIN * 2.0 - 4.0;
++pub const STRIP: f32 = bar::PILL_H + MARGIN;
+ 
+ /// Places in units of the interface, on a screen of `w`×`h` such units. Fills in `ctx.apps`.
+ /// `grown`: an island that has turned into a panel of that size; the others make room for it.
 diff --git a/crates/shell/src/main.rs b/crates/shell/src/main.rs
 --- a/crates/shell/src/main.rs
 +++ b/crates/shell/src/main.rs
@@ -705,6 +763,18 @@ diff --git a/crates/shell/src/main.rs b/crates/shell/src/main.rs
      }
      let before = std::panic::take_hook();
      std::panic::set_hook(Box::new(move |p| {
+diff --git a/crates/shell/src/overlay.rs b/crates/shell/src/overlay.rs
+--- a/crates/shell/src/overlay.rs
++++ b/crates/shell/src/overlay.rs
+@@ -281,7 +281,7 @@
+     }
+     /// The part of the monitor the bar needs, down to the edge: `left, top, right, bottom`.
+     pub fn area(&self, st: &State) -> (i32, i32, i32, i32) {
+-        let (m, h) = (&self.m, ((layout::STRIP + 4.0 - layout::MARGIN) * self.scale).round() as i32);
++        let (m, h) = (&self.m, (layout::STRIP * self.scale).round() as i32);
+         match st.cfg.bar.edge {
+             Edge::Bottom => (m.x, m.y + m.h - h, m.x + m.w, m.y + m.h),
+             Edge::Top => (m.x, m.y, m.x + m.w, m.y + h),
 diff --git a/crates/shell/src/render.rs b/crates/shell/src/render.rs
 --- a/crates/shell/src/render.rs
 +++ b/crates/shell/src/render.rs
@@ -877,6 +947,15 @@ diff --git a/crates/shell/src/update.rs b/crates/shell/src/update.rs
 diff --git a/crates/shell/src/views/bar.rs b/crates/shell/src/views/bar.rs
 --- a/crates/shell/src/views/bar.rs
 +++ b/crates/shell/src/views/bar.rs
+@@ -11,7 +11,7 @@
+ use smooth_core::i18n::{plural, tr, weekday_short};
+ use smooth_core::{rect, Rect};
+ 
+-pub const H: f32 = 40.0;
++pub const H: f32 = PILL_H;
+ pub const PILL_H: f32 = 46.0;
+ pub const SLOT: f32 = 42.0;
+ /// The sprite of the mark, among those of the apps.
 @@ -263,13 +263,14 @@
          Island::Apps => return apps(f, st, ctx),
          Island::Tray => return tray(f, st, ctx),
