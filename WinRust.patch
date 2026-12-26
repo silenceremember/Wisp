@@ -1,0 +1,2227 @@
+diff --git a/app.manifest b/app.manifest
+--- a/app.manifest
++++ b/app.manifest
+@@ -2,8 +2,8 @@
+ <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+     <security><requestedPrivileges>
+-      <!-- installing services and disabling WSearch needs admin -->
+-      <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
++      <!-- Current user installation, no system service changes -->
++      <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+     </requestedPrivileges></security>
+   </trustInfo>
+   <application xmlns="urn:schemas-microsoft-com:asm.v3">
+diff --git a/plugins/rs-shell/src/bridge.rs b/plugins/rs-shell/src/bridge.rs
+new file mode 100644
+--- /dev/null
++++ b/plugins/rs-shell/src/bridge.rs
+@@ -0,0 +1,167 @@
++//! WinRust desktop and Smooth taskbar, at sign-in without Explorer.
++use crate::{bridge_guard as guard, shell::dir, quiet, NO_WINDOW};
++use std::{env, os::windows::process::CommandExt, process::Child, thread::sleep, time::{Duration,Instant}};
++
++use winrust_common::{proc,search,settings};
++
++pub(crate) const REQUIRED: &[&str] = &["cute-borders.exe","smooth.exe","rust-explorer.exe","rust-settings.exe","rs-launcher.exe","rs.exe","rtaskmgr-win32.exe"];
++
++pub fn entry() -> i32 {
++    let args = env::args().skip(1).collect::<Vec<_>>();
++    let action = args.first().map(String::as_str);
++    let result = match action {
++        Some("--doctor") => check_files(),
++        Some("--check-login") => preflight(),
++        Some("--index-ready") => check_index(),
++        Some("--stop") => guard::stop(),
++        Some("--login") => session(),
++        _ => Err("Use --login, --stop or --doctor".into()),
++    };
++    match result { Ok(()) => {println!("OK"); 0}, Err(e) => {eprintln!("WinRustSmooth: {e}"); 1} }
++}
++
++fn desktop_policy(native:bool,other:bool)->Result<(),String>{
++    if native {return Err("Explorer is already running as shell. Sign out and back in.".into());}
++    if other {return Err("Another bar, WinRust desktop or launcher is already running.".into());}
++    Ok(())
++}
++fn check_files()->Result<(),String>{
++    for file in REQUIRED {
++        if !dir().join(file).is_file() { return Err(format!("Missing {file}")); }
++    }
++    Ok(())
++}
++fn preflight()->Result<(),String>{
++    check_files()?;
++    if proc::elevated() {return Err("Run as the desktop user, without administrator privileges.".into());}
++    desktop_policy(settings::explorer_shell(),guard::exists("topbar",None) || guard::exists("SmoothShellHost",None) ||
++        guard::exists("Progman",Some("rs-desktop")) || guard::exists("rs_launcher",None))
++}
++pub(crate) fn check_index()->Result<(),String> {
++    if !search::drive_letters().into_iter().any(|d| matches!(search::ask(d,"__smooth_probe__"),Some(Ok(_)))) {
++        return Err("WinRust index unavailable. Start the WinRust NTFS service first.".into());
++    }
++    Ok(())
++}
++
++fn launch(file:&str, args:&[&str])->Result<Child,String> {
++    let home=env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA unavailable")?;
++    let mut cmd=quiet(dir().join(file));
++    cmd.current_dir(dir()).args(args).env("WR_SMOOTH_SESSION","1")
++        .env("SMOOTH_HOME",std::path::PathBuf::from(home).join("WinRustSmooth"))
++        .creation_flags(NO_WINDOW);
++    cmd.spawn().map_err(|e| format!("{file}: {e}"))
++}
++
++struct Session {
++    apps: Vec<Child>,
++    signal: guard::Signal,
++}
++
++impl Session {
++    fn healthy(&mut self) -> Result<bool,String> {
++        if self.signal.stopping() {return Ok(false);}
++        for (i,c) in self.apps.iter_mut().take(3).enumerate() {
++            if let Some(code) = c.try_wait().map_err(|e| e.to_string())? {
++                if i==2 && code.success() {return Ok(false);}
++                return Err(format!("Component {} exited: {code}", c.id()));
++            }
++        }
++        Ok(true)
++    }
++    fn ready(&self) -> bool {
++        guard::responds("rs_launcher",None,self.apps[0].id()) &&
++        guard::responds("Progman",Some("rs-desktop"),self.apps[1].id()) &&
++        guard::responds("SmoothShellHost",None,self.apps[2].id()) &&
++        guard::responds("SmoothShell",None,self.apps[2].id()) &&
++        guard::responds("Shell_TrayWnd",None,self.apps[2].id())
++    }
++    fn run(&mut self) -> Result<(),String> {
++        crate::shell::watch_stray_windows();
++        // The desktop reads the bitmap once on creation. Finish decoding the first picture first.
++        crate::shell::set_wallpaper();
++        for name in ["rs-shell.exe", "WinRust.exe", "smooth.exe", "cute-borders.exe"] {
++            let _=std::fs::remove_file(dir().join(format!("{name}.retiring")));
++        }
++        self.apps.push(launch("rs-launcher.exe",&[])?);
++        self.apps.push(launch("rust-explorer.exe",&["--desktop"])?);
++        self.apps.push(launch("smooth.exe",&[])?);
++        let start=Instant::now();
++        let mut stable=0;
++        loop {
++            if !self.healthy()? {return Ok(());}
++            stable = if self.ready() { stable+1 } else {0};
++            if stable>=3 {break;}
++            if start.elapsed()>Duration::from_secs(50) {return Err("Desktop, launcher or taskbar did not become ready.".into());}
++            sleep(Duration::from_millis(300));
++        }
++        launch("cute-borders.exe",&[&std::process::id().to_string()])?;
++        if dir().join("rs-wallpaper.exe").is_file(){let _=launch("rs-wallpaper.exe",&[]);}
++        crate::controls::start();
++        let startup=!crate::autostart::autostart_handled() && !crate::autostart::startup_run();
++        if startup {
++            crate::autostart::mark_autostart_done();
++            crate::autostart::mark_session_value("WinRustAutostartDone");
++        }
++        if let Some(root)=env::var_os("SystemRoot") {
++            let runtime=std::path::PathBuf::from(root).join(r"System32\ShellAppRuntime.exe");
++            if runtime.is_file() && proc::pids("ShellAppRuntime.exe").is_empty() {
++                self.apps.push(quiet(runtime).spawn().map_err(|e|e.to_string())?);
++            }
++        }
++        println!("WinRustSmooth active. Use the stop command to end the session.");
++        if startup {
++            std::thread::spawn(||{
++                for command in crate::autostart::autostart(){
++                    let lower=command.to_lowercase();
++                    if ["winrustsmooth.exe","smooth.exe","rs-launcher.exe","rust-explorer.exe\" --desktop","cute-borders.exe","topbar.exe","reshell.exe"]
++                        .iter().any(|exe|lower.contains(exe)){continue;}
++                    crate::autostart::launch(&command);
++                }
++                crate::autostart::mark_session_value("StartupHasBeenRun");
++            });
++        }
++        let mut lost=0;
++        while self.healthy()? {
++            if settings::explorer_shell() {return Err("Windows reclaimed the desktop.".into());}
++            lost = if self.ready() {0} else {lost+1};
++            if lost>=4 {return Err("A shell window stopped responding.".into());}
++            sleep(Duration::from_secs(2));
++        }
++        Ok(())
++    }
++}
++
++impl Drop for Session {
++    fn drop(&mut self) {
++        if let Some(bar)=self.apps.get_mut(2) {
++            if matches!(bar.try_wait(),Ok(None)) {let _=launch("smooth.exe",&["--quit"]);}
++        }
++        if let Some(d)=self.apps.get(1) {guard::close("Progman",Some("rs-desktop"),d.id(),0x53574d);}
++        if let Some(l)=self.apps.first() {guard::close("rs_launcher",None,l.id(),0);}
++        let until=Instant::now()+Duration::from_secs(4);
++        for (i,child) in self.apps.iter_mut().enumerate().rev() {
++            while i<3 && matches!(child.try_wait(),Ok(None)) && Instant::now()<until {
++                sleep(Duration::from_millis(80));
++            }
++            if matches!(child.try_wait(),Ok(None)) {let _=child.kill();}
++            let _=child.wait();
++        }
++    }
++}
++
++fn session()->Result<(),String> {
++    let signal=guard::Signal::create()?;
++    preflight()?;
++    unsafe {windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None,1);}
++    let mut session=Session {apps:vec![],signal};
++    session.run()
++}
++
++#[cfg(test)]
++mod sign_in_tests {
++    use super::*;
++    #[test] fn no_native_shell_needed(){assert!(desktop_policy(false,false).is_ok());}
++    #[test] fn avoid_duplicate_desktops(){assert!(desktop_policy(true,false).is_err());}
++    #[test] fn avoid_duplicate_bars(){assert!(desktop_policy(false,true).is_err());}
++}
+diff --git a/plugins/rs-shell/src/bridge_guard.rs b/plugins/rs-shell/src/bridge_guard.rs
+new file mode 100644
+--- /dev/null
++++ b/plugins/rs-shell/src/bridge_guard.rs
+@@ -0,0 +1,55 @@
++//! Session ownership and window health checks.
++use crate::shell::wide;
++use std::ptr::null;
++use windows_sys::Win32::{Foundation::{CloseHandle,ERROR_ALREADY_EXISTS,GetLastError,HANDLE,HWND,WAIT_OBJECT_0},
++    System::Threading::{CreateEventW,OpenEventW,SetEvent,WaitForSingleObject,EVENT_MODIFY_STATE},
++    UI::WindowsAndMessaging::*};
++
++const STOP:&str=r"Local\WinRustSmooth.Stop";
++pub struct Signal(HANDLE);
++impl Signal {
++    pub fn create()->Result<Self,String> {
++        unsafe {
++            let h=CreateEventW(null(),1,0,wide(STOP).as_ptr());
++            if h.is_null(){return Err("Cannot create session signal".into());}
++            if GetLastError()==ERROR_ALREADY_EXISTS {CloseHandle(h); return Err("Session already active".into());}
++            Ok(Self(h))
++        }
++    }
++    pub fn stopping(&self)->bool {unsafe{WaitForSingleObject(self.0,0)==WAIT_OBJECT_0}}
++}
++impl Drop for Signal {fn drop(&mut self){unsafe{CloseHandle(self.0);}}}
++pub fn stop()->Result<(),String>{
++    unsafe{
++        let h=OpenEventW(EVENT_MODIFY_STATE,0,wide(STOP).as_ptr());
++        if h.is_null(){return Err("No active session".into());}
++        let ok=SetEvent(h)!=0;
++        CloseHandle(h);
++        if ok {Ok(())} else {Err("Cannot stop session".into())}
++    }
++}
++fn pid(h:HWND)->u32 {
++    let mut id=0;
++    unsafe {GetWindowThreadProcessId(h,&mut id);}
++    id
++}
++fn find(cls:&str,title:Option<&str>,owner:Option<u32>)->Option<HWND>{
++    let c=wide(cls);
++    let title=title.map(wide);
++    let mut h=std::ptr::null_mut();
++    for _ in 0..128 {
++        h=unsafe { FindWindowExW(std::ptr::null_mut(),h,c.as_ptr(),title.as_ref().map_or(null(),|v|v.as_ptr())) };
++        if h.is_null() {break;}
++        if owner.is_none_or(|id|pid(h)==id) {return Some(h);}
++    }
++    None
++}
++pub fn exists(cls:&str,title:Option<&str>)->bool {find(cls,title,None).is_some()}
++pub fn responds(cls:&str,title:Option<&str>,owner:u32)->bool {
++    find(cls,title,Some(owner)).is_some_and(|h|unsafe{
++        SendMessageTimeoutW(h,WM_NULL,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,450,std::ptr::null_mut())!=0
++    })
++}
++pub fn close(cls:&str,title:Option<&str>,owner:u32,wp:usize){
++    if let Some(h)=find(cls,title,Some(owner)) {unsafe{PostMessageW(h,WM_CLOSE,wp,0);}}
++}
+diff --git a/plugins/rs-shell/src/controls.rs b/plugins/rs-shell/src/controls.rs
+new file mode 100644
+--- /dev/null
++++ b/plugins/rs-shell/src/controls.rs
+@@ -0,0 +1,79 @@
++//! WinRust controls in the Smooth notification area.
++#![allow(unsafe_op_in_unsafe_fn)]
++use crate::{quiet,shell::{dir,wide},NO_WINDOW};
++use std::{os::windows::process::CommandExt,ptr::{null,null_mut},mem::{size_of,zeroed},thread,time::Duration};
++use windows_sys::Win32::{Foundation::*,System::LibraryLoader::GetModuleHandleW,UI::{Shell::*,WindowsAndMessaging::*}};
++const CALLBACK:u32=WM_APP+23;
++fn manager()->&'static str{
++    if dir().join("WinRustSmooth.exe").is_file() {"WinRustSmooth.exe"} else {"WinRust.exe"}
++}
++fn run(file:&str,args:&[&str]){
++    let _=quiet(dir().join(file)).current_dir(dir()).creation_flags(NO_WINDOW).args(args).spawn();
++}
++pub fn index(){
++    if crate::bridge::check_index().is_ok(){return;}
++    let exe=dir().join(manager());
++    let args=format!("--index {}",std::process::id());
++    unsafe{ShellExecuteW(null_mut(),wide("runas").as_ptr(),wide(&exe.to_string_lossy()).as_ptr(),wide(&args).as_ptr(),null(),SW_HIDE);}
++}
++unsafe extern "system" fn handle(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT {
++    if msg==CALLBACK {
++        match l as u32 & 0xffff {
++            WM_LBUTTONUP=>run(manager(),&[]),
++            WM_RBUTTONUP|WM_CONTEXTMENU=>{
++                let menu=CreatePopupMenu();
++                for (i,label) in ["WinRustSmooth","Обновления Git…","Индекс NTFS…","Проводник","Параметры","Диспетчер задач","Горячие клавиши","Анализ диска","Исходный код…"].iter().enumerate(){
++                    if i==6 && !dir().join("rust-shortcuts.exe").exists(){continue;}
++                    if i==7 && !dir().join("wiztree.exe").exists(){continue;}
++                    AppendMenuW(menu,MF_STRING,i+1,wide(label).as_ptr());
++                }
++                let mut pos:POINT=zeroed();
++                GetCursorPos(&mut pos);
++                SetForegroundWindow(hwnd);
++                let cmd=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pos.x,pos.y,0,hwnd,null());
++                DestroyMenu(menu);
++                PostMessageW(hwnd,WM_NULL,0,0);
++                match cmd {
++                    1=>run(manager(),&[]),
++                    2=>run(manager(),&["--sync"]),
++                    3=>{thread::spawn(index);}
++                    4=>run("rust-explorer.exe",&[]),
++                    5=>run("rust-settings.exe",&[]),
++                    6=>run("rtaskmgr-win32.exe",&[]),
++                    7=>run("rust-shortcuts.exe",&[]),
++                    8=>run("wiztree.exe",&[]),
++                    9=>run(manager(),&["--sources"]),
++                    _=>{}
++                }
++            }
++            _=>{}
++        }
++        return 0;
++    }
++    DefWindowProcW(hwnd,msg,w,l)
++}
++pub fn start(){
++    thread::spawn(||loop{
++        let _=quiet(dir().join(manager())).creation_flags(NO_WINDOW).arg("--fetch").status();
++        thread::sleep(Duration::from_secs(1800));
++    });
++    thread::spawn(index);
++    thread::spawn(||unsafe{
++        let name=wide("WinRustSmoothTray");
++        let module=GetModuleHandleW(null());
++        let cls=WNDCLASSW{lpfnWndProc:Some(handle),hInstance:module,lpszClassName:name.as_ptr(),..zeroed()};
++        if RegisterClassW(&cls)==0 {return;}
++        let hwnd=CreateWindowExW(WS_EX_TOOLWINDOW,name.as_ptr(),name.as_ptr(),WS_POPUP,0,0,0,0,null_mut(),null_mut(),module,null());
++        if hwnd.is_null(){return;}
++        let mut data=NOTIFYICONDATAW{cbSize:size_of::<NOTIFYICONDATAW>() as _,hWnd:hwnd,uID:1,uFlags:NIF_MESSAGE|NIF_ICON|NIF_TIP,
++            uCallbackMessage:CALLBACK,hIcon:LoadIconW(module,1usize as _),..zeroed()};
++        if data.hIcon.is_null(){data.hIcon=LoadIconW(null_mut(),IDI_APPLICATION);}
++        let label=wide("WinRustSmooth");
++        data.szTip[..label.len()].copy_from_slice(&label);
++        Shell_NotifyIconW(NIM_ADD,&data);
++        let mut msg:MSG=zeroed();
++        while winrust_common::msg::next(&mut msg){TranslateMessage(&msg);DispatchMessageW(&msg);}
++        Shell_NotifyIconW(NIM_DELETE,&data);
++    });
++}
++
+diff --git a/plugins/rs-shell/src/main.rs b/plugins/rs-shell/src/main.rs
+--- a/plugins/rs-shell/src/main.rs
++++ b/plugins/rs-shell/src/main.rs
+@@ -1,3 +1,5 @@
++#![cfg_attr(not(test),windows_subsystem = "windows")]
++mod controls;
+ // rs-shell              run as the user's shell: wallpaper, Run keys + Startup folders, topbar (restarted when it dies),
+ //                       explorer.exe as the fallback shell if topbar keeps dying
+ // rs-shell --enable     make it THIS user's shell (HKCU Winlogon\Shell; other users and the system are untouched)
+@@ -18,6 +20,8 @@
+ mod restarts;
+ mod schedule;
+ mod shell;
++mod bridge;
++mod bridge_guard;
+ 
+ use autostart::{autostart, night_light_cmd, split_exe_command, startup_run};
+ use overlay::{DesktopPolicy, bootstrap, overlay, replace_on};
+@@ -43,6 +47,7 @@
+ 
+ 
+ fn main() {
++    if !std::env::args_os().nth(1).is_some_and(|a| a == "--dry-run") { std::process::exit(bridge::entry()); }
+     let a: Vec<String> = winrust_common::launch::args().skip(1).collect();
+     let code = match a.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+         [] => { if !bootstrap() { run_shell(); } 0 }
+diff --git a/plugins/rust-explorer/src/classic.rs b/plugins/rust-explorer/src/classic.rs
+--- a/plugins/rust-explorer/src/classic.rs
++++ b/plugins/rust-explorer/src/classic.rs
+@@ -26,7 +26,7 @@
+ /// Starts watching (the desktop process, on its UI thread: the hook calls back through its message loop). Only when
+ /// the file manager stands in for Explorer (ReplaceExplorer): next to Explorer its windows are left alone.
+ pub fn start(owner: HWND) {
+-    if winrust_common::replacement_file_manager().is_none() {
++    if std::env::var_os("WR_SMOOTH_SESSION").is_none() && winrust_common::replacement_file_manager().is_none() {
+         return;
+     }
+     OWNER.store(owner as isize, Relaxed);
+diff --git a/plugins/rust-explorer/src/wndproc.rs b/plugins/rust-explorer/src/wndproc.rs
+--- a/plugins/rust-explorer/src/wndproc.rs
++++ b/plugins/rust-explorer/src/wndproc.rs
+@@ -387,6 +387,7 @@
+             }
+             // Alt+F4 on the desktop or its icon list (Windows passes it up to us) ends up here. Like Explorer's desktop it
+             // offers to shut down; DefWindowProcW would destroy the desktop, wallpaper and icons included (#189)
++            WM_CLOSE if desk() && wp == 0x53574d && std::env::var_os("WR_SMOOTH_SESSION").is_some() => { DestroyWindow(h); 0 }
+             WM_CLOSE if desk() => { power::ask(); 0 }
+             WM_CLOSE if defer_move_close() || defer_job_close(h) => 0,
+             WM_DESTROY => { wm::NETWORK_NAV.bump(); wm::LISTING.bump(); cancel_dir_sizes(); if !desk() && GetWindowLongW(h, GWL_STYLE) as u32 & WS_OVERLAPPEDWINDOW != 0 { save_place(h); } windows_sys::Win32::System::DataExchange::RemoveClipboardFormatListener(h); shellwin::revoke(); PostQuitMessage(0); 0 }
+diff --git a/plugins/rust-search/src/main.rs b/plugins/rust-search/src/main.rs
+--- a/plugins/rust-search/src/main.rs
++++ b/plugins/rust-search/src/main.rs
+@@ -41,7 +41,7 @@
+ /// (full control for SYSTEM, Administrators and the owner; others may read but cannot send a query).
+ fn pipe_security(allow: Option<&str>) -> Result<Option<SECURITY_ATTRIBUTES>, String> {
+     let Some(sid) = allow else { return Ok(None) };
+-    let sddl: Vec<u16> = format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})").encode_utf16().chain([0]).collect();
++    let sddl: Vec<u16> = format!("O:BAD:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})").encode_utf16().chain([0]).collect();
+     let mut sd = ptr::null_mut();
+     let ok = unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, ptr::null_mut()) };
+     if ok == 0 {
+diff --git a/plugins/rust-settings/build.rs b/plugins/rust-settings/build.rs
+--- a/plugins/rust-settings/build.rs
++++ b/plugins/rust-settings/build.rs
+@@ -2,6 +2,8 @@
+     println!("cargo:rerun-if-changed=app.rc");
+     println!("cargo:rerun-if-changed=app.ico");
+     embed_resource::compile("app.rc", embed_resource::NONE).manifest_optional().unwrap();
++    // MSVC-specific delay loading. This GNU build targets Windows 11 desktop.
++    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref()!=Ok("msvc"){ return; }
+     // wlanapi.dll only on first use: Windows Server without the Wireless LAN Service has none, and a missing import
+     // stopped the exe before main (#390). Every Wlan* call asks winrust_common::wlan_api() first.
+     println!("cargo:rustc-link-arg=/DELAYLOAD:wlanapi.dll");
+diff --git a/plugins/wintools/build.rs b/plugins/wintools/build.rs
+--- a/plugins/wintools/build.rs
++++ b/plugins/wintools/build.rs
+@@ -3,6 +3,8 @@
+     println!("cargo:rerun-if-changed=app.manifest");
+     println!("cargo:rerun-if-changed=icons");
+     embed_resource::compile("app.rc", embed_resource::NONE).manifest_required().unwrap();
++    // MSVC-specific delay loading. This GNU build targets Windows 11 desktop.
++    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref()!=Ok("msvc"){ return; }
+     // Optional graphics DLLs, absent on some WinPE and Server Core images: loaded on first use so the other tools still start.
+     // mfplay.dll is not linked at all: player.rs looks up MFPCreateMediaPlayer when the player opens.
+     for dll in ["d2d1", "dwrite"] {
+diff --git a/src/cursor.rs b/src/cursor.rs
+new file mode 100644
+--- /dev/null
++++ b/src/cursor.rs
+@@ -0,0 +1,47 @@
++//! All 17 Windows roles, including the two animated cursors.
++use super::*;
++use winrust_common::reg;
++const KEY:&str=r"HKCU\Control Panel\Cursors";
++const TITLE:&str="Wisp Mocha";
++pub const FILES:&[&str]=&["wisp-normal_select.cur","wisp-help_select.cur","wisp-working_in_background.ani","wisp-busy.ani","wisp-precision_select.cur","wisp-text_select.cur","wisp-handwriting.cur","wisp-unavailable.cur","wisp-vertical_resize.cur","wisp-horizontal_resize.cur","wisp-diagonal_resize_nwse.cur","wisp-diagonal_resize_nesw.cur","wisp-move.cur","wisp-alternate_select.cur","wisp-link_select.cur","wisp-location_select.cur","wisp-person_select.cur"];
++const NAMES:&[&str]=&["Arrow","Help","AppStarting","Wait","Crosshair","IBeam","NWPen","No","SizeNS","SizeWE","SizeNWSE","SizeNESW","SizeAll","UpArrow","Hand","Pin","Person"];
++pub fn current()->bool{
++    NAMES.iter().zip(FILES).all(|(k,f)|reg::get_text(KEY,k).as_deref()==Some(bin().join(f).to_string_lossy().as_ref()))
++}
++fn reload()->Result<(),String>{
++    if unsafe{SystemParametersInfoW(SPI_SETCURSORS,0,null_mut(),SPIF_SENDCHANGE)}==0 {
++        return Err(std::io::Error::last_os_error().to_string());
++    } Ok(())
++}
++pub fn activate()->Result<(),String>{
++    let paths=FILES.iter().map(|f|bin().join(f).display().to_string()).collect::<Vec<_>>();
++    for file in &paths{
++        unsafe{
++            let h=LoadCursorFromFileW(wide(file).as_ptr());
++            if h.is_null(){return Err(format!("Invalid cursor {file}"));}
++            DestroyCursor(h);
++        }
++    }
++    if !reg::set_text(r"HKCU\Control Panel\Cursors\Schemes",TITLE,&paths.join(",")){return Err("Cursor scheme".into());}
++    for (k,path) in NAMES.iter().zip(&paths){
++        if !reg::set_text(KEY,k,path){return Err(format!("Cannot set {k}"));}
++    }
++    if !(reg::set_text(KEY,"",TITLE)&&reg::set_dword(KEY,"Scheme Source",1)&&current()){return Err("Cannot apply Wisp".into());}
++    reload()
++}
++pub fn detach()->Result<(),String>{
++    let mut changed=false;
++    for (k,f) in NAMES.iter().zip(FILES){
++        if reg::get_text(KEY,k).as_deref()==Some(bin().join(f).to_string_lossy().as_ref()){
++            if !reg::set_text(KEY,k,""){return Err(format!("Cannot reset {k}"));}
++            changed=true;
++        }
++    }
++    let schemes=r"HKCU\Control Panel\Cursors\Schemes";
++    if reg::get_text(schemes,TITLE).is_some_and(|v|v.starts_with(&bin().join(FILES[0]).display().to_string())){reg::delete_value(schemes,TITLE);}
++    if changed{
++        if reg::get_text(KEY,"").as_deref()==Some(TITLE){reg::set_text(KEY,"","");reg::set_dword(KEY,"Scheme Source",0);}
++        reload()?;
++    }
++    Ok(())
++}
+diff --git a/src/hybrid.rs b/src/hybrid.rs
+new file mode 100644
+--- /dev/null
++++ b/src/hybrid.rs
+@@ -0,0 +1,155 @@
++//! Embedded components for one interactive Windows user.
++use super::*;
++use winrust_common::reg;
++include!(concat!(env!("OUT_DIR"), "/payload.rs"));
++
++const KEY:&str=r"HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
++const REQUIRED:&[&str]=&["smooth","rust-explorer-app","rust-search","rust-settings","rtaskmgr-win32","cute-borders"];
++pub const LICENSES:&[&str]=&["LICENSE","LICENSE-APACHE","LICENSE-MIT","LICENSE-CuteBorders","Sources.zip"];
++pub fn home()->PathBuf { PathBuf::from(env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA")).join("WinRustSmooth") }
++pub fn bin()->PathBuf { home().join("native") }
++fn login()->String { format!("\"{}\" --login",bin().join("rs-shell.exe").display()) }
++fn owned()->bool { reg::get_text(KEY,"Shell").as_deref()==Some(&login()) }
++fn files(n:&str)->&'static [&'static str] {
++    match n {
++        "wisp"=>cursor::FILES,
++        "smooth"=>&["smooth.exe"],
++        "rust-explorer"=>&["rs-shell.exe"],
++        "rust-explorer-app"=>&["rust-explorer.exe"],
++        "rust-search"=>&["rs.exe","rs-launcher.exe"],
++        "rust-settings"=>&["rust-settings.exe"],
++        "rtaskmgr-win32"=>&["rtaskmgr-win32.exe"],
++        "cute-borders"=>&["cute-borders.exe","default.yaml"],
++        "wiztree"=>&["wiztree.exe","rs-du.exe"],
++        "photoview"=>&["photoview.exe"],
++        "wintools"=>&["wintools.exe"],
++        "rust-shortcuts"=>&["rust-shortcuts.exe"],
++        "rs-wallpaper"=>&["rs-wallpaper.exe"],
++        _=>unreachable!(),
++    }
++}
++pub fn dependencies(i:usize,on:bool) {
++    let shell=PLUGINS.iter().position(|p|p.name==RUST_EXPLORER).unwrap();
++    if !on && REQUIRED.contains(&PLUGINS[i].name) {SELECTED[shell].store(false,Relaxed);}
++    if SELECTED[shell].load(Relaxed) {
++        for (i,p) in PLUGINS.iter().enumerate() {
++            if REQUIRED.contains(&p.name) { SELECTED[i].store(true,Relaxed); }
++        }
++    }
++}
++pub fn installed(n:&str)->bool {
++    if n==RUST_EXPLORER {return owned();}
++    files(n).iter().all(|f|bin().join(f).is_file())
++}
++fn bytes(f:&str)->&'static [u8] {PAYLOAD.iter().find(|p|p.0==f).expect("embedded file").1}
++fn matches_file(p:&Path,b:&[u8])->bool {
++    p.metadata().is_ok_and(|m|m.len()==b.len() as u64) && fs::read(p).is_ok_and(|v|v==b)
++}
++pub fn stale(n:&str)->bool {(n=="wisp"&&!cursor::current())||(n=="rust-explorer-app"&&!session_update::routed())||files(n).iter().any(|f|!matches_file(&bin().join(f),bytes(f)))}
++fn put(path:&Path,b:&[u8])->Result<(),String> {
++    if matches_file(path,b) {return Ok(());}
++    let tmp=path.with_extension(format!("{}.new",std::process::id()));
++    let r=(||->std::io::Result<()>{
++        let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
++        f.write_all(b)?;
++        f.sync_all()?;
++        drop(f);
++        if !matches_file(&tmp,b){return Err(std::io::Error::other("Verification failed"));}
++        session_update::replace(path,&tmp)
++    })();
++    if let Err(e)=r {let _=fs::remove_file(tmp);return Err(format!("{} · {e}",path.display()));}
++    Ok(())
++}
++pub fn unpack(root:&Path,group:&[&str])->Result<(),String>{
++    for f in group {put(&root.join(f),bytes(f))?;}
++    Ok(())
++}
++pub fn install_plugin(i:usize)->Result<(),String> {(PLUGINS[i].actions.unwrap().0)()}
++pub fn uninstall_plugin(i:usize)->Result<(),String> {(PLUGINS[i].actions.unwrap().1)()}
++pub fn prepare()->Result<(),String>{
++    let root=bin();
++    fs::create_dir_all(&root).map_err(|e|e.to_string())?;
++    unpack(&root,LICENSES)?;
++    let exe=env::current_exe().map_err(|e|e.to_string())?;
++    let local=root.join("WinRust.exe");
++    if exe!=local {
++        let data=fs::read(exe).map_err(|e|e.to_string())?;
++        if let Err(err)=put(&local,&data){
++            if !local.is_file(){return Err(err);}
++            // The elevated search host can still be using the old executable at this login.
++            put(&root.join("WinRustSmooth.exe"),&data)?;
++        }
++    }
++    Ok(())
++}
++fn doctor(root:&Path)->Result<(),String> {
++    let status=Command::new(root.join("rs-shell.exe")).current_dir(root).arg("--doctor").creation_flags(0x08000000).status().map_err(|e|e.to_string())?;
++    if status.success(){Ok(())}else{Err("WinRust desktop check failed".into())}
++}
++pub fn add_files(n:&str)->Result<(),String> {
++    let dir=bin();
++    let prior=if n=="cute-borders" {session_update::local("cute-borders.exe")}else{None};
++    unpack(&dir,files(n))?;
++    if n=="wisp"{return cursor::activate();}
++    if n=="rust-explorer-app"{session_update::folders(true)?;}
++    if n=="cute-borders"{session_update::refresh_layout(prior)?;}
++    if n==RUST_EXPLORER {
++        if REQUIRED.iter().any(|n| !installed(n) || stale(n)) {return Err("Обновите обязательные компоненты из этой сборки.".into());}
++        doctor(&dir)?;
++        let cmd=login();
++        if cmd.contains([',','\n','\r']) || cmd.encode_utf16().count()>=256 {return Err("Invalid logon path".into());}
++        if reg::exists(KEY,Some("Shell")) && !owned() && !reg::get_text(KEY,"Shell").is_some_and(|s|s.eq_ignore_ascii_case("explorer.exe")){
++            return Err("Уже задана другая оболочка пользователя.".into());
++        }
++        if !reg::set_text(KEY,"Shell",&cmd) || !owned(){return Err("Не удалось записать HKCU Winlogon Shell".into());}
++    }
++    Ok(())
++}
++pub fn remove_files(n:&str)->Result<(),String> {
++    if n==RUST_EXPLORER && owned() && !reg::delete_value(KEY,"Shell"){return Err("Winlogon access denied".into());}
++    if owned() && REQUIRED.contains(&n){return Err("Сначала отключите рабочий стол.".into());}
++    if n=="rust-explorer-app"{session_update::folders(false)?;}
++    if n=="wisp"{cursor::detach()?;}
++    for f in files(n) {
++        let p=bin().join(f);
++        if p.is_file() {fs::remove_file(p).map_err(|e|format!("{f} · {e}. Выйдите из учётной записи и повторите."))?;}
++    }
++    Ok(())
++}
++pub fn save_sources(hwnd:HWND){
++    let p=env::current_exe().unwrap().with_file_name("WinRustSmooth-0.6.zip");
++    let msg=if p.exists() && !matches_file(&p,bytes("Sources.zip")) {"Файл с таким именем уже существует.".into()}
++        else {put(&p,bytes("Sources.zip")).map(|_|p.display().to_string()).unwrap_or_else(|e|e)};
++    unsafe{MessageBoxW(hwnd,wide(&msg).as_ptr(),wide("WinRustSmooth").as_ptr(),MB_OK);}
++}
++fn verify()->Result<(),String>{
++    let d=env::temp_dir().join(format!("WinRust-test-{}",std::process::id()));
++    fs::create_dir(&d).map_err(|e|e.to_string())?;
++    let result=(||{
++        unpack(&d,LICENSES)?;
++        for p in PLUGINS {unpack(&d,files(p.name))?;}
++        if !PAYLOAD.iter().all(|(f,b)|matches_file(&d.join(f),b)){return Err("Unmapped files".into());}
++        doctor(&d)
++    })();
++    for (f,_) in PAYLOAD {let _=fs::remove_file(d.join(f));}
++    fs::remove_dir(d).map_err(|e|e.to_string())?;
++    result
++}
++pub fn command(args:&[String])->i32{
++    match args[0].as_str(){
++        "--index"=>index_session::serve(args.get(1).and_then(|s|s.parse().ok()).unwrap_or(0)),
++        "--sources"=>{save_sources(null_mut());0}
++        "--verify"=>if verify().is_ok(){0}else{1},
++        "--sync"=>{upstream::sync(true);0}
++        "--fetch"=>{
++            upstream::sync(false);
++            if fs::read_to_string(home().join("updates.state")).is_ok_and(|s|s.contains("offline")){
++                thread::sleep(std::time::Duration::from_secs(35));
++                upstream::sync(false);
++            }
++            0
++        }
++        _=>2
++    }
++}
++
+diff --git a/src/index_session.rs b/src/index_session.rs
+new file mode 100644
+--- /dev/null
++++ b/src/index_session.rs
+@@ -0,0 +1,53 @@
++//! The only elevated action. Serve fixed NTFS drives only while this user's shell lives.
++use super::*;
++use winrust_common::{launch,proc,search};
++use windows_sys::Win32::{Storage::FileSystem::{GetDriveTypeW,GetVolumeInformationW},System::Threading::*};
++fn fixed_ntfs(d:char)->bool {
++    let root=wide(&format!("{d}:\\"));
++    let mut kind=[0u16;32];
++    unsafe {
++        GetDriveTypeW(root.as_ptr())==3 &&
++        GetVolumeInformationW(root.as_ptr(),null_mut(),0,null_mut(),null_mut(),null_mut(),kind.as_mut_ptr(),32)!=0 &&
++        kind.starts_with(&wide("NTFS"))
++    }
++}
++fn user()->Option<String>{
++    let out=Command::new(launch::system_program("whoami.exe")).args(["/user","/fo","csv","/nh"]).creation_flags(0x08000000).output().ok()?;
++    let s=String::from_utf8_lossy(&out.stdout);
++    let sid=s.trim().rsplit(',').next()?.trim_matches('"');
++    winrust_common::reg::valid_sid(sid).then(||sid.to_string())
++}
++pub fn serve(pid:u32)->i32 {
++    if !proc::elevated() || pid==0 {return 3;}
++    let Some(sid)=user() else{return 4};
++    let parent=unsafe{OpenProcess(0x00100000|PROCESS_QUERY_LIMITED_INFORMATION,0,pid)};
++    if parent.is_null(){return 5;}
++    let code=with_parent(pid,parent,&sid);
++    unsafe{CloseHandle(parent);}
++    code
++}
++fn with_parent(pid:u32,parent:HANDLE,sid:&str)->i32{
++    if proc::exe_path(pid).map(PathBuf::from)!=Some(bin().join("rs-shell.exe")) ||
++        !env::current_exe().is_ok_and(|f|f==bin().join("WinRust.exe")||f==bin().join("WinRustSmooth.exe")) ||
++        unsafe{WaitForSingleObject(parent,0)}!=WAIT_TIMEOUT {return 6;}
++    let d=PathBuf::from(launch::program_files_dir()).join(format!("WinRustSmooth-{}-{}",pid,std::process::id()));
++    if fs::create_dir(&d).is_err(){return 7;}
++    let file=d.join("rs.exe");
++    let mut servers=vec![];
++    if hybrid::unpack(&d,&["rs.exe"]).is_ok(){
++        for drive in search::drive_letters().into_iter().filter(|&d|fixed_ntfs(d)){
++            if let Ok(c)=Command::new(&file).current_dir(&d).args(["-d",&drive.to_string(),"--serve","--allow",sid]).creation_flags(0x08000000).spawn(){
++                servers.push(c);
++            }
++        }
++    }
++    let mut status=0;
++    while unsafe{WaitForSingleObject(parent,1250)}==WAIT_TIMEOUT {
++        if servers.iter_mut().all(|s|s.try_wait().is_ok_and(|exit|exit.is_some())){status=8;break;}
++    }
++    for mut c in servers{let _=c.kill();let _=c.wait();}
++    let _=fs::remove_file(file);
++    let _=fs::remove_dir(d);
++    status
++}
++
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,22 +1,17 @@
+-// WinRust installer (plugin-launcher.exe): a small dark Win32 window and a command line that install / remove the plugins.
+-// The plugin exes are embedded (payload.txt, build.rs); a cargo target\release build reads payload\ two levels up in the repository. Needs admin (see app.manifest).
+-//   main.rs     the plugin table (PLUGINS) and shared state
+-//   install/    what each plugin changes in the system and how it is undone
+-//   cli.rs      the command line;  ui.rs  the window
++//! WinRustSmooth. Per-user component installer.
+ #![windows_subsystem = "windows"]
+ #![allow(unsafe_op_in_unsafe_fn)]
+ #[macro_use]
+ extern crate winrust_common;
+ use winrust_common as i18n;
+-mod cli;
+-mod install;
+-mod notify_ui;
+ mod selection;
+-mod task;
+ mod ui;
+-mod update;
+-mod updater_ui;
+-use {cli::*, install::*, selection::*, ui::*, update::*};
++mod hybrid;
++mod session_update;
++mod upstream;
++mod cursor;
++mod index_session;
++use {hybrid::*, selection::*, ui::*};
+ use std::{
+     cell::Cell,
+     env, fs,
+@@ -42,16 +37,16 @@
+             GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput, GpBrush, GpGraphics, GpLineGradient, GpPath, GpPen, GpSolidFill, LinearGradientModeForwardDiagonal, PointF, RectF, SmoothingModeAntiAlias, UnitPixel, WrapModeTileFlipXY,
+         },
+     },
+-    System::{Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE}, LibraryLoader::GetModuleHandleW},
++    System::LibraryLoader::GetModuleHandleW,
+     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+ };
+ 
+ const BG: u32 = rgb(32, 32, 32); // the dialogs, charcoal
+-const PANEL: u32 = rgb(40, 40, 40);
+-const BORDER: u32 = rgb(62, 62, 62);
++const PANEL: u32 = rgb(34, 32, 53);
++const BORDER: u32 = rgb(77, 72, 104);
+ const TEXT: u32 = rgb(240, 240, 240);
+-const DIM: u32 = rgb(160, 160, 160);
+-const ACCENT: u32 = rgb(118, 185, 0);
++const DIM: u32 = rgb(201, 198, 219);
++
+ const GOOD: u32 = winrust_common::style::GOOD;
+ const BAD: u32 = winrust_common::style::BAD;
+ const WM_DONE: u32 = WM_APP + 1;
+@@ -89,162 +84,122 @@
+ const CLEANUP: u8 = 3; // turn off or remove parts of Windows
+ const PLUGINS: &[Plugin] = &[
+     Plugin {
++        name: "smooth",
++        title: Tr("Панель задач", "Taskbar", "Taskbar", "Taskbar", "Taskbar"), desc: Tr("Панель Smooth, меню «Пуск», трей и буфер обмена. Запускается вместе с рабочим столом.", "Smooth taskbar, Start menu, tray and clipboard. Runs with the desktop.", "Smooth taskbar, Start menu, tray and clipboard. Runs with the desktop.", "Smooth taskbar, Start menu, tray and clipboard. Runs with the desktop.", "Smooth taskbar, Start menu, tray and clipboard. Runs with the desktop."),
++        warn: Tr("Панель Smooth, меню «Пуск», трей и буфер обмена. Запускается вместе с рабочим столом.", "Smooth taskbar, Start menu, tray and clipboard. Runs with the desktop.", "Smooth taskbar, Start menu, tray and clipboard. Runs with the desktop.", "Smooth taskbar, Start menu, tray and clipboard. Runs with the desktop.", "Smooth taskbar, Start menu, tray and clipboard. Runs with the desktop."), group: SHELL,
++        installed: || installed("smooth"),
++        actions: Some((|| add_files("smooth"), || remove_files("smooth"))),
++        bulk: true, settings: false, glyph: "\u{E80A}",
++    },
++    Plugin {
++        name: "rust-explorer-app",
++        title: Tr("Проводник", "File manager", "File manager", "File manager", "File manager"), desc: Tr("Проводник WinRust станет приложением по умолчанию для папок и дисков. Win+E.", "Open folders and drives in Rust Explorer by default. Win+E.", "Open folders and drives in Rust Explorer by default. Win+E.", "Open folders and drives in Rust Explorer by default. Win+E.", "Open folders and drives in Rust Explorer by default. Win+E."),
++        warn: Tr("Проводник WinRust станет приложением по умолчанию для папок и дисков. Win+E.", "Open folders and drives in Rust Explorer by default. Win+E.", "Open folders and drives in Rust Explorer by default. Win+E.", "Open folders and drives in Rust Explorer by default. Win+E.", "Open folders and drives in Rust Explorer by default. Win+E."), group: APPS,
++        installed: || installed("rust-explorer-app"),
++        actions: Some((|| add_files("rust-explorer-app"), || remove_files("rust-explorer-app"))),
++        bulk: true, settings: false, glyph: "\u{E8B7}",
++    },
++    Plugin {
+         name: "rust-search",
+-        title: Tr("Поиск файлов", "File search", "ファイル検索", "Pesquisa de arquivos", "文件搜索"), // what the window shows; `name` is for the command line and the log
+-        group: REPLACE,
+-        desc: Tr("Быстрый поиск файлов по NTFS (Alt+Space). Заменяет поиск Windows: служба WSearch отключается, SearchHost блокируется.", "Fast NTFS file search (Alt+Space). Replaces Windows Search: the WSearch service is disabled and SearchHost is blocked.", "NTFS の高速ファイル検索 (Alt+Space)。Windows 検索を置き換えます: WSearch サービスは無効になり、SearchHost はブロックされます。", "Pesquisa rápida de arquivos no NTFS (Alt+Espaço). Substitui a Pesquisa do Windows: o serviço WSearch é desativado e o SearchHost é bloqueado.", "基于 NTFS 的快速文件搜索（Alt+Space）。取代 Windows 搜索：停用 WSearch 服务并拦截 SearchHost。"),
+-        warn: Tr("Служба поиска Windows (WSearch) будет ОТКЛЮЧЕНА, SearchHost.exe заблокирован, строка поиска на панели задач скрыта: поиск в Пуске, Проводнике и Outlook перестанет работать.", "The Windows Search service (WSearch) will be DISABLED, SearchHost.exe blocked and the taskbar search box hidden: search in Start, Explorer and Outlook will stop working.", "Windows Search サービス (WSearch) が無効になり、SearchHost.exe がブロックされ、タスクバーの検索ボックスが非表示になります。スタート、エクスプローラー、Outlook での検索は動作しなくなります。", "O serviço Pesquisa do Windows (WSearch) será DESATIVADO, o SearchHost.exe bloqueado e a caixa de pesquisa da barra de tarefas ocultada: a pesquisa no Iniciar, no Explorer e no Outlook vai parar de funcionar.", "Windows 搜索服务（WSearch）将被停用，SearchHost.exe 被拦截，任务栏搜索框被隐藏：开始菜单、资源管理器和 Outlook 里的搜索将不再可用。"),
+-        installed: || prog_dir().join("rs.exe").is_file(),
+-        actions: Some((install, uninstall)),
+-        settings: true,
+-        bulk: true,
+-        glyph: "\u{E721}", // search
++        title: Tr("Поиск файлов", "File search", "File search", "File search", "File search"), desc: Tr("Поиск WinRust по Alt+Пробел. Для индекса NTFS потребуется подтверждение UAC.", "WinRust search (Alt+Space). NTFS indexing requires UAC consent.", "WinRust search (Alt+Space). NTFS indexing requires UAC consent.", "WinRust search (Alt+Space). NTFS indexing requires UAC consent.", "WinRust search (Alt+Space). NTFS indexing requires UAC consent."),
++        warn: Tr("Поиск WinRust по Alt+Пробел. Для индекса NTFS потребуется подтверждение UAC.", "WinRust search (Alt+Space). NTFS indexing requires UAC consent.", "WinRust search (Alt+Space). NTFS indexing requires UAC consent.", "WinRust search (Alt+Space). NTFS indexing requires UAC consent.", "WinRust search (Alt+Space). NTFS indexing requires UAC consent."), group: APPS,
++        installed: || installed("rust-search"),
++        actions: Some((|| add_files("rust-search"), || remove_files("rust-search"))),
++        bulk: true, settings: false, glyph: "\u{E721}",
+     },
+     Plugin {
+         name: "rtaskmgr-win32",
+-        title: Tr("Диспетчер задач", "Task Manager", "タスク マネージャー", "Gerenciador de Tarefas", "任务管理器"),
+-        group: REPLACE,
+-        desc: Tr("Диспетчер задач на Rust. Заменяет стандартный: Ctrl+Shift+Esc и запуск taskmgr.exe открывают его.", "A task manager in Rust. Replaces the stock one: Ctrl+Shift+Esc and launching taskmgr.exe open it.", "Rust 製のタスク マネージャー。標準のものを置き換えます: Ctrl+Shift+Esc や taskmgr.exe の起動でこちらが開きます。", "Um gerenciador de tarefas em Rust. Substitui o padrão: Ctrl+Shift+Esc e a execução do taskmgr.exe abrem este.", "用 Rust 写的任务管理器。取代系统自带的：Ctrl+Shift+Esc 和启动 taskmgr.exe 都会打开它。"),
+-        warn: Tr("Стандартный диспетчер задач будет ЗАМЕНЁН: любой запуск taskmgr.exe откроет rtaskmgr-win32.", "The stock Task Manager will be REPLACED: any launch of taskmgr.exe opens rtaskmgr-win32.", "標準のタスク マネージャーが置き換えられます: taskmgr.exe を起動すると rtaskmgr-win32 が開きます。", "O Gerenciador de Tarefas padrão será SUBSTITUÍDO: qualquer execução do taskmgr.exe abre o rtaskmgr-win32.", "系统自带的任务管理器将被替换：任何启动 taskmgr.exe 的操作都会打开 rtaskmgr-win32。"),
+-        installed: tm_installed,
+-        actions: Some((tm_install, tm_uninstall)),
+-        settings: false,
+-        bulk: true,
+-        glyph: "\u{E9D9}", // diagnostic
+-    },
+-    Plugin {
+-        name: "topbar",
+-        title: Tr("Панель задач", "Taskbar", "タスクバー", "Barra de tarefas", "任务栏"),
+-        group: SHELL,
+-        desc: Tr("Нижняя панель в стиле Windows 11 вместо панели задач: окна, часы, меню. Стандартная панель скрывается. Вместе с ней ставятся хоткеи рабочих столов (Win+1/2/3, Win+`).", "A Windows 11-style bottom bar instead of the taskbar: windows, clock, menus. The stock taskbar is hidden. Desktop hotkeys (Win+1/2/3, Win+`) are installed with it.", "タスクバーの代わりに Windows 11 風の下部バー: ウィンドウ、時計、メニュー。標準のタスクバーは非表示になります。デスクトップのホットキー (Win+1/2/3、Win+`) も一緒にインストールされます。", "Uma barra inferior no estilo do Windows 11 no lugar da barra de tarefas: janelas, relógio, menus. A barra de tarefas padrão fica oculta. Os atalhos da área de trabalho (Win+1/2/3, Win+`) são instalados junto.", "取代任务栏的 Windows 11 风格底部栏：窗口、时钟、菜单。系统任务栏被隐藏。同时装上桌面快捷键（Win+1/2/3、Win+`）。"),
+-        warn: Tr("Панель задач Windows будет СКРЫТА и заменена панелью внизу экрана. Удаление плагина возвращает её.", "The Windows taskbar will be HIDDEN and replaced by a bar at the bottom of the screen. Uninstalling the plugin brings it back.", "Windows のタスクバーは非表示になり、画面下部のバーに置き換わります。プラグインをアンインストールすると元に戻ります。", "A barra de tarefas do Windows será OCULTADA e substituída por uma barra na parte inferior da tela. Desinstalar o plugin a traz de volta.", "Windows 任务栏将被隐藏，由屏幕底部的一条栏取而代之。卸载这个插件就会恢复。"),
+-        installed: || bar_dir().join("topbar.exe").is_file(),
+-        actions: Some((bar_install, bar_uninstall)),
+-        settings: true,
+-        bulk: true,
+-        glyph: "\u{E700}", // menu
+-    },
+-    Plugin {
+-        name: RUST_EXPLORER,
+-        title: Tr("Замена Проводника", "Explorer replacement", "エクスプローラーの置き換え", "Substituir o Explorer", "替换资源管理器"),
+-        group: SHELL,
+-        desc: Tr("Файловый менеджер на Rust вместо Проводника: папки и диски открываются в нём (Win+E тоже), рабочий стол рисует он сам. Обычный explorer.exe как оболочка ОТКЛЮЧАЕТСЯ. Нужен topbar.", "A Rust file manager instead of Explorer: folders and drives open in it (Win+E too), and it draws the desktop itself. The regular explorer.exe as the shell is DISABLED. Requires topbar.", "エクスプローラーの代わりの Rust 製ファイル マネージャー: フォルダーとドライブはこちらで開き (Win+E も)、デスクトップも自分で描画します。シェルとしての通常の explorer.exe は無効になります。topbar が必要です。", "Um gerenciador de arquivos em Rust no lugar do Explorer: pastas e unidades abrem nele (Win+E também) e ele desenha a área de trabalho. O explorer.exe comum como shell é DESATIVADO. Requer a topbar.", "取代资源管理器的 Rust 文件管理器：文件夹和驱动器（包括 Win+E）都在它里面打开，桌面也由它绘制。作为外壳的常规 explorer.exe 会被停用。需要 topbar。"),
+-        warn: Tr("ОБЫЧНЫЙ Explorer будет ОТКЛЮЧЁН: после установки панель задач, рабочий стол и окна папок дают topbar и rust-explorer. Сначала установите topbar, без него не будет панели. Ещё для экономии RAM отключается служба InventorySvc, службы svchost объединяются (полностью после перезагрузки); удаление плагина вернёт их. Если что-то пойдёт не так: Ctrl+Alt+Del, Диспетчер задач, Запустить новую задачу, explorer.exe; затем удалите плагин.", "The REGULAR Explorer will be DISABLED: after install, topbar and rust-explorer provide the taskbar, the desktop and folder windows. Install topbar first, without it there will be no bar. To save RAM the InventorySvc service is also disabled, and svchost services are merged (fully after a reboot); uninstalling the plugin restores them. If something goes wrong: Ctrl+Alt+Del, Task Manager, Run new task, explorer.exe; then uninstall the plugin.", "通常のエクスプローラーが無効になります: インストール後は topbar と rust-explorer がタスクバー、デスクトップ、フォルダー ウィンドウを提供します。先に topbar をインストールしてください。ないとバーが表示されません。メモリ節約のため、サービス InventorySvc も無効になり、svchost のサービスは統合されます (完全に反映されるのは再起動後)。プラグインをアンインストールすると元に戻ります。問題が起きたら: Ctrl+Alt+Del、タスク マネージャー、新しいタスクの実行、explorer.exe の順に操作し、その後プラグインをアンインストールしてください。", "O Explorer COMUM será DESATIVADO: depois da instalação, a topbar e o rust-explorer fornecem a barra de tarefas, a área de trabalho e as janelas de pastas. Instale a topbar primeiro; sem ela não haverá barra. Para economizar RAM, o serviço InventorySvc também é desativado e os serviços do svchost são unidos (totalmente após reiniciar); desinstalar o plugin os restaura. Se algo der errado: Ctrl+Alt+Del, Gerenciador de Tarefas, Executar nova tarefa, explorer.exe; depois desinstale o plugin.", "常规资源管理器将被停用：安装后，任务栏、桌面和文件夹窗口都由 topbar 和 rust-explorer 提供。请先安装 topbar，没有它就没有任务栏。为了省内存，还会停用 InventorySvc 服务，并合并 svchost 服务（重启后完全生效）；卸载插件会把它们恢复。如果出了问题：按 Ctrl+Alt+Del，打开任务管理器，运行新任务，输入 explorer.exe；然后卸载这个插件。"),
+-        installed: rx_installed,
+-        actions: Some((rx_install, rx_uninstall)),
+-        settings: false,
+-        bulk: true,
+-        glyph: "\u{E8B7}", // folder
++        title: Tr("Диспетчер задач", "Task Manager", "Task Manager", "Task Manager", "Task Manager"), desc: Tr("Процессы и нагрузка на систему. Открывается по Ctrl+Shift+Esc.", "Processes and system load. Open with Ctrl+Shift+Esc.", "Processes and system load. Open with Ctrl+Shift+Esc.", "Processes and system load. Open with Ctrl+Shift+Esc.", "Processes and system load. Open with Ctrl+Shift+Esc."),
++        warn: Tr("Процессы и нагрузка на систему. Открывается по Ctrl+Shift+Esc.", "Processes and system load. Open with Ctrl+Shift+Esc.", "Processes and system load. Open with Ctrl+Shift+Esc.", "Processes and system load. Open with Ctrl+Shift+Esc.", "Processes and system load. Open with Ctrl+Shift+Esc."), group: APPS,
++        installed: || installed("rtaskmgr-win32"),
++        actions: Some((|| add_files("rtaskmgr-win32"), || remove_files("rtaskmgr-win32"))),
++        bulk: true, settings: false, glyph: "\u{E9D9}",
++    },
++    Plugin {
++        name: "rust-settings",
++        title: Tr("Параметры", "Settings", "Settings", "Settings", "Settings"), desc: Tr("Параметры WinRust по Win+I.", "WinRust Settings (Win+I).", "WinRust Settings (Win+I).", "WinRust Settings (Win+I).", "WinRust Settings (Win+I)."),
++        warn: Tr("Параметры WinRust по Win+I.", "WinRust Settings (Win+I).", "WinRust Settings (Win+I).", "WinRust Settings (Win+I).", "WinRust Settings (Win+I)."), group: APPS,
++        installed: || installed("rust-settings"),
++        actions: Some((|| add_files("rust-settings"), || remove_files("rust-settings"))),
++        bulk: true, settings: false, glyph: "\u{E713}",
++    },
++    Plugin {
++        name: "cute-borders",
++        title: Tr("CuteBorders", "CuteBorders", "CuteBorders", "CuteBorders", "CuteBorders"), desc: Tr("Автотайлинг Dwindle, скругления и отступы 12 DIP. Рамка активного окна в цвете Windows.", "Automatic Dwindle tiling, rounded corners, 12 DIP gaps and system accent borders.", "Automatic Dwindle tiling, rounded corners, 12 DIP gaps and system accent borders.", "Automatic Dwindle tiling, rounded corners, 12 DIP gaps and system accent borders.", "Automatic Dwindle tiling, rounded corners, 12 DIP gaps and system accent borders."),
++        warn: Tr("Автотайлинг Dwindle, скругления и отступы 12 DIP. Рамка активного окна в цвете Windows.", "Automatic Dwindle tiling, rounded corners, 12 DIP gaps and system accent borders.", "Automatic Dwindle tiling, rounded corners, 12 DIP gaps and system accent borders.", "Automatic Dwindle tiling, rounded corners, 12 DIP gaps and system accent borders.", "Automatic Dwindle tiling, rounded corners, 12 DIP gaps and system accent borders."), group: APPS,
++        installed: || installed("cute-borders"),
++        actions: Some((|| add_files("cute-borders"), || remove_files("cute-borders"))),
++        bulk: true, settings: false, glyph: "\u{E739}",
++    },
++    Plugin {
++        name: "rust-shortcuts",
++        title: Tr("Горячие клавиши", "Shortcuts", "Shortcuts", "Shortcuts", "Shortcuts"), desc: Tr("Редактор сочетаний клавиш WinRust.", "WinRust shortcut editor.", "WinRust shortcut editor.", "WinRust shortcut editor.", "WinRust shortcut editor."),
++        warn: Tr("Редактор сочетаний клавиш WinRust.", "WinRust shortcut editor.", "WinRust shortcut editor.", "WinRust shortcut editor.", "WinRust shortcut editor."), group: APPS,
++        installed: || installed("rust-shortcuts"),
++        actions: Some((|| add_files("rust-shortcuts"), || remove_files("rust-shortcuts"))),
++        bulk: true, settings: false, glyph: "\u{E765}",
+     },
+     Plugin {
+         name: "wiztree",
+-        title: Tr("Анализ диска", "Disk analysis", "ディスク分析", "Análise de disco", "磁盘分析"),
+-        group: APPS,
+-        desc: Tr("Анализ диска: карта занятого места (treemap) по MFT за секунды. Ярлык «WinRust Disk» в меню Пуск, запускается от администратора.", "Disk analysis: a treemap of used space from the MFT in seconds. A 'WinRust Disk' shortcut in the Start menu, runs as administrator.", "ディスク分析: MFT から使用領域のツリーマップを数秒で表示します。スタート メニューに「WinRust Disk」のショートカットが作られ、管理者として実行されます。", "Análise de disco: um treemap do espaço usado, a partir da MFT, em segundos. Um atalho 'WinRust Disk' no menu Iniciar, executado como administrador.", "磁盘分析：几秒内从 MFT 画出已用空间的矩形树图。开始菜单里有「WinRust Disk」快捷方式，以管理员身份运行。"),
+-        warn: Tr("Ничего системного не меняется: файл в Program Files и ярлык в меню Пуск.", "Nothing in the system is changed: a file in Program Files and a Start menu shortcut.", "システムは何も変更されません: Program Files 内のファイルとスタート メニューのショートカットのみです。", "Nada no sistema é alterado: um arquivo em Program Files e um atalho no menu Iniciar.", "不更改系统里的任何东西：只在 Program Files 里放一个文件，并建一个开始菜单快捷方式。"),
+-        installed: || wz_dir().join("wiztree.exe").is_file() || wz_old_install(),
+-        actions: Some((wz_install, wz_uninstall)),
+-        settings: false,
+-        bulk: true,
+-        glyph: "\u{EDA2}", // hard drive
++        title: Tr("Анализ диска", "Disk usage", "Disk usage", "Disk usage", "Disk usage"), desc: Tr("Карта диска и отчёт о размере папок.", "Disk map and folder sizes.", "Disk map and folder sizes.", "Disk map and folder sizes.", "Disk map and folder sizes."),
++        warn: Tr("Карта диска и отчёт о размере папок.", "Disk map and folder sizes.", "Disk map and folder sizes.", "Disk map and folder sizes.", "Disk map and folder sizes."), group: APPS,
++        installed: || installed("wiztree"),
++        actions: Some((|| add_files("wiztree"), || remove_files("wiztree"))),
++        bulk: true, settings: false, glyph: "\u{EDA2}",
++    },
++    Plugin {
++        name: "wintools",
++        title: Tr("WinTools", "WinTools", "WinTools", "WinTools", "WinTools"), desc: Tr("Инструменты WinRust, включая текстовый редактор.", "WinRust tools including the text editor.", "WinRust tools including the text editor.", "WinRust tools including the text editor.", "WinRust tools including the text editor."),
++        warn: Tr("Инструменты WinRust, включая текстовый редактор.", "WinRust tools including the text editor.", "WinRust tools including the text editor.", "WinRust tools including the text editor.", "WinRust tools including the text editor."), group: APPS,
++        installed: || installed("wintools"),
++        actions: Some((|| add_files("wintools"), || remove_files("wintools"))),
++        bulk: true, settings: false, glyph: "\u{E70F}",
+     },
+     Plugin {
+         name: "photoview",
+-        title: Tr("Просмотр фото", "Photo viewer", "フォト ビューアー", "Visualizador de fotos", "图片查看器"),
+-        group: APPS,
+-        desc: Tr("Просмотр фото: открывается мгновенно, листает папку стрелками, учитывает поворот из EXIF. Появляется в «Открыть с помощью» (по умолчанию не назначается).", "Photo viewer: opens instantly, browses the folder with the arrow keys, honors EXIF rotation. Appears in 'Open with' (not set as the default).", "フォト ビューアー: 一瞬で開き、矢印キーでフォルダー内を移動し、EXIF の回転情報に対応します。「プログラムから開く」に表示されます (既定にはなりません)。", "Visualizador de fotos: abre na hora, percorre a pasta com as setas e respeita a rotação EXIF. Aparece em 'Abrir com' (não vira o padrão).", "图片查看器：瞬间打开，用方向键浏览整个文件夹，遵循 EXIF 旋转信息。会出现在「打开方式」里（不会设为默认程序）。"),
+-        warn: Tr("Программа добавляется в «Открыть с помощью» для jpg, png, bmp, gif, tiff, webp, heic, avif. Приложением по умолчанию её делаете вы сами в Параметрах.", "The program is added to 'Open with' for jpg, png, bmp, gif, tiff, webp, heic, avif. You make it the default app yourself in Settings.", "jpg、png、bmp、gif、tiff、webp、heic、avif の「プログラムから開く」にプログラムが追加されます。既定のアプリにするのは設定で自分で行ってください。", "O programa é adicionado a 'Abrir com' para jpg, png, bmp, gif, tiff, webp, heic e avif. Você mesmo o define como app padrão nas Configurações.", "程序会被加入 jpg、png、bmp、gif、tiff、webp、heic、avif 的「打开方式」。要不要设为默认应用，由你在「设置」里决定。"),
+-        installed: || pv_dir().join("photoview.exe").is_file(),
+-        actions: Some((pv_install, pv_uninstall)),
+-        settings: false,
+-        bulk: true,
+-        glyph: "\u{E91B}", // picture
+-    },
+-    Plugin {
+-        name: "rust-settings",
+-        title: Tr("Параметры", "Settings", "設定", "Configurações", "设置"),
+-        group: APPS,
+-        desc: Tr("Параметры на Rust: экран (разрешение, частота), звук (громкость), тема, о системе. Win+I и меню панели открывают их, а не Параметры Windows, поэтому Проводник не нужен. Остальные разделы открывают системные.", "Settings in Rust: display (resolution, refresh rate), sound (volume), theme, about. Win+I and the bar menus open it instead of Windows Settings, so Explorer is not needed. Other pages open the system ones.", "Rust 製の設定: ディスプレイ (解像度、リフレッシュ レート)、サウンド (音量)、テーマ、バージョン情報。Win+I とバーのメニューが Windows の設定の代わりにこれを開くため、エクスプローラーは不要です。その他のページはシステムの設定を開きます。", "Configurações em Rust: tela (resolução, taxa de atualização), som (volume), tema, sobre. Win+I e os menus da barra a abrem no lugar das Configurações do Windows, então o Explorer não é necessário. As outras páginas abrem as do sistema.", "用 Rust 写的设置：显示（分辨率、刷新率）、声音（音量）、主题、关于。Win+I 和栏上的菜单会打开它而不是 Windows 设置，因此不需要资源管理器。其它页面仍然打开系统自带的。"),
+-        warn: Tr("Ничего системного не меняется: файл в Program Files и ярлык «WinRust Settings» в меню Пуск. Win+I начинает открывать их; удалите плагин, и всё вернётся.", "Nothing in the system is changed: a file in Program Files and a 'WinRust Settings' Start menu shortcut. Win+I starts opening this window; uninstall the plugin and it goes back.", "システムは何も変更されません: Program Files 内のファイルと、スタート メニューの「WinRust Settings」ショートカットのみです。Win+I でこのウィンドウが開くようになります。プラグインをアンインストールすると元に戻ります。", "Nada no sistema é alterado: um arquivo em Program Files e um atalho 'WinRust Settings' no menu Iniciar. O Win+I passa a abrir esta janela; desinstale o plugin e ele volta ao normal.", "不更改系统里的任何东西：只在 Program Files 里放一个文件，并建一个「WinRust Settings」开始菜单快捷方式。Win+I 会开始打开这个窗口；卸载插件后就会恢复原状。"),
+-        installed: || st_dir().join("rust-settings.exe").is_file(),
+-        actions: Some((st_install, st_uninstall)),
+-        settings: false,
+-        bulk: true,
+-        glyph: "\u{E713}", // settings
+-    },
+-    Plugin {
+-        name: "rust-shortcuts",
+-        title: Tr("Горячие клавиши", "Shortcuts", "ショートカット", "Atalhos", "快捷键设置"),
+-        group: APPS,
+-        desc: Tr("Настройка горячих клавиш для всех установленных программ WinRust: глобальные и внутри окон, с проверкой конфликтов.", "Shortcut settings for every installed WinRust tool: global and in-window keys, with conflict checks.", "インストール済みのすべての WinRust ツールのショートカット設定: グローバルとウィンドウ内、競合チェック付き。", "Configuração de atalhos para todos os programas da WinRust instalados: globais e por janela, com detecção de conflitos.", "为所有已安装的 WinRust 工具调整快捷键：涵盖全局热键与窗口内快捷键，并支持冲突检测。"),
+-        warn: Tr("Ничего системного не меняется: файл в Program Files и ярлык «WinRust Shortcuts» в меню Пуск.", "Nothing in the system is changed: a file in Program Files and a 'WinRust Shortcuts' Start menu shortcut.", "システムは何も変更されません: Program Files 内のファイルと、スタート メニューの「WinRust Shortcuts」ショートカットのみです。", "Nada no sistema é alterado: um arquivo em Program Files e um atalho 'WinRust Shortcuts' no menu Iniciar.", "不更改系统里的任何东西：只在 Program Files 里放一个文件，并建一个「WinRust Shortcuts」开始菜单快捷方式。"),
+-        installed: || ks_dir().join("rust-shortcuts.exe").is_file(),
+-        actions: Some((ks_install, ks_uninstall)),
+-        settings: false,
+-        bulk: true,
+-        glyph: "\u{E765}", // keyboard
+-    },
+-    Plugin {
+-        name: "rust-explorer-app",
+-        title: Tr("Файловый менеджер", "File manager", "ファイル マネージャー", "Gerenciador de arquivos", "文件管理器"),
+-        group: APPS,
+-        desc: Tr("Только файловый менеджер rust-explorer: ярлык «WinRust Explorer» в меню Пуск рядом с обычной панелью задач Windows. Проводник не заменяется, topbar не нужен.", "Just the rust-explorer file manager: a 'WinRust Explorer' Start menu shortcut next to the regular Windows taskbar. Explorer is not replaced, topbar is not needed.", "ファイル マネージャー rust-explorer のみ: 通常の Windows タスク バーと一緒に使える「WinRust Explorer」のスタート メニュー ショートカットです。エクスプローラーは置き換えず、topbar も不要です。", "Só o gerenciador de arquivos rust-explorer: um atalho 'WinRust Explorer' no menu Iniciar, ao lado da barra de tarefas normal do Windows. O Explorer não é substituído e o topbar não é necessário.", "仅安装 rust-explorer 文件管理器：在开始菜单中添加「WinRust Explorer」快捷方式，与常规 Windows 任务栏一起使用。不替换资源管理器，也不需要 topbar。"),
+-        warn: Tr("Ничего системного не меняется: файл в Program Files и ярлык в меню Пуск.", "Nothing in the system changes: a file in Program Files and a Start menu shortcut.", "システムは何も変更しません: Program Files のファイルとスタート メニューのショートカットだけです。", "Nada no sistema muda: um arquivo em Arquivos de Programas e um atalho no menu Iniciar.", "不更改任何系统设置：仅在 Program Files 中放置文件并添加开始菜单快捷方式。"),
+-        installed: || files_dir().join(FILES_EXE).is_file(),
+-        actions: Some((files_install, files_uninstall)),
+-        settings: false,
+-        bulk: false, // an extra: never part of "install everything"
+-        glyph: "\u{E8B7}", // folder
+-    },
+-    Plugin {
+-        name: "wintools",
+-        title: Tr("Блокнот, Калькулятор и др.", "Notepad, Calculator & co.", "メモ帳、電卓など", "Bloco de Notas, Calculadora e mais", "记事本、计算器等"),
+-        group: REPLACE,
+-        desc: Tr("Свои Блокнот, Калькулятор, редактор реестра, Просмотр событий, Диспетчер устройств, Управление дисками, плеер и уведомления: ярлыки «WinRust …» в меню Пуск.", "Own Notepad, Calculator, Registry Editor, Event Viewer, Device Manager, Disk Management, media player and notifications: 'WinRust ...' Start menu shortcuts.", "独自のメモ帳、電卓、レジストリ エディター、イベント ビューアー、デバイス マネージャー、ディスクの管理、メディア プレーヤー、通知: スタート メニューの「WinRust …」ショートカットです。", "Bloco de Notas, Calculadora, Editor do Registro, Visualizador de Eventos, Gerenciador de Dispositivos, Gerenciamento de Disco, player e notificações próprios: atalhos 'WinRust ...' no menu Iniciar.", "自带的记事本、计算器、注册表编辑器、事件查看器、设备管理器、磁盘管理、媒体播放器和通知：开始菜单中的「WinRust …」快捷方式。"),
+-        warn: Tr("Блокнот, Калькулятор, regedit, Просмотр событий, Диспетчер устройств, Управление дисками и Windows Media Player будут ЗАМЕНЕНЫ на программы WinRust (через реестр, системные файлы не меняются). Удаление wintools всё возвращает.", "Notepad, Calculator, regedit, Event Viewer, Device Manager, Disk Management and Windows Media Player will be REPLACED by the WinRust ones (through the registry, system files stay). Uninstalling wintools brings them back.", "メモ帳、電卓、regedit、イベント ビューアー、デバイス マネージャー、ディスクの管理、Windows Media Player は WinRust のものに置き換えられます (レジストリ経由、システム ファイルは変更しません)。wintools を削除すると元に戻ります。", "Bloco de Notas, Calculadora, regedit, Visualizador de Eventos, Gerenciador de Dispositivos, Gerenciamento de Disco e Windows Media Player serão SUBSTITUÍDOS pelos do WinRust (pelo registro, os arquivos do sistema não mudam). Desinstalar o wintools restaura tudo.", "记事本、计算器、regedit、事件查看器、设备管理器、磁盘管理和 Windows Media Player 将被 WinRust 版本替换（通过注册表，系统文件不变）。卸载 wintools 即可恢复。"),
+-        installed: || wt_dir().join("wintools.exe").is_file(),
+-        actions: Some((wt_install, wt_uninstall)),
+-        settings: false,
+-        bulk: false, // new and barely tried: only on request
+-        glyph: "\u{E71D}", // apps
+-    },
+-    Plugin {
+-        name: "debloat",
+-        title: Tr("Отключить лишнее", "Turn off the junk", "不要な機能をオフ", "Desativar o lixo", "关闭多余功能"),
+-        group: CLEANUP,
+-        desc: Tr("Отключает мусор Windows: телеметрию, Copilot, Recall, рекламу в Пуске, фон Edge. Только обратимое, старые значения запоминаются.", "Disables Windows junk: telemetry, Copilot, Recall, Start menu ads, the Edge background. Reversible changes only, old values are remembered.", "Windows の不要なものを無効にします: テレメトリ、Copilot、Recall、スタート メニューの広告、Edge のバックグラウンド動作。元に戻せる変更のみで、元の値は記憶されます。", "Desativa o lixo do Windows: telemetria, Copilot, Recall, anúncios no menu Iniciar, o segundo plano do Edge. Apenas alterações reversíveis; os valores antigos são lembrados.", "关闭 Windows 的垃圾功能：遥测、Copilot、Recall、开始菜单广告、后台 Edge。只做可逆的改动，旧值会被记住。"),
+-        warn: Tr("Будут ОТКЛЮЧЕНЫ несколько служб (телеметрия, карты, отчёты об ошибках, диагностика и средства устранения неполадок, AI Fabric) и выставлены политики реестра (Copilot, Recall, реклама, фон Edge; Edge покажет «управляется организацией»). Старые значения сохраняются, uninstall debloat возвращает всё. Приложения не удаляются.", "Several services will be DISABLED (telemetry, maps, error reporting, diagnostics and troubleshooters, AI Fabric) and registry policies set (Copilot, Recall, ads, Edge background; Edge will show 'managed by your organization'). Old values are saved, uninstall debloat restores everything. No apps are removed.", "いくつかのサービス (テレメトリ、マップ、エラー報告、診断とトラブルシューティング ツール、AI Fabric) が無効になり、レジストリ ポリシー (Copilot、Recall、広告、Edge のバックグラウンド動作) が設定されます (Edge には「組織によって管理されています」と表示されます)。元の値は保存され、debloat をアンインストールするとすべて元に戻ります。アプリは削除されません。", "Vários serviços serão DESATIVADOS (telemetria, mapas, relatório de erros, diagnósticos e solucionadores de problemas, AI Fabric) e políticas de registro serão definidas (Copilot, Recall, anúncios, segundo plano do Edge; o Edge mostrará 'gerenciado pela sua organização'). Os valores antigos são salvos; desinstalar o debloat restaura tudo. Nenhum app é removido.", "将停用若干服务（遥测、地图、错误报告、诊断与疑难解答、AI Fabric），并设置注册表策略（Copilot、Recall、广告、后台 Edge；Edge 会显示「由你的组织管理」）。旧值会被保存，卸载 debloat 会全部还原。不会删除任何应用。"),
+-        installed: || db_dir().join("debloat.exe").is_file(),
+-        actions: Some((db_install, db_uninstall)),
+-        settings: false,
+-        bulk: false, // changes system behaviour: only on request, never as part of "install everything"
+-        glyph: "\u{EA18}", // shield
+-    },
+-    Plugin {
+-        name: "purge",
+-        title: Tr("Удалить приложения", "Remove apps", "アプリを削除", "Remover apps", "移除应用"),
+-        group: CLEANUP,
+-        desc: Tr("БЕЗВОЗВРАТНО удаляет предустановленный мусор, как Tiny11: Clipchamp, Новости, Погода, Xbox-оверлеи, Teams, Cortana, виджеты, Skype, Solitaire и др., а также задачи телеметрии. Отката нет.", "PERMANENTLY removes the bundled junk like Tiny11 does: Clipchamp, News, Weather, Xbox overlays, Teams, Cortana, Widgets, Skype, Solitaire and more, plus telemetry tasks. There is no undo.", "Tiny11 のように、プリインストールの不要なアプリを完全に削除します: Clipchamp、ニュース、天気、Xbox オーバーレイ、Teams、Cortana、ウィジェット、Skype、ソリティアなどと、テレメトリ タスク。元に戻すことはできません。", "Remove DE VEZ o lixo pré-instalado, como o Tiny11 faz: Clipchamp, Notícias, Clima, sobreposições do Xbox, Teams, Cortana, Widgets, Skype, Paciência e mais, além de tarefas de telemetria. Não há como desfazer.", "像 Tiny11 那样永久移除捆绑的垃圾：Clipchamp、新闻、天气、Xbox 覆盖层、Teams、Cortana、小组件、Skype、纸牌等等，还有遥测任务。无法撤销。"),
+-        warn: Tr("НЕОБРАТИМО: приложения будут удалены для всех пользователей и из образа (новые пользователи их тоже не получат), задачи телеметрии удалены. Вернуть можно только из Store или winget. Магазин, Параметры, Пуск, Калькулятор, Фото и среды выполнения не затрагиваются. OneDrive и Edge не входят: purge.exe --apply --onedrive --edge. Сначала посмотрите список: purge.exe без параметров ничего не меняет.", "IRREVERSIBLE: apps are removed for all users and from the image (new users will not get them), telemetry tasks are deleted. They come back only from the Store or winget. The Store, Settings, Start, Calculator, Photos and runtimes are not touched. OneDrive and Edge are not included: purge.exe --apply --onedrive --edge. Look at the list first: purge.exe with no arguments changes nothing.", "元に戻せません: アプリはすべてのユーザーから、およびイメージから削除され (新しいユーザーにも入りません)、テレメトリ タスクも削除されます。復活するのは Store または winget からのみです。Store、設定、スタート、電卓、フォト、ランタイムは対象外です。OneDrive と Edge は含まれません: purge.exe --apply --onedrive --edge。まず一覧を確認してください: 引数なしの purge.exe は何も変更しません。", "IRREVERSÍVEL: os apps são removidos para todos os usuários e da imagem (novos usuários não os receberão) e as tarefas de telemetria são excluídas. Eles só voltam pela Store ou pelo winget. A Store, as Configurações, o Iniciar, a Calculadora, o Fotos e os runtimes não são afetados. OneDrive e Edge não estão incluídos: purge.exe --apply --onedrive --edge. Veja a lista primeiro: o purge.exe sem argumentos não altera nada.", "不可逆：应用会对所有用户并从镜像中移除（新用户也不会再得到它们），遥测任务会被删除。只能从应用商店或 winget 装回来。应用商店、设置、开始菜单、计算器、照片和运行库不受影响。不包括 OneDrive 和 Edge：`purge.exe --apply --onedrive --edge`。先看清单：不带参数的 purge.exe 不会改动任何东西。"),
+-        installed: || pu_dir().join("purge.exe").is_file(),
+-        actions: Some((pu_install, pu_uninstall)),
+-        settings: false,
+-        bulk: false, // destructive and permanent: only on request, never as part of "install everything"
+-        glyph: "\u{E74D}", // delete
++        title: Tr("Фотографии", "Photos", "Photos", "Photos", "Photos"), desc: Tr("Просмотр изображений.", "Image viewer.", "Image viewer.", "Image viewer.", "Image viewer."),
++        warn: Tr("Просмотр изображений.", "Image viewer.", "Image viewer.", "Image viewer.", "Image viewer."), group: APPS,
++        installed: || installed("photoview"),
++        actions: Some((|| add_files("photoview"), || remove_files("photoview"))),
++        bulk: true, settings: false, glyph: "\u{EB9F}",
++    },
++    Plugin {
++        name: "rs-wallpaper",
++        title: Tr("Видеообои", "Wallpaper", "Wallpaper", "Wallpaper", "Wallpaper"), desc: Tr("Воспроизведение видеообоев из параметров WinRust.", "Play video wallpapers from WinRust Settings.", "Play video wallpapers from WinRust Settings.", "Play video wallpapers from WinRust Settings.", "Play video wallpapers from WinRust Settings."),
++        warn: Tr("Воспроизведение видеообоев из параметров WinRust.", "Play video wallpapers from WinRust Settings.", "Play video wallpapers from WinRust Settings.", "Play video wallpapers from WinRust Settings.", "Play video wallpapers from WinRust Settings."), group: APPS,
++        installed: || installed("rs-wallpaper"),
++        actions: Some((|| add_files("rs-wallpaper"), || remove_files("rs-wallpaper"))),
++        bulk: true, settings: false, glyph: "\u{E91B}",
++    },
++    Plugin {
++        name: "wisp",
++        title: Tr("Курсоры Wisp","Wisp cursors","Wisp","Wisp","Wisp"),
++        desc: Tr("Схема Mocha для 17 типов указателя, включая две анимации.","Mocha for 17 pointer roles, including two animations.","Wisp Mocha","Wisp Mocha","Wisp Mocha"),
++        warn: Tr("Применить курсоры Wisp Mocha.","Apply Wisp Mocha cursors.","Wisp","Wisp","Wisp"), group: APPS,
++        installed: || installed("wisp"),
++        actions: Some((|| add_files("wisp"), || remove_files("wisp"))),
++        bulk: true, settings: false, glyph: "\u{E7C9}",
++    },
++    Plugin {
++        name: "rust-explorer",
++        title: Tr("Рабочий стол", "Desktop", "Desktop", "Desktop", "Desktop"), desc: Tr("При следующем входе в эту учётную запись вместо Explorer запустятся рабочий стол WinRust и панель Smooth. Резервные копии не создаются.", "Next sign-in replaces the Explorer shell for this account with WinRust and Smooth. No backups are made.", "Next sign-in replaces the Explorer shell for this account with WinRust and Smooth. No backups are made.", "Next sign-in replaces the Explorer shell for this account with WinRust and Smooth. No backups are made.", "Next sign-in replaces the Explorer shell for this account with WinRust and Smooth. No backups are made."),
++        warn: Tr("При следующем входе в эту учётную запись вместо Explorer запустятся рабочий стол WinRust и панель Smooth. Резервные копии не создаются.", "Next sign-in replaces the Explorer shell for this account with WinRust and Smooth. No backups are made.", "Next sign-in replaces the Explorer shell for this account with WinRust and Smooth. No backups are made.", "Next sign-in replaces the Explorer shell for this account with WinRust and Smooth. No backups are made.", "Next sign-in replaces the Explorer shell for this account with WinRust and Smooth. No backups are made."), group: SHELL,
++        installed: || installed("rust-explorer"),
++        actions: Some((|| add_files("rust-explorer"), || remove_files("rust-explorer"))),
++        bulk: true, settings: false, glyph: "\u{E7F4}",
+     },
+ ];
+-
+ static BUSY: AtomicBool = AtomicBool::new(false);
+ static JOB: AtomicUsize = AtomicUsize::new(usize::MAX); // what BUSY is working on: plugin index, or PLUGINS.len() = rollback
+ static INSTALLED: [AtomicBool; PLUGINS.len()] = [const { AtomicBool::new(false) }; PLUGINS.len()];
+ /// Installed components whose files differ from the copies this installer carries: the Update page offers only these (#1411).
+ static STALE: [AtomicBool; PLUGINS.len()] = [const { AtomicBool::new(false) }; PLUGINS.len()];
++fn owned_for_cursor()->bool{installed(RUST_EXPLORER) && winrust_common::reg::get_text(r"HKCU\Control Panel\Cursors","").is_some_and(|n|n=="Wisp"||n=="Wisp Mocha")}
+ fn refresh() {
+-    let mut check = update::StaleCheck::new();
+     for ((p, f), stale) in PLUGINS.iter().zip(&INSTALLED).zip(&STALE) {
+         let on = (p.installed)();
+         f.store(on, Relaxed);
+-        stale.store(on && p.actions.is_some() && p.bulk && check.is_stale(p.name), Relaxed);
++        stale.store((on || (p.name=="wisp" && owned_for_cursor())) && p.actions.is_some() && p.bulk && hybrid::stale(p.name), Relaxed);
+     }
+ }
+ // Initialized when the window opens. Refreshing installed state preserves the user's checkbox choices.
+@@ -255,28 +210,7 @@
+ 
+ fn main() {
+     let args: Vec<String> = winrust_common::launch::args().skip(1).collect();
+-    if args.first().map(String::as_str) == Some("--apply-uri") {
+-        let raw = args.get(1).map(String::as_str).unwrap_or("");
+-        if let Some(ver) = notify_ui::parse_apply_uri(raw) {
+-            notify_ui::launch_update(&ver);
+-        }
+-        return;
+-    }
+-    if args.first().map(String::as_str) == Some("--notify") {
+-        let ver = args.get(1).map(String::as_str).unwrap_or("latest");
+-        let force = cfg!(debug_assertions) && args.iter().any(|a| a == "--force");
+-        if !notify_ui::show(ver, force) { std::process::exit(NOTIFY_SUPPRESSED as i32); }
+-        return;
+-    }
+-    if args.first().map(String::as_str) == Some("--updater") {
+-        let demo = cfg!(debug_assertions) && args.iter().any(|a| a == "--demo-update");
+-        let apply = args.iter().position(|a| a == "--apply").and_then(|i| args.get(i + 1)).cloned();
+-        updater_ui::run(demo, apply);
+-        return;
+-    }
+-    if !args.is_empty() {
+-        std::process::exit(cli(&args));
+-    }
++    if !args.is_empty() { std::process::exit(hybrid::command(&args)); }
+     refresh();
+     reset_selection();
+     unsafe {
+@@ -291,15 +225,9 @@
+         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+         let mut r = RECT { left: 0, top: 0, right: (WIN_W * s) as i32, bottom: (WIN_H * s) as i32 };
+         AdjustWindowRect(&mut r, style, 0);
+-        let title = wide("WinRust");
++        let title = wide("WinRustSmooth  ·  0.6");
+         let hwnd = CreateWindowExW(0, cls.as_ptr(), title.as_ptr(), style | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, null_mut(), null_mut(), hi, null());
+         winrust_common::icons::apply(hwnd, 1);
+-        let h = hwnd as isize;
+-        thread::spawn(move || {
+-            if update::look_for_update().is_some() {
+-                InvalidateRect(h as HWND, null(), 0);
+-            }
+-        });
+         DwmSetWindowAttribute(hwnd, 20, &1i32 as *const i32 as *const _, 4); // dark title bar
+         DwmSetWindowAttribute(hwnd, 35, &ui::HEAD as *const u32 as *const _, 4); // caption colour = the header's (Win11; ignored on Win10)
+         let mut m: MSG = zeroed();
+diff --git a/src/selection.rs b/src/selection.rs
+--- a/src/selection.rs
++++ b/src/selection.rs
+@@ -26,18 +26,18 @@
+ }
+ 
+ /// What the window's button does with the switches: (to remove, to install). A switch says "I want this installed", so
+-/// only the difference is touched. `rows` is in install order; removal runs backwards (rust-explorer before topbar).
++/// only the difference is touched. `rows` is in install order; removal runs backwards (rust-explorer before smooth).
+ pub(crate) fn plan(rows: &[usize], installed: impl Fn(usize) -> bool, wanted: impl Fn(usize) -> bool) -> (Vec<usize>, Vec<usize>) {
+     let remove = rows.iter().rev().copied().filter(|&i| installed(i) && !wanted(i)).collect();
+     let install = rows.iter().copied().filter(|&i| !installed(i) && wanted(i)).collect();
+     (remove, install)
+ }
+ 
+-/// A switch that drags another along: rust-explorer needs topbar (on pulls topbar on, topbar off pulls rust-explorer off).
++/// A switch that drags another along: rust-explorer needs smooth (on pulls smooth on, smooth off pulls rust-explorer off).
+ pub(crate) fn linked(name: &str, on: bool) -> Option<(&'static str, bool)> {
+     match (name, on) {
+-        (RUST_EXPLORER, true) => Some(("topbar", true)),
+-        ("topbar", false) => Some((RUST_EXPLORER, false)),
++        (RUST_EXPLORER, true) => Some(("smooth", true)),
++        ("smooth", false) => Some((RUST_EXPLORER, false)),
+         _ => None,
+     }
+ }
+@@ -46,7 +46,7 @@
+ pub(crate) type Dragged = Option<(usize, usize, bool)>;
+ 
+ /// The other switch to set after `i` was clicked, and what to remember. A second click on `i` puts back what the first
+-/// one dragged along: without it, topbar off and on again left the Explorer replacement marked for removal.
++/// one dragged along: without it, smooth off and on again left the Explorer replacement marked for removal.
+ pub(crate) fn drag(memory: Dragged, i: usize, link: Option<(usize, bool)>, ticked: impl Fn(usize) -> bool) -> (Option<(usize, bool)>, Dragged) {
+     match (memory, link) {
+         (Some((by, other, was)), _) if by == i => (Some((other, was)), None),
+@@ -94,10 +94,10 @@
+ 
+     #[test]
+     fn install_order_expands_defaults_and_deduplicates_in_table_order() {
+-        let plugins = ["rust-search", "topbar", RUST_EXPLORER, "purge"];
++        let plugins = ["rust-search", "smooth", RUST_EXPLORER, "purge"];
+         let defaults = || [0, 1].into_iter();
+         let find = |name: &str| plugins.iter().position(|&plugin| plugin == name);
+-        assert_eq!(install_order(&[RUST_EXPLORER, "all", "topbar"], defaults, find), Ok(vec![0, 1, 2]));
++        assert_eq!(install_order(&[RUST_EXPLORER, "all", "smooth"], defaults, find), Ok(vec![0, 1, 2]));
+         assert_eq!(install_order(&["purge", "unknown"], defaults, find), Err("unknown"));
+     }
+ 
+@@ -112,15 +112,15 @@
+     }
+ 
+     #[test]
+-    fn explorer_and_topbar_go_together() {
+-        assert_eq!(linked(RUST_EXPLORER, true), Some(("topbar", true)));
+-        assert_eq!(linked("topbar", false), Some((RUST_EXPLORER, false)));
+-        assert_eq!(linked("topbar", true), None);
++    fn explorer_and_smooth_go_together() {
++        assert_eq!(linked(RUST_EXPLORER, true), Some(("smooth", true)));
++        assert_eq!(linked("smooth", false), Some((RUST_EXPLORER, false)));
++        assert_eq!(linked("smooth", true), None);
+     }
+ 
+     #[test]
+     fn a_second_click_puts_the_dragged_switch_back() {
+-        // 0 = topbar, 1 = explorer, both on: topbar off drags explorer off, topbar on brings it back
++        // 0 = smooth, 1 = explorer, both on: smooth off drags explorer off, smooth on brings it back
+         let (set, memory) = drag(None, 0, Some((1, false)), |_| true);
+         assert_eq!((set, memory), (Some((1, false)), Some((0, 1, true))));
+         assert_eq!(drag(memory, 0, None, |_| false), (Some((1, true)), None));
+@@ -134,7 +134,7 @@
+     #[test]
+     fn fresh_install_does_not_replace_explorer_by_default() {
+         assert!(!selected_by_default(RUST_EXPLORER, false));
+-        assert!(selected_by_default("topbar", false));
++        assert!(selected_by_default("smooth", false));
+         assert!(selected_by_default("rust-search", false));
+     }
+ 
+@@ -145,7 +145,7 @@
+ 
+     #[test]
+     fn window_starts_as_the_system_is_and_a_fresh_one_with_harmless_tools() {
+-        for name in ["rust-search", "rtaskmgr-win32", "topbar", RUST_EXPLORER, "debloat", "purge", "future-plugin"] {
++        for name in ["rust-search", "rtaskmgr-win32", "smooth", RUST_EXPLORER, "debloat", "purge", "future-plugin"] {
+             assert!(!preselected(name, false, true), "{name}");
+             assert!(preselected(name, true, false), "{name}");
+         }
+@@ -162,7 +162,7 @@
+             assert_eq!(update_action(name, false, false), Confirm);
+             assert_eq!(update_action(name, false, true), action);
+         }
+-        assert_eq!(update_action("topbar", true, false), Install);
++        assert_eq!(update_action("smooth", true, false), Install);
+         assert_eq!(update_action("extra", false, false), Confirm);
+         assert_eq!(update_action("extra", false, true), Install);
+     }
+diff --git a/src/session_update.rs b/src/session_update.rs
+new file mode 100644
+--- /dev/null
++++ b/src/session_update.rs
+@@ -0,0 +1,88 @@
++//! Per-user folder routing and an in-session upgrade of our own layout process.
++use super::*;
++use winrust_common::{reg,proc};
++use windows_sys::Win32::{UI::Shell::*,System::Threading::*};
++
++fn route()->String {format!("\"{}\" \"%1\"",bin().join("rust-explorer.exe").display())}
++fn keys()->impl Iterator<Item=String>{
++    ["Directory","Drive","Folder"].into_iter().map(|n|format!(r"HKCU\Software\Classes\{n}\shell"))
++}
++pub fn routed()->bool{
++    keys().all(|k|reg::get_text(&k,"").as_deref()==Some("open") &&
++        reg::get_text(&format!(r"{k}\open\command"),"")==Some(route()))
++}
++pub fn folders(enable:bool)->Result<(),String>{
++    let cmd=route();
++    if enable{
++        for k in keys(){
++            let action=format!(r"{k}\open\command");
++            if reg::get_text(&action,"").is_some_and(|s|!s.is_empty()&&s!=cmd) ||
++               reg::get_text(&action,"DelegateExecute").is_some_and(|s|!s.is_empty()) {
++                return Err(format!("Custom open command · {k}"));
++            }
++        }
++    }
++    for k in keys(){
++        let action=format!(r"{k}\open\command");
++        if enable{
++            if !(reg::set_text(&action,"",&cmd)&&reg::set_text(&action,"DelegateExecute","")&&reg::set_text(&k,"","open")){
++                return Err(format!("Cannot register Rust Explorer · {k}"));
++            }
++        }else if reg::get_text(&action,"")==Some(cmd.clone()){
++            reg::delete_value(&action,"");
++            if reg::get_text(&action,"DelegateExecute").as_deref()==Some(""){reg::delete_value(&action,"DelegateExecute");}
++            if reg::get_text(&k,"").as_deref()==Some("open"){
++                if reg::get_text(&format!(r"{k}\openindopus\command"),"").is_some(){reg::set_text(&k,"","openindopus");}
++                else{reg::delete_value(&k,"");}
++            }
++        }
++    }
++    unsafe{SHChangeNotify(SHCNE_ASSOCCHANGED as i32,SHCNF_IDLIST,null(),null());}
++    if enable&&!routed(){return Err("Folder registration failed".into());}
++    Ok(())
++}
++// Each process must be our exact path and session. The user's separate CuteBorders stays untouched.
++pub fn local(name:&str)->Option<u32>{
++    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
++    let (mut me,mut other)=(0,0);
++    if unsafe{ProcessIdToSessionId(std::process::id(),&mut me)}==0{return None;}
++    proc::pids(name).into_iter().find(|&pid|unsafe{ProcessIdToSessionId(pid,&mut other)!=0}&&me==other&&proc::exe_path(pid).map(PathBuf::from)==Some(bin().join(name)))
++}
++pub fn refresh_layout(prior:Option<u32>)->Result<(),String>{
++    let Some(parent)=local("rs-shell.exe") else{return Ok(());};
++    let file="cute-borders.exe";
++
++    let mut next=Command::new(bin().join(file)).arg(parent.to_string()).current_dir(bin())
++        .creation_flags(0x08000000).spawn().map_err(|e|e.to_string())?;
++    thread::sleep(std::time::Duration::from_millis(350));
++    if next.try_wait().map_err(|e|e.to_string())?.is_some(){return Err("Layout engine failed to start".into());}
++    if let Some(pid)=prior{
++        unsafe{
++            let h=OpenProcess(PROCESS_TERMINATE|PROCESS_QUERY_LIMITED_INFORMATION|0x00100000,0,pid);
++            if !h.is_null(){
++                if proc::exe_path(pid).is_some_and(|p|[bin().join(file),bin().join("cute-borders.exe.retiring")].contains(&PathBuf::from(p))){
++                    if TerminateProcess(h,0)!=0{WaitForSingleObject(h,1200);}
++                }
++                CloseHandle(h);
++            }
++        }
++    }
++    let _=fs::remove_file(bin().join("cute-borders.exe.retiring"));
++    Ok(())
++}
++pub fn replace(path:&Path,tmp:&Path)->std::io::Result<()>{
++    let Err(original)=fs::rename(tmp,path) else{return Ok(());};
++    let name=path.file_name().unwrap_or_default().to_string_lossy();
++    if !matches!(name.as_ref(),"WinRust.exe"|"rs-shell.exe"|"smooth.exe"|"cute-borders.exe") || !path.is_file(){return Err(original);}
++    // Keep mapped images valid until their sessions exit. No file copies or backups.
++    let old=path.with_extension("exe.retiring");
++    if old.exists(){fs::remove_file(&old)?;}
++    fs::rename(path,&old)?;
++    if let Err(e)=fs::rename(tmp,path){
++        fs::rename(&old,path)?;
++        return Err(e);
++    }
++    let _=fs::remove_file(&old);
++    Ok(())
++}
++
+diff --git a/src/ui/actions.rs b/src/ui/actions.rs
+--- a/src/ui/actions.rs
++++ b/src/ui/actions.rs
+@@ -42,22 +42,6 @@
+     });
+ }
+ 
+-/// The switch in the search's settings. Off the UI thread: with the search installed, services and the launcher change at once.
+-pub(crate) fn switch_windows_search(hwnd: HWND) {
+-    if BUSY.swap(true, Relaxed) {
+-        return;
+-    }
+-    let h = hwnd as isize;
+-    thread::spawn(move || {
+-        *MSG.lock().unwrap() = match set_keep_windows_search(!keep_windows_search()) {
+-            Ok(()) => (String::new(), true),
+-            Err(e) => (tf!("Ошибка: {e}", "Error: {e}", ja: "エラー: {e}", pt: "Erro: {e}", zh: "错误：{e}", es: "Error: {e}", de: "Fehler: {e}", fr: "Erreur : {e}", tr: "Hata: {e}", tw: "錯誤：{e}", uk: "Помилка: {e}"), false),
+-        };
+-        BUSY.store(false, Relaxed);
+-        unsafe { InvalidateRect(h as HWND, null(), 0) };
+-    });
+-}
+-
+ /// The job ended (WM_DONE): the done page.
+ pub(crate) unsafe fn finished(hwnd: HWND) {
+     KillTimer(hwnd, 1);
+@@ -74,15 +58,19 @@
+ }
+ 
+ pub(crate) fn apply_steps(h: isize, steps: Vec<(usize, bool)>, update: bool) -> Result<String, String> {
++    if steps.iter().any(|(_,on)| *on) {
++        prepare()?;
++        if let Ok(exe)=env::current_exe(){let _=Command::new(exe).arg("--fetch").creation_flags(0x08000000).spawn();}
++    }
+     *STEPS.lock().unwrap() = steps.clone();
+-    let (mut added, mut removed, mut failed, mut warned) = (Vec::new(), Vec::new(), Vec::new(), false);
++    let (mut added, mut removed, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+     for (i, install) in steps {
++        if !failed.is_empty() && (PLUGINS[i].name == RUST_EXPLORER || !install) {break;}
+         JOB.store(i, Relaxed);
+         unsafe { InvalidateRect(h as HWND, null(), 0) };
+         let r = if install { install_plugin(i) } else { uninstall_plugin(i) };
+         match r {
+             Ok(_) => {
+-                warned |= !WARN.lock().unwrap().is_empty(); // each step clears the list first
+                 if install { added.push(PLUGINS[i].title.get()) } else { removed.push(PLUGINS[i].title.get()) }
+                 RESULTS.lock().unwrap().push((i, install, None));
+             }
+@@ -105,8 +93,14 @@
+     if !failed.is_empty() {
+         return Err(format!("{}.{}", failed.join("; "), if done.is_empty() { String::new() } else { format!(" {done}.") }));
+     }
+-    let note = if warned { t!(" Есть предупреждения (см. %ProgramData%\\plugin-launcher\\install.log).", " There are warnings (see %ProgramData%\\plugin-launcher\\install.log).", ja: " 警告があります (%ProgramData%\\plugin-launcher\\install.log を参照)。", pt: " Há avisos (veja %ProgramData%\\plugin-launcher\\install.log).", zh: " 有警告（见 %ProgramData%\\plugin-launcher\\install.log）。", es: " Hay advertencias (consulta %ProgramData%\\plugin-launcher\\install.log).", de: " Es gibt Warnungen (siehe %ProgramData%\\plugin-launcher\\install.log).", fr: " Il y a des avertissements (voir %ProgramData%\\plugin-launcher\\install.log).", tr: " Uyarılar var (bkz. %ProgramData%\\plugin-launcher\\install.log).", tw: " 發生警告（請參閱 %ProgramData%\\plugin-launcher\\install.log）。", uk: " Є попередження (див. %ProgramData%\\plugin-launcher\\install.log).") } else { "" };
+-    Ok(format!("{done}.{note}"))
++    if !rows().any(|i| INSTALLED[i].load(Relaxed)) {
++        for n in LICENSES {let _=fs::remove_file(bin().join(n));}
++        let _=fs::remove_file(bin().join("WinRustSmooth.exe"));
++        let setup=bin().join("WinRust.exe");
++        if env::current_exe().ok().as_ref()!=Some(&setup) {let _=fs::remove_file(setup);}
++        let _=fs::remove_dir(bin());
++    }
++    Ok(done)
+ }
+ 
+ /// A purge that has run stays on: unticking it would only delete purge.exe, the apps do not come back.
+@@ -128,7 +122,11 @@
+         return;
+     }
+     match d.act {
+-        Act::Rollback => start(hwnd, PLUGINS.len(), rollback),
++        Act::Rollback => {
++            let h = hwnd as isize;
++            let steps = rows().filter(|&i| INSTALLED[i].load(Relaxed)).map(|i| (i,false)).collect::<Vec<_>>();
++            start(hwnd, PLUGINS.len(), move || apply_steps(h,steps.into_iter().rev().collect(),false))
++        }
+         Act::InstallAll => {
+             let h = hwnd as isize;
+             start(hwnd, STARTING, move || apply(h))
+diff --git a/src/ui/art.rs b/src/ui/art.rs
+--- a/src/ui/art.rs
++++ b/src/ui/art.rs
+@@ -103,18 +103,16 @@
+                 }
+             }
+         }
+-        "debloat" => {
+-            p.poly(&[(80.0, 6.0), (120.0, 20.0), (120.0, 50.0), (112.0, 70.0), (98.0, 85.0), (80.0, 95.0), (62.0, 85.0), (48.0, 70.0), (40.0, 50.0), (40.0, 20.0)], c, 255);
+-            p.line(&[(62.0, 50.0), (76.0, 64.0), (100.0, 36.0)], 7.0, rgb(20, 40, 52));
++        "cute-borders" => {
++            p.round(19.0, 9.0, 105.0, 68.0, 7.0, n, 110);
++            p.round(42.0, 27.0, 102.0, 66.0, 7.0, c, 255);
++            p.round(46.0, 31.0, 94.0, 58.0, 4.0, rgb(25, 39, 53), 255);
++            p.line(&[(55.0,42.0),(130.0,42.0)],2.0,c);
+         }
+-        "purge" => {
+-            for x in [14.0, 64.0, 114.0] {
+-                for y in [12.0, 56.0] {
+-                    p.round(x, y, 34.0, 34.0, 4.0, n, 90);
+-                    p.line(&[(x + 9.0, y + 9.0), (x + 25.0, y + 25.0)], 4.0, c);
+-                    p.line(&[(x + 25.0, y + 9.0), (x + 9.0, y + 25.0)], 4.0, c);
+-                }
+-            }
++        "rs-wallpaper" => {
++            p.round(8.0, 9.0, 144.0, 82.0, 6.0, n, 90);
++            p.poly(&[(12.0,85.0),(55.0,34.0),(90.0,72.0),(117.0,46.0),(148.0,85.0)],c,220);
++            p.round(94.0, 20.0, 18.0, 18.0, 9.0, c, 255);
+         }
+         // a component without its own picture yet
+         _ => ui.text_in(plugin.glyph, b, 40.0, 400, c, DT_CENTER | DT_VCENTER | DT_SINGLELINE, winrust_common::style::icon_face()),
+diff --git a/src/ui/boxes.rs b/src/ui/boxes.rs
+--- a/src/ui/boxes.rs
++++ b/src/ui/boxes.rs
+@@ -48,25 +48,7 @@
+ 
+ thread_local! { pub(crate) static SHOW_DEFAULT: Cell<Option<bool>> = const { Cell::new(None) }; } // computed once per job
+ 
+-/// After installing wintools, when the signed-in user's .txt still opens with another program: Windows lets only the user
+-/// pick the default, so the done page links to Settings > Default apps > WinRust Notepad, where one click sets it.
+-pub(crate) fn show_default_link() -> bool {
+-    SHOW_DEFAULT.with(|c| {
+-        c.get().unwrap_or_else(|| {
+-            let installed = RESULTS.lock().unwrap().iter().any(|(i, install, err)| *install && err.is_none() && PLUGINS[*i].name == "wintools");
+-            let v = installed && !text_default_is_ours();
+-            c.set(Some(v));
+-            v
+-        })
+-    })
+-}
+-
+-/// The user's handler for .txt is WinRust Notepad (UserChoiceLatest on newer Windows 11, else UserChoice).
+-pub(crate) fn text_default_is_ours() -> bool {
+-    let base = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.txt";
+-    let choice = reg_str(&format!(r"{base}\UserChoiceLatest\ProgId"), "ProgId").or_else(|| reg_str(&format!(r"{base}\UserChoice"), "ProgId"));
+-    choice.is_some_and(|p| p.eq_ignore_ascii_case("WinRustText"))
+-}
++pub(crate) fn show_default_link() -> bool { false }
+ 
+ /// On/off switch inside the settings panel's first row.
+ pub(crate) fn switch_box(w: f32) -> Box4 {
+@@ -81,8 +63,8 @@
+ /// Dialog panel and its (cancel, ok) buttons. Grows with the text: warnings must not end in "...".
+ pub(crate) fn dialog_boxes(w: f32) -> (Box4, Box4, Box4) {
+     // shortcut: lines are estimated from the length (wide scripts count double); measure the text if it still gets cut
+-    let lines: usize = DIALOG.with_borrow(|d| d.as_ref().map_or(0, |d| d.text.lines().map(|l| l.chars().map(|c| if c >= '\u{2E80}' { 2 } else { 1 }).sum::<usize>().div_ceil(82).max(1)).sum()));
+-    panel_boxes(w, (lines as f32 * 17.5 + 150.0).clamp(240.0, WIN_H - 16.0))
++    let lines: usize = DIALOG.with_borrow(|d| d.as_ref().map_or(0, |d| d.text.lines().map(|l| l.chars().map(|c| if c >= '\u{2E80}' { 2 } else { 1 }).sum::<usize>().div_ceil(66).max(1)).sum()));
++    panel_boxes(w, (lines as f32 * 20.0 + 160.0).clamp(240.0, WIN_H - 16.0))
+ }
+ 
+ /// The settings panel (one switch) and its (unused, done) buttons: a dialog's, shorter.
+diff --git a/src/ui/desk.rs b/src/ui/desk.rs
+--- a/src/ui/desk.rs
++++ b/src/ui/desk.rs
+@@ -1,7 +1,7 @@
+-//! The page: a small Windows desktop. Every component is a window on it (topbar is the taskbar): a click swaps the grey
++//! The page: a small Windows desktop. Every component is a window on it (smooth is the taskbar): a click swaps the grey
+ use super::*;
+ 
+-pub(crate) const LIT: u32 = rgb(255, 150, 125); // the accent as text on a dark ground
++pub(crate) const LIT: u32 = rgb(200, 188, 255); // the accent as text on a dark ground
+ pub(crate) const SOFT: u32 = rgb(222, 232, 242); // small text on the desktop and the footer
+ pub(crate) const INK: u32 = rgb(52, 59, 66); // text on a grey, not chosen part
+ pub(crate) const GREY: u32 = rgb(154, 163, 173);
+@@ -49,8 +49,8 @@
+             let stale = STALE[i].load(Relaxed);
+             l.faded = !stale;
+             l.on = if stale { PICK[i].load(Relaxed) } else { installed };
+-            if installed && PLUGINS[i].bulk {
+-                l.word = Some((if !stale { t!("Актуально", "Up to date", ja: "最新です", pt: "Atualizado", zh: "已是最新", es: "Al día", de: "Aktuell", fr: "À jour", tr: "Güncel", tw: "已是最新版本", ko: "최신 상태입니다", uk: "Актуально") } else if l.on { t!("Будет обновлён", "Will be updated", ja: "更新されます", pt: "Será atualizado", zh: "将被更新", es: "Se actualizarán", tw: "將會更新", uk: "Буде оновлено") } else { t!("Не меняется", "Left as it is", ja: "変更なし", pt: "Fica como está", zh: "保持不变", es: "Se deja como está", tw: "保持不變", uk: "Не змінюється") }, false));
++            if (installed||stale) && PLUGINS[i].bulk {
++                l.word = Some((if !stale { t!("Актуально", "No changes", ja: "最新です", pt: "Atualizado", zh: "已是最新", es: "Al día", de: "Aktuell", fr: "À jour", tr: "Güncel", tw: "已是最新版本", ko: "최신 상태입니다", uk: "Актуально") } else if l.on { t!("Будет обновлён", "Will be updated", ja: "更新されます", pt: "Será atualizado", zh: "将被更新", es: "Se actualizarán", tw: "將會更新", uk: "Буде оновлено") } else { t!("Не меняется", "Left as it is", ja: "変更なし", pt: "Fica como está", zh: "保持不变", es: "Se deja como está", tw: "保持不變", uk: "Не змінюється") }, false));
+             }
+         } else {
+             l.on = SELECTED[i].load(Relaxed);
+@@ -72,7 +72,7 @@
+ }
+ 
+ pub(crate) fn part_box(name: &str) -> Box4 {
+-    place(name).unwrap_or(if name == "topbar" { [0.0, BAR_T, DESK_W, DESK_H] } else { [0.0; 4] })
++    place(name).unwrap_or(if name == "smooth" { [0.0, BAR_T, DESK_W, DESK_H] } else { [0.0; 4] })
+ }
+ 
+ /// The settings gear: at the right end of the taskbar, in a window's caption before the tick.
+@@ -101,7 +101,7 @@
+     match (rm.len(), add.len()) {
+         (0, 0) if !rows().any(|i| INSTALLED[i].load(Relaxed)) => (t!("Ничего не выбрано", "Nothing selected", ja: "未選択", pt: "Nada selecionado", zh: "未选择", es: "No hay nada seleccionado", tw: "未選取任何項目", uk: "Нічого не вибрано").into(), 3),
+         (0, 0) if any_stale() => (t!("Обновить…", "Update…", ja: "更新…", pt: "Atualizar…", zh: "更新…", es: "Actualización.", tw: "更新…", uk: "Оновити…").into(), 0), // not a dead button on an installed set (#932)
+-        (0, 0) => (t!("Всё актуально", "Up to date", ja: "最新です", pt: "Atualizado", zh: "已是最新", es: "Al día", de: "Aktuell", fr: "À jour", tr: "Güncel", tw: "已是最新版本", ko: "최신 상태입니다", uk: "Усе актуально").into(), 3),
++        (0, 0) => (t!("Без изменений", "No changes", ja: "最新です", pt: "Atualizado", zh: "已是最新", es: "Al día", de: "Aktuell", fr: "À jour", tr: "Güncel", tw: "已是最新版本", ko: "최신 상태입니다", uk: "Усе актуально").into(), 3),
+         (0, a) => (tf!("Установить ({a})", "Install ({a})", ja: "インストール ({a})", pt: "Instalar ({a})", zh: "安装（{a}）", es: "Instalar ({a})", de: "Installieren ({a})", fr: "Installer ({a})", tr: "Yükle ({a})", tw: "安裝（{a}）", uk: "Установити ({a})"), 0),
+         (r, 0) => (tf!("Удалить ({r})", "Remove ({r})", ja: "削除 ({r})", pt: "Remover ({r})", zh: "移除（{r}）", es: "Quitar ({r})", de: "Entfernen ({r})", fr: "Supprimer ({r})", tr: "Kaldır ({r})", tw: "移除（{r}）", uk: "Видалити ({r})"), 2),
+         (r, a) => (tf!("Применить +{a} −{r}", "Apply +{a} −{r}", ja: "適用 +{a} −{r}", pt: "Aplicar +{a} −{r}", zh: "应用 +{a} −{r}", es: "Aplicar +{a} −{r}", de: "Anwenden +{a} −{r}", fr: "Appliquer +{a} −{r}", tr: "Uygula +{a} -{r}", tw: "套用 +{a} −{r}", uk: "Застосувати +{a} −{r}"), 0),
+@@ -118,165 +118,205 @@
+     }
+ }
+ 
+-pub(super) unsafe fn paint(ui: &Ui, hover: Option<usize>) {
+-    let s = State::read();
+-    ui.gradient([0.0, 0.0, DESK_W, DESK_H], rgb(15, 42, 71), rgb(40, 112, 160));
+-    for i in rows().filter(|&i| place(PLUGINS[i].name).is_some()) {
+-        window(ui, i, &s.look(i), hover == Some(ID_CHECK + i));
+-        if PLUGINS[i].settings && s.page == 0 && !s.upd {
+-            let fg = match (s.look(i).on, hover == Some(ID_GEAR + i)) {
+-                (true, false) => ON_ACCENT,
+-                (false, true) => ACCENT,
+-                _ => INK,
+-            };
+-            ui.text_in("\u{E713}", gear_box(PLUGINS[i].name), 12.0, 400, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE, winrust_common::style::icon_face());
+-        }
+-    }
+-    if let Some(i) = PLUGINS.iter().position(|p| p.name == "topbar") {
+-        taskbar(ui, i, &s, hover);
+-    }
+-    headline(ui, &s, hover.filter(|&h| h >= ID_CHECK).map(|h| h - ID_CHECK));
+-    footer(ui, &s, hover);
+-}
+-
+-/// 0..1 and back, for the outline of the running step.
+-pub(crate) fn pulse() -> f32 {
+-    let t = clock(1200);
+-    if t < 0.5 { t * 2.0 } else { 2.0 - t * 2.0 }
+-}
+-
+-/// Position inside a repeating `ms` long cycle, 0..1.
+-pub(crate) fn clock(ms: u128) -> f32 {
+-    (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis()) % ms) as f32 / ms as f32
+-}
+-
+-pub(crate) unsafe fn window(ui: &Ui, i: usize, l: &Look, hot: bool) {
+-    let p = &PLUGINS[i];
+-    let b = part_box(p.name);
+-    let grow = |d: f32| [b[0] - d, b[1] - d, b[2] + d, b[3] + d];
+-    let bad = l.word.is_some_and(|w| w.1);
+-    ui.shape([b[0] - 1.0, b[1] + 3.0, b[2] + 1.0, b[3] + 5.0], 8.0, argb(0, 70));
+-    if l.now {
+-        ui.shape(grow(3.0), 9.0, argb(rgb(255, 255, 255), 90 + (165.0 * pulse()) as u8));
+-    } else if bad {
+-        ui.shape(grow(3.0), 9.0, argb(rgb(255, 138, 128), 255));
+-    } else if hot {
+-        ui.shape(grow(2.0), 8.0, argb(rgb(255, 255, 255), 200));
+-    }
+-    let (body, cap, fg) = if l.on { (rgb(28, 31, 34), ACCENT, ON_ACCENT) } else { (rgb(233, 236, 239), rgb(211, 216, 221), INK) };
+-    // the caption: one line, or two when the name is long
+-    let name = p.title.get();
+-    let cap_h = if ui.width(name, 12.0, 600) > b[2] - b[0] - 34.0 { 38.0 } else { 25.0 };
+-    ui.shape([b[0], b[1] + 10.0, b[2], b[3]], 7.0, argb(body, 255));
+-    ui.shape([b[0], b[1], b[2], b[1] + cap_h], 7.0, argb(cap, 255));
+-    ui.shape([b[0], b[1] + 10.0, b[2], b[1] + cap_h], 0.0, argb(cap, 255)); // square lower corners
+-    let one_line = if cap_h > 30.0 { DT_WORDBREAK | DT_EDITCONTROL } else { DT_SINGLELINE | DT_VCENTER };
+-    let top = if cap_h > 30.0 { 3.0 } else { 0.0 };
+-    ui.text(name, [b[0] + 9.0, b[1] + top, b[2] - 25.0, b[1] + cap_h], 12.0, 600, fg, DT_LEFT | DT_END_ELLIPSIS | one_line);
+-    ui.text_in(mark(l), [b[2] - 25.0, b[1], b[2] - 7.0, b[1] + 25.0], 11.0, 400, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE, winrust_common::style::icon_face());
+-    let foot = if l.word.is_some() { 22.0 } else { 8.0 };
+-    art(ui, p, [b[0] + 8.0, b[1] + cap_h + 6.0, b[2] - 8.0, b[3] - foot], l.on);
+-    if let Some((word, bad)) = l.word {
+-        ui.text(word, [b[0] + 6.0, b[3] - 21.0, b[2] - 6.0, b[3] - 4.0], 11.0, 600, word_color(l.on, bad), DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+-    }
+-    if l.faded {
+-        ui.shape(b, 7.0, argb(rgb(22, 62, 98), 170));
+-    }
+-}
+-
+-pub(crate) fn mark(l: &Look) -> &'static str {
+-    if l.on { "\u{E73E}" } else { "\u{E710}" } // tick, plus
+-}
+-
+-pub(crate) fn word_color(on: bool, bad: bool) -> u32 {
+-    match (on, bad) {
+-        (true, true) => rgb(255, 138, 128),
+-        (true, false) => LIT,
+-        (false, true) => rgb(176, 28, 20),
+-        (false, false) => INK,
+-    }
+-}
+-
+-pub(crate) unsafe fn taskbar(ui: &Ui, i: usize, s: &State, hover: Option<usize>) {
+-    let (l, b, icons) = (s.look(i), part_box("topbar"), winrust_common::style::icon_face());
+-    let hot = hover == Some(ID_CHECK + i);
+-    let (bg, fg) = if l.on { (rgb(21, 24, 27), LIT) } else { (rgb(227, 232, 238), INK) };
+-    ui.shape(b, 0.0, argb(if hot { lerp(bg, GREY, 0.25) } else { bg }, 255));
+-    if l.now {
+-        ui.shape([b[0], b[1], b[2], b[1] + 3.0], 0.0, argb(rgb(255, 255, 255), 90 + (165.0 * pulse()) as u8));
+-    }
+-    ui.text_in(mark(&l), [14.0, b[1], 32.0, b[3]], 12.0, 400, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE, icons);
+-    let name = format!("{} · {}", PLUGINS[i].title.get(), if l.on { "WinRust" } else { "Windows" });
+-    ui.text(&name, [40.0, b[1], 390.0, b[3]], 13.0, 600, fg, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+-    for (k, g) in ["\u{E80A}", "\u{E721}", "\u{E8B7}", "\u{E774}", "\u{E715}"].into_iter().enumerate() {
+-        let x = DESK_W / 2.0 + (k as f32 - 2.0) * 36.0;
+-        ui.text_in(g, [x - 14.0, b[1], x + 14.0, b[3]], 17.0, 400, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE, icons);
+-    }
+-    let gear = gear_box("topbar");
+-    if let Some((word, bad)) = l.word {
+-        ui.text(word, [600.0, b[1], gear[0] - 8.0, b[3]], 12.0, 600, word_color(l.on, bad), DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+-    }
+-    if l.faded {
+-        ui.shape(b, 0.0, argb(rgb(22, 62, 98), 170));
+-    }
+-    if s.page == 0 && !s.upd {
+-        ui.text_in("\u{E713}", gear, 15.0, 400, if hover == Some(ID_GEAR + i) { ACCENT } else { fg }, DT_CENTER | DT_VCENTER | DT_SINGLELINE, icons);
+-    }
+-}
+-
+-/// The headline under the windows and the lines below it: what the pointed component does, else what will or did happen.
++pub(super) unsafe fn paint(ui:&Ui, hover:Option<usize>) {
++    let s=State::read();
++    let left=DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS;
++    let mid=DT_CENTER|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS;
++    let face=winrust_common::style::icon_face();
++    // The live miniature reflects the selections, using the same RGB family as the Mocha pointer.
++    ui.gradient([0.,0.,DESK_W,WIN_H],rgb(31,30,50),rgb(16,17,29));
++    let white=rgb(255,255,255);
++    let muted=rgb(163,164,191);
++    let lilac=rgb(203,175,255);
++    let blue=rgb(146,200,252);
++    let mint=rgb(147,226,215);
++    let peach=rgb(250,187,166);
++    let rose=rgb(245,175,207);
++    let enabled=|name:&str|rows().find(|&i|PLUGINS[i].name==name).is_some_and(|i|
++        if s.page!=0 || s.upd {INSTALLED[i].load(Relaxed)||(s.upd&&s.look(i).on)} else {s.look(i).on});
++    for (x,y,r,col) in [(0.,100.,460.,rgb(115,85,181)),(300.,420.,370.,rgb(44,88,138)),(942.,0.,410.,rgb(72,58,124))]{
++        for k in (1..=28).rev(){let d=r*(k as f32/28.).sqrt();ui.shape([x-d,y-d,x+d,y+d],d,argb(col,4));}
++    }
++    let pane=|b:Box4,r:f32,a:u8|{
++        ui.shape(b,r,argb(white,35));
++        ui.shape([b[0]+1.,b[1]+1.,b[2]-1.,b[3]-1.],r-1.,argb(rgb(19,20,35),a));
++    };
++    // Interleaved panes in the mark echo the two split directions.
++    for (b,c) in [([29.,24.,46.,61.],blue),([50.,24.,68.,40.],lilac),([50.,44.,68.,61.],white)] {
++        ui.shape(b,5.,argb(c,246));
++    }
++    ui.text("WinRustSmooth",[82.,16.,316.,68.],27.,650,TEXT,left);
++    ui.shape([306.,30.,360.,55.],12.5,argb(lilac,30));
++    ui.text("v0.6",[306.,30.,360.,55.],13.,600,rgb(218,209,255),mid);
++    let count=if s.upd{picked().len()}else if s.page==0{rows().filter(|&i|s.look(i).on).count()}else{rows().filter(|&i|INSTALLED[i].load(Relaxed)).count()};
++    let label=if s.upd{t!("К обновлению","Selected updates")}else if s.page==0{t!("Выбрано","Selected")}else{t!("Установлено","Installed")};
++    ui.text(label,[546.,22.,842.,63.],14.,400,rgb(191,188,211),DT_RIGHT|DT_SINGLELINE|DT_VCENTER);
++    ui.text(&format!("{count} / {}",if s.upd{updatable().filter(|&i|STALE[i].load(Relaxed)).count()}else{rows().count()}),[850.,22.,947.,63.],21.,600,TEXT,mid);
++    pane([25.,84.,349.,581.],25.,191);
++    // Iridescent waves, built entirely from vector strokes.
++    ui.shape([38.,97.,336.,327.],16.,argb(rgb(43,45,82),255));
++    for k in 0..160{
++        let p=k as f32/160.;
++        let c=if p<0.46 {lerp(rgb(53,48,104),rgb(167,137,241),p/0.46)}
++              else if p<0.67 {lerp(rgb(167,137,241),rgb(83,139,225),(p-0.46)/0.21)}
++              else {lerp(rgb(83,139,225),rgb(39,47,97),(p-0.67)/0.33)};
++        let points:Vec<_>=(0..=64).map(|j|{
++            let f=j as f32/64.;
++            let amp=(std::f32::consts::PI*p).sin();
++            let y=112.+200.*p+amp*(38.*(f*4.9+p*3.3).sin()+16.*(f*7.9-p*3.7).cos());
++            (40.+294.*f,y)
++        }).collect();
++        ui.polyline(&points,5.5,argb(c,240));
++    }
++    let tile=|b:Box4,active:bool|{
++        let [x,y,r,bottom]=b;
++        ui.shape([x,y+4.,r,bottom+4.],11.,argb(rgb(22,23,47),78));
++        if enabled("cute-borders")&&active{
++            ui.shape([x-2.,y-2.,r+2.,bottom+2.],12.,argb(rgb(236,224,255),130));
++        }
++        pane(b,10.,if active{189}else{152});
++        for j in 0..3{let u=x+10.+7.*j as f32;ui.shape([u,y+9.,u+3.5,y+12.5],2.,argb(white,136));}
++        if active{
++            ui.shape([x+8.,y+21.,x+34.,bottom-8.],5.,argb(white,19));
++            for j in 0..4{let v=y+30.+12.*j as f32;ui.shape([x+14.,v,x+27.,v+3.],1.5,argb(lilac,128));}
++            for j in 0..6{let v=y+30.+12.*j as f32;
++                ui.shape([x+44.,v,x+49.,v+5.],1.5,argb([blue,lilac,peach][j%3],203));
++                ui.shape([x+55.,v+1.,r-12.-(j%3)as f32*11.,v+4.],1.5,argb(white,83));
++            }
++        }else{
++            for j in 0..13{let v=x+12.+6.*j as f32;let h=4.+(((j as f32*0.7).sin()+1.)*7.);
++                ui.shape([v,bottom-12.-h,v+3.,bottom-12.],1.5,argb(if y<170.{mint}else{lilac},176));
++            }
++        }
++    };
++    if enabled("cute-borders") {
++        tile([65.,131.,198.,254.],true);tile([206.,131.,308.,189.],false);tile([206.,196.,308.,254.],false);
++    }else{tile([164.,134.,291.,223.],false);tile([87.,154.,220.,277.],true);}
++    if enabled("smooth"){
++        pane([83.,279.,155.,303.],12.,186);pane([161.,278.,211.,304.],13.,199);pane([217.,279.,291.,303.],12.,186);
++        for (i,c) in [blue,lilac,peach,mint].into_iter().enumerate(){
++            let u=93.+i as f32*14.;ui.shape([u,286.,u+10.,296.],3.,argb(c,230));
++        }
++        ui.shape([171.,289.,175.,293.],2.,argb(mint,255));
++        ui.shape([180.,289.,201.,293.],2.,argb(white,170));
++        ui.text("12:40",[222.,279.,286.,303.],10.,600,TEXT,mid);
++    }
++    if enabled("wisp"){
++        let points=[(183.,221.),(185.,250.),(192.,244.),(198.,255.),(203.,252.),(197.,241.),(206.,239.)];
++        ui.polygon(&points,argb(lilac,255));
++        let mut v=points.to_vec();v.push(points[0]);ui.polyline(&v,1.8,argb(white,245));
++    }
++    for (x,label) in [(363.,t!("Оболочка","Workspace")),(664.,t!("Приложения","Applications"))]{
++        pane([x,84.,x+291.,581.],25.,213);
++        ui.text(label,[x+20.,92.,x+270.,141.],18.,600,TEXT,left);
++    }
++    for i in rows(){
++        let p=&PLUGINS[i];
++        let l=s.look(i);
++        let [x,y,r,b]=part_box(p.name);
++        let cy=(b+y)*0.5;
++        let hot=hover==Some(ID_CHECK+i)&&!l.faded;
++        let bad=l.word.is_some_and(|w|w.1);
++        let color=if bad{rose}else if l.faded{muted}else{match p.name{
++            "rust-explorer"|"wintools"|"smooth"=>blue,"rust-explorer-app"|"wiztree"=>peach,"rust-search"|"rtaskmgr-win32"=>mint,
++            "rs-wallpaper"|"photoview"=>rose,_=>lilac}};
++        if hot{ui.shape([x,y,r,b],14.,argb(lilac,32));}
++        if b<555.&&p.name!="wisp"{ui.shape([x+55.,b+1.,r-8.,b+2.],0.5,argb(white,17));}
++        let text=if l.faded{muted}else{TEXT};
++        ui.shape([x+7.,cy-18.,x+43.,cy+18.],11.,argb(color,if l.on{36}else{15}));
++        ui.text_in(p.glyph,[x+7.,cy-18.,x+43.,cy+18.],18.,400,color,mid,face);
++        let (name,desc)=match p.name{
++            "smooth"=>("Smooth",t!("Панель задач","Taskbar")),
++            "rust-explorer-app"=>("Rust Explorer","Win + E"),
++            "cute-borders"=>("CuteBorders",t!("Стекло и тайлинг","Glass & tiling")),
++            "rust-explorer"=>("WinRust",t!("Рабочий стол","Desktop")),
++            "wisp"=>("Wisp Mocha",t!("17 курсоров","17 cursors")),
++            "rust-settings"=>(p.title.get(),"Win + I"),
++            "rtaskmgr-win32"=>(p.title.get(),"Ctrl + Shift + Esc"),
++            "rust-search"=>(p.title.get(),"NTFS"),
++            "wiztree"=>(p.title.get(),t!("Папки и размеры","Folder sizes")),
++            "photoview"=>(p.title.get(),t!("Просмотр снимков","Image viewer")),
++            "rs-wallpaper"=>(p.title.get(),t!("Видео на рабочем столе","Video playback")),
++            "wintools"=>(p.title.get(),t!("Утилиты Windows","Windows utilities")),
++            _=>(p.title.get(),t!("Сочетания клавиш","Key bindings"))
++        };
++        let state=if p.name=="wisp" && !INSTALLED[i].load(Relaxed) && s.upd && l.on {Some((t!("Будет установлен","Will be installed"),false))}else if s.page==0 && !s.upd && STALE[i].load(Relaxed)&&!bad{Some((t!("Обновление","Update available"),false))}
++            else if s.page!=0||s.upd||bad{l.word}else{None};
++        ui.text(name,[x+54.,cy-23.,r-49.,cy+2.],14.5,600,text,left);
++        ui.text(state.map_or(desc,|v|v.0),[x+54.,cy+1.,r-48.,cy+22.],12.5,400,if state.is_some(){color}else{muted},left);
++        if s.page==0{switch(ui,[r-44.,cy-10.,r-8.,cy+10.],l.on,l.faded);}
++        else if l.now{ui.shape([r-32.,cy-5.,r-22.,cy+5.],5.,argb(ACCENT,90+(165.*pulse())as u8));}
++        else if l.on||bad{ui.text_in(if bad{"\u{E711}"}else{"\u{E73E}"},[r-48.,y,r-6.,b],16.,400,color,mid,face);}
++    }
++    ui.shape([48.,405.,326.,406.],0.5,argb(white,22));
++
++    headline(ui,&s,hover.filter(|&v|v>=ID_CHECK).map(|v|v-ID_CHECK));
++    footer(ui,&s,hover);
++}
++
++pub(crate) fn pulse()->f32{
++    let t=clock(1200);
++    if t<0.5{t*2.}else{2.-t*2.}
++}
++pub(crate) fn clock(ms:u128)->f32{
++    (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()%ms) as f32/ms as f32
++}
++
++
+ pub(crate) unsafe fn headline(ui: &Ui, s: &State, over: Option<usize>) {
+     let (msg, ok) = MSG.lock().unwrap().clone();
+     let all = REMOVING_ALL.get();
+     let red = rgb(255, 176, 168);
+     let (head, sub, fg) = match s.page {
+         0 => {
+-            let head = if s.upd { t!("Обновление", "Update", ja: "更新", pt: "Atualização", zh: "更新", es: "Actualizar", tw: "更新", uk: "Оновлення") } else { t!("Щёлкните по тому, что хотите заменить", "Click what you want to replace", ja: "置き換えたいものをクリックしてください", pt: "Clique no que você quer substituir", zh: "点击想要替换的部分", cs: "Klikněte na to, co chcete nahradit", es: "Haz clic en lo que quieras reemplazar", de: "Klicken Sie auf das, was ersetzt werden soll", fr: "Cliquez sur ce que vous voulez remplacer", tr: "Değiştirmek istediğinize tıklayın", tw: "點選想要取代的部分", ko: "바꾸고 싶은 것을 클릭하세요", uk: "Клацніть те, що хочете замінити") };
+-            let (sub, fg) = if let Some(i) = over {
+-                (kept_text(PLUGINS[i].name).unwrap_or(PLUGINS[i].desc.get()).to_string(), SOFT)
++            let head = if !s.upd && any_stale() && s.add.is_empty() && s.rm.is_empty(){t!("Доступно обновление","Update available")}else if s.upd { t!("Обновление", "Update", ja: "更新", pt: "Atualização", zh: "更新", es: "Actualizar", tw: "更新", uk: "Оновлення") } else { t!("Выберите компоненты", "Choose components", ja: "置き換えたいものをクリックしてください", pt: "Clique no que você quer substituir", zh: "点击想要替换的部分", cs: "Klikněte na to, co chcete nahradit", es: "Haz clic en lo que quieras reemplazar", de: "Klicken Sie auf das, was ersetzt werden soll", fr: "Cliquez sur ce que vous voulez remplacer", tr: "Değiştirmek istediğinize tıklayın", tw: "點選想要取代的部分", ko: "바꾸고 싶은 것을 클릭하세요", uk: "Клацніть те, що хочете замінити") };
++            let (sub, fg) = if let Some(i) = over.filter(|&i|i<PLUGINS.len()) {
++                (match PLUGINS[i].name{
++                    "cute-borders"=>t!("Ctrl + Alt + пробел переключает раскладки Dwindle и Master. Перетащите окно на соседнее, чтобы поменять их местами.","Ctrl + Alt + Space switches between Dwindle and Master. Drag a window onto another to swap their positions."),
++                    "smooth"=>t!("Нажмите на индикатор Git в панели, чтобы проверить обновления всех трёх репозиториев.","Click the Git badge to check all three repositories for new commits."),
++                    _=>PLUGINS[i].desc.get()
++                }.to_string(),SOFT)
+             } else if !msg.is_empty() {
+                 (msg, if ok { SOFT } else { red })
+-            } else if !winrust_common::proc::elevated() {
+-                (t!("Нет прав администратора: запустите от имени администратора", "Not an administrator: run the installer as administrator", ja: "管理者ではありません: 管理者として実行してください", pt: "Sem direitos de administrador: execute como administrador", zh: "没有管理员权限：请以管理员身份运行", es: "Sin permisos de administrador: ejecuta el instalador como administrador", de: "Kein Administrator: Starten Sie das Setup als Administrator", fr: "Vous n’êtes pas administrateur : relancez l’installeur en tant qu’administrateur", tr: "Yönetici izni yok: kurucuyu yönetici olarak aç", tw: "沒有系統管理員權限：請以系統管理員身分執行安裝程式", ko: "관리자 권한이 없습니다. 설치 프로그램을 관리자 권한으로 실행하세요.", uk: "Немає прав адміністратора: запустіть від імені адміністратора").into(), red)
+             } else if s.upd {
+                 (t!("Отмеченное обновится из этой версии установщика. Настройки сохраняются.", "The ticked components are updated from this installer. Settings are kept.", ja: "チェックしたものをこのインストーラーから更新します。設定は保持されます。", pt: "Os marcados são atualizados a partir deste instalador. As configurações são mantidas.", zh: "勾选的组件将用此安装程序更新，设置会保留。", es: "Los componentes marcados se actualizan desde este instalador. La configuración se conserva.", tw: "已勾選的元件將由此安裝程式進行更新，設定將會保留。", uk: "Позначені компоненти оновляться з цієї версії інсталятора. Параметри зберігаються.").into(), SOFT)
++            } else if s.add.is_empty() && s.rm.is_empty() && any_stale() {
++                (t!("Откройте список обновлений и выберите компоненты.", "Choose which components to update.").to_string(),SOFT)
+             } else if s.add.is_empty() {
+                 (t!("Наведите на компонент, чтобы прочитать, что он меняет.", "Point at a component to read what it changes.", ja: "コンポーネントにポインターを合わせると、何が変わるかが表示されます。", pt: "Aponte para um componente para ler o que ele altera.", zh: "将指针移到组件上，即可查看它会更改什么。", es: "Pasa el puntero por un componente para leer qué cambia.", de: "Zeigen Sie auf eine Komponente, um zu lesen, was sie ändert.", fr: "Survolez un composant pour voir les modifications qu’il apporte.", tr: "Neyi değiştirdiğini görmek için bileşenin üzerine gel.", tw: "將游標移至元件上方，即可檢視其變更內容。", uk: "Наведіть на компонент, щоб прочитати, що він змінює.").into(), SOFT)
+-            } else if s.add.iter().any(|&i| PLUGINS[i].name == "purge") {
+-                (t!("Удалённые приложения Windows не вернуть. Остальное можно отменить.", "The removed Windows apps do not come back. Everything else can be undone.", ja: "削除した Windows アプリは元に戻せません。それ以外は元に戻せます。", pt: "Os apps do Windows removidos não voltam. O resto pode ser desfeito.", zh: "移除的 Windows 应用无法恢复，其他更改都可以撤销。", cs: "Odebrané aplikace Windows se nevrátí. Vše ostatní lze vrátit zpět.", es: "Las aplicaciones de Windows quitadas no vuelven. Lo demás se puede deshacer.", de: "Entfernte Windows-Apps kommen nicht zurück. Alles andere lässt sich rückgängig machen.", fr: "Les applications Windows supprimées ne reviennent pas. Le reste peut être annulé.", tr: "Kaldırılan Windows uygulamaları geri gelmez. Geri kalan her şey geri alınabilir.", tw: "移除的 Windows 應用程式無法復原，其他變更都可以還原。", ko: "제거한 Windows 앱은 되돌릴 수 없습니다. 나머지는 모두 되돌릴 수 있습니다.", uk: "Видалені програми Windows не повернути. Решту можна скасувати.").into(), red)
+             } else if s.rm.is_empty() && s.add.iter().all(|&i| PLUGINS[i].group == APPS) {
+                 (t!("Windows не меняется, добавятся только программы.", "Windows stays as it is, only programs are added.", ja: "Windows は変更されず、プログラムが追加されるだけです。", pt: "O Windows não muda, só são adicionados programas.", zh: "Windows 保持不变，只会添加程序。", cs: "Windows se nemění, pouze přibudou programy.", es: "Windows no cambia, solo se agregan programas.", de: "Windows bleibt unverändert, es kommen nur Programme hinzu.", fr: "Windows ne change pas, seuls des programmes sont ajoutés.", tr: "Windows değişmez, yalnızca programlar eklenir.", tw: "Windows 保持不變，只會新增程式。", ko: "Windows는 그대로이고 프로그램만 추가됩니다.", uk: "Windows не змінюється, додадуться лише програми.").into(), SOFT)
+             } else {
+-                (t!("Части Windows изменятся. Всё можно вернуть.", "Parts of Windows will change. All of it can be undone.", ja: "Windows の一部が変わります。すべて元に戻せます。", pt: "Partes do Windows vão mudar. Tudo pode ser desfeito.", zh: "Windows 的部分组件会改变，全部可以恢复。", cs: "Části Windows se změní. Vše lze vrátit zpět.", es: "Cambiarán partes de Windows. Todo se puede deshacer.", de: "Teile von Windows ändern sich. Alles lässt sich rückgängig machen.", fr: "Des parties de Windows vont changer. Tout peut être annulé.", tr: "Windows'un bazı parçaları değişecek. Hepsi geri alınabilir.", tw: "Windows 的部分元件會改變，全部可以還原。", ko: "Windows의 일부가 바뀝니다. 모두 되돌릴 수 있습니다.", uk: "Частини Windows зміняться. Усе можна повернути.").into(), SOFT)
++                (t!("Оболочка сменится при следующем входе в эту учётную запись.", "Shell changes take effect at the next sign-in.").to_string(), SOFT)
+             };
+             (head, sub, fg)
+         }
+         2 => {
+-            let head = if all { t!("Удаление WinRust", "Removing WinRust", ja: "WinRust を削除しています", pt: "Removendo a WinRust", zh: "正在移除 WinRust", es: "Quitando WinRust", de: "WinRust wird entfernt", fr: "Désinstallation de WinRust", tr: "WinRust kaldırılıyor", tw: "正在移除 WinRust", uk: "Видалення WinRust") } else { t!("Установка WinRust", "Installing WinRust", ja: "WinRust をインストールしています", pt: "Instalando a WinRust", zh: "正在安装 WinRust", es: "Instalando WinRust", de: "WinRust wird installiert", fr: "Installation de WinRust", tr: "WinRust yükleniyor", tw: "正在安裝 WinRust", uk: "Установлення WinRust") };
++            let head = if all { t!("Удаление WinRustSmooth", "Removing WinRustSmooth", ja: "WinRust を削除しています", pt: "Removendo a WinRust", zh: "正在移除 WinRust", es: "Quitando WinRust", de: "WinRust wird entfernt", fr: "Désinstallation de WinRust", tr: "WinRust kaldırılıyor", tw: "正在移除 WinRust", uk: "Видалення WinRust") } else { t!("Установка WinRustSmooth", "Installing WinRustSmooth", ja: "WinRust をインストールしています", pt: "Instalando a WinRust", zh: "正在安装 WinRust", es: "Instalando WinRust", de: "WinRust wird installiert", fr: "Installation de WinRust", tr: "WinRust yükleniyor", tw: "正在安裝 WinRust", uk: "Установлення WinRust") };
+             let now = match s.steps.iter().position(|&(i, _)| i == s.job) {
+                 _ if all => t!("Возвращаются стандартные части Windows…", "Bringing the stock Windows parts back…", ja: "Windows 標準の部品を戻しています…", pt: "Trazendo de volta as partes originais do Windows…", zh: "正在恢复系统自带的 Windows 部件…", es: "Devolviendo las partes originales de Windows…", de: "Die Standardteile von Windows werden wiederhergestellt …", fr: "Restauration des composants Windows d’origine…", tr: "Windows'un kendi bileşenleri geri getiriliyor…", tw: "正在還原 Windows 原廠元件…", uk: "Повертаються стандартні компоненти Windows…").to_string(),
+                 Some(q) => format!("{}: {}  ({} / {})", if s.steps[q].1 { t!("Устанавливается", "Installing", ja: "インストール中", pt: "Instalando", zh: "正在安装", es: "Instalando", de: "Wird installiert", fr: "Installation en cours", tr: "Yükleniyor", tw: "正在安裝", uk: "Встановлюється") } else { t!("Удаляется", "Removing", ja: "削除中", pt: "Removendo", zh: "正在移除", es: "Quitando", de: "Wird entfernt", fr: "Suppression", tr: "Kaldırılıyor", tw: "正在移除", uk: "Видаляється") }, PLUGINS[s.job].title.get(), q + 1, s.steps.len()),
+-                None => t!("Подготовка и точка восстановления…", "Preparing and making a restore point…", ja: "準備と復元ポイントの作成中…", pt: "Preparando e criando um ponto de restauração…", zh: "正在准备并创建还原点…", es: "Preparando y creando un punto de restauración…", de: "Vorbereitung und Erstellen eines Wiederherstellungspunkts …", fr: "Préparation et création d’un point de restauration…", tr: "Hazırlanıyor ve geri yükleme noktası oluşturuluyor…", tw: "正在準備並建立還原點…", uk: "Підготовка й створення точки відновлення…").to_string(),
++                None => t!("Подготовка файлов…","Preparing files…").to_string(),
+             };
+             (head, format!("{now}\n{}", t!("Не закрывайте окно до конца. Экран может мигнуть, пока меняются части Windows.", "Keep the window open until it finishes. The screen may flicker while Windows parts are swapped.", ja: "完了するまでウィンドウを閉じないでください。Windows の部品を入れ替える間、画面がちらつくことがあります。", pt: "Mantenha a janela aberta até terminar. A tela pode piscar enquanto partes do Windows são trocadas.", zh: "完成之前请不要关闭窗口。替换 Windows 部件时屏幕可能会闪烁。", es: "Deja la ventana abierta hasta que termine. La pantalla puede parpadear mientras se cambian partes de Windows.", de: "Lassen Sie das Fenster geöffnet, bis der Vorgang abgeschlossen ist. Der Bildschirm kann flackern, während Windows-Teile ausgetauscht werden.", fr: "Gardez cette fenêtre ouverte jusqu’à la fin. L’écran peut clignoter pendant le remplacement des composants Windows.", tr: "İşlem bitene kadar pencereyi açık tut. Windows bileşenleri değişirken ekran titreyebilir.", tw: "完成前請勿關閉此視窗。取代 Windows 元件時，螢幕可能會閃爍。", uk: "Не закривайте вікно до завершення. Екран може блимнути, поки замінюються компоненти Windows.")), SOFT)
+         }
+         _ => {
+             let head = match (ok, all) {
+-                (true, true) => t!("WinRust удалён", "WinRust has been removed", ja: "WinRust を削除しました", pt: "A WinRust foi removida", zh: "WinRust 已移除", es: "WinRust se ha quitado", de: "WinRust wurde entfernt", fr: "WinRust a été désinstallé", tr: "WinRust kaldırıldı", tw: "WinRust 已移除", uk: "WinRust видалено"),
+-                (true, false) => t!("Установка WinRust завершена", "WinRust setup has finished", ja: "WinRust のセットアップが完了しました", pt: "A instalação da WinRust terminou", zh: "WinRust 安装已完成", es: "La instalación de WinRust ha terminado", de: "Das WinRust-Setup ist abgeschlossen", fr: "L’installation de WinRust est terminée", tr: "WinRust kurulumu tamamlandı", tw: "WinRust 安裝已完成", uk: "Установлення WinRust завершено"),
++                (true, true) => t!("WinRustSmooth удалён", "WinRustSmooth has been removed", ja: "WinRust を削除しました", pt: "A WinRust foi removida", zh: "WinRust 已移除", es: "WinRust se ha quitado", de: "WinRust wurde entfernt", fr: "WinRust a été désinstallé", tr: "WinRust kaldırıldı", tw: "WinRust 已移除", uk: "WinRust видалено"),
++                (true, false) => t!("WinRustSmooth установлен", "WinRustSmooth is ready", ja: "WinRust のセットアップが完了しました", pt: "A instalação da WinRust terminou", zh: "WinRust 安装已完成", es: "La instalación de WinRust ha terminado", de: "Das WinRust-Setup ist abgeschlossen", fr: "L’installation de WinRust est terminée", tr: "WinRust kurulumu tamamlandı", tw: "WinRust 安裝已完成", uk: "Установлення WinRust завершено"),
+                 (false, _) => t!("Готово, но не всё получилось", "Finished, but not everything worked", ja: "完了しましたが、一部失敗しました", pt: "Concluído, mas nem tudo funcionou", zh: "已完成，但有部分失败", es: "Terminó, pero no todo funcionó", de: "Abgeschlossen, aber nicht alles hat funktioniert", fr: "Terminé, mais certaines opérations ont échoué", tr: "Bitti ama bazı şeyler yolunda gitmedi", tw: "已完成，但部分項目發生問題", uk: "Завершено, але не все вдалося"),
+             };
+             let sub = if !ok {
+                 // the pointed component's own error, else all of them
+                 over.and_then(|i| s.results.iter().find(|r| r.0 == i)).and_then(|r| r.2.clone()).unwrap_or(msg)
+             } else if all {
+-                t!("Вернулись поиск Windows, стандартный диспетчер задач, панель задач и Проводник.", "Windows Search, the stock Task Manager, the taskbar and Explorer are back.", ja: "Windows 検索、標準のタスク マネージャー、タスクバー、エクスプローラーが戻りました。", pt: "A Pesquisa do Windows, o Gerenciador de Tarefas padrão, a barra de tarefas e o Explorer voltaram.", zh: "Windows 搜索、系统任务管理器、任务栏和资源管理器都已恢复。", es: "Volvieron la Búsqueda de Windows, el Administrador de tareas original, la barra de tareas y el Explorador.", de: "Die Windows-Suche, der Standard-Task-Manager, die Taskleiste und der Explorer sind wieder da.", fr: "La recherche Windows, le Gestionnaire des tâches, la barre des tâches et l’Explorateur sont restaurés.", tr: "Windows Arama, eski Görev Yöneticisi, görev çubuğu ve Explorer geri geldi.", tw: "Windows Search、系統工作管理員、工作列與檔案總管皆已還原。", uk: "Повернулися пошук Windows, стандартний диспетчер завдань, панель завдань і Провідник.").to_string()
++                t!("Изменения вступят в силу при следующем входе.", "Changes take effect at the next sign-in.").to_string()
+             } else {
+-                format!("{}\n{msg}", t!("Компоненты уже работают. Перезагрузка не обязательна.", "The components are already running. No restart is needed.", ja: "コンポーネントはすでに動作しています。再起動は不要です。", pt: "Os componentes já estão funcionando. Não é preciso reiniciar.", zh: "组件已在运行，无需重启。", es: "Los componentes ya están en marcha. No hace falta reiniciar.", de: "Die Komponenten laufen bereits. Ein Neustart ist nicht nötig.", fr: "Les composants sont déjà actifs. Aucun redémarrage n’est nécessaire.", tr: "Bileşenler çalışıyor. Yeniden başlatmana gerek yok.", tw: "元件已在執行中，無須重新啟動。", uk: "Компоненти вже працюють. Перезавантаження не обов'язкове."))
++                format!("{}\n{msg}", t!("Чтобы применить изменения, выйдите из учётной записи и войдите снова.", "Sign out and back in to apply changes."))
+             };
+             (head, sub, if ok { SOFT } else { red })
+         }
+     };
+-    ui.text(head, [40.0, SAY_T, DESK_W - 40.0, SAY_T + 30.0], 21.0, 600, TEXT, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+-    ui.text(&sub, [60.0, SAY_T + 32.0, DESK_W - 60.0, BAR_T - 4.0], 13.0, 400, fg, DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+-}
++    ui.text(head,[47.,422.,331.,450.],16.,600,TEXT,DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
++    ui.text(&sub,[47.,459.,328.,567.],13.5,400,fg,DT_LEFT|DT_WORDBREAK|DT_EDITCONTROL|DT_END_ELLIPSIS);
++}
+diff --git a/src/ui/draw.rs b/src/ui/draw.rs
+--- a/src/ui/draw.rs
++++ b/src/ui/draw.rs
+@@ -2,7 +2,7 @@
+ use super::*;
+ 
+ /// The installer window's accent, Rust's own colour. It shadows the crate's lime one, which the update windows keep.
+-pub(crate) const ACCENT: u32 = rgb(206, 66, 43);
++pub(crate) const ACCENT: u32 = rgb(194, 170, 250);
+ 
+ // ---------- drawing ----------
+ //
+@@ -98,11 +98,11 @@
+         DeleteObject(f);
+     }
+     pub(crate) unsafe fn text(&self, s: &str, b: Box4, size: f32, weight: i32, color: u32, flags: u32) {
+-        self.text_in(s, b, size, weight, color, flags, winrust_common::style::sans_face());
++        self.text_in(s, b, size, weight, color, flags, "Segoe UI");
+     }
+     /// Width of a single line of text, logical px.
+     pub(crate) unsafe fn width(&self, s: &str, size: f32, weight: i32) -> f32 {
+-        let f = self.font(size, weight, winrust_common::style::sans_face());
++        let f = self.font(size, weight, "Segoe UI");
+         let of = SelectObject(self.dc, f);
+         let mut r: RECT = zeroed();
+         DrawTextW(self.dc, wide(s).as_ptr(), -1, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+@@ -118,18 +118,18 @@
+ pub(crate) unsafe fn button(ui: &Ui, b: Box4, label: &str, kind: u8, hot: bool) {
+     let (fill, line, fg, wt) = match kind {
+         0 => (ACCENT, ACCENT, ON_ACCENT, 700),
+-        1 => (rgb(38, 46, 56), rgb(110, 124, 140), TEXT, 600),
++        1 => (rgb(44, 42, 66), rgb(75, 71, 99), TEXT, 600),
+         2 => (BAD, BAD, rgb(255, 255, 255), 700),
+         _ => (rgb(52, 52, 52), rgb(52, 52, 52), lerp(DIM, BG, 0.3), 600),
+     };
+     let (fill, line) = if hot && kind != 3 { (lerp(fill, rgb(255, 255, 255), 0.12), lerp(line, rgb(255, 255, 255), 0.2)) } else { (fill, line) };
+-    ui.round(b, 4.0, fill, line);
++    ui.round(b, 19.0, fill, line);
+     ui.text(label, b, 13.5, wt, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+ }
+ 
+ /// The on/off switch of the settings panel.
+ pub(crate) unsafe fn switch(ui: &Ui, b: Box4, on: bool, dim: bool) {
+-    let track = if on { ACCENT } else { rgb(72, 72, 74) };
++    let track = if on { ACCENT } else { rgb(78, 77, 99) };
+     let track = if dim { lerp(track, PANEL, 0.5) } else { track };
+     let h = b[3] - b[1];
+     ui.round(b, h / 2.0, track, track);
+@@ -143,14 +143,14 @@
+     match name {
+         "rust-search" => rgb(10, 132, 255),
+         "rtaskmgr-win32" => rgb(48, 209, 88),
+-        "topbar" => rgb(94, 92, 230),
++        "smooth" => rgb(94, 92, 230),
+         "rust-explorer" | "rust-explorer-app" => rgb(255, 159, 10),
+         "wiztree" => rgb(191, 90, 242),
+         "photoview" => rgb(255, 55, 95),
+         "rust-shortcuts" => rgb(50, 173, 230),
+         "wintools" => rgb(48, 176, 199),
+-        "debloat" => rgb(100, 210, 255),
+-        "purge" => rgb(255, 69, 58),
++        "cute-borders" => rgb(100, 210, 255),
++        "rs-wallpaper" => rgb(255, 69, 58),
+         _ => rgb(142, 142, 147),
+     }
+ }
+diff --git a/src/ui/input.rs b/src/ui/input.rs
+--- a/src/ui/input.rs
++++ b/src/ui/input.rs
+@@ -23,7 +23,7 @@
+     if inside(lang_box()) {
+         return Some(ID_LANG);
+     }
+-    if update::NEWER.lock().unwrap().is_some() && inside(update_box()) {
++    if inside(update_box()) {
+         return Some(ID_UPDATE);
+     }
+     let n_inst = rows().any(|i| INSTALLED[i].load(Relaxed));
+@@ -39,7 +39,7 @@
+             if !upd && n_inst && inside(rollback_box()) {
+                 return Some(ID_ROLLBACK);
+             }
+-            if !upd && n_inst && winrust_common::shortcuts::tool_exe().is_some() && inside(shortcuts_box()) {
++            if !upd && n_inst && installed("rust-shortcuts") && inside(shortcuts_box()) {
+                 return Some(ID_SHORTCUTS);
+             }
+             if !upd && !n_inst && inside(wide_link_box()) {
+@@ -70,20 +70,6 @@
+ /// Runs `job` off the UI thread; its Ok/Err text becomes the status line and the done page follows. `which` = plugin
+ /// index, n = rollback.
+ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
+-    if let Some(i) = SETTINGS.get() {
+-        if id == ID_SWITCH && PLUGINS[i].name == "rust-search" {
+-            switch_windows_search(hwnd);
+-        } else if id == ID_SWITCH {
+-            if let Err(e) = set_od_hidden(!od_hidden()) {
+-                *MSG.lock().unwrap() = (tf!("Ошибка: {e}", "Error: {e}", ja: "エラー: {e}", pt: "Erro: {e}", zh: "错误：{e}", es: "Error: {e}", de: "Fehler: {e}", fr: "Erreur : {e}", tr: "Hata: {e}", tw: "錯誤：{e}", uk: "Помилка: {e}"), false);
+-            }
+-        } else if id == ID_CANCEL {
+-            SETTINGS.set(None);
+-        }
+-        HOVER.set(None);
+-        InvalidateRect(hwnd, null(), 0);
+-        return;
+-    }
+     if id == ID_OK || id == ID_CANCEL {
+         return close_dialog(hwnd, id == ID_OK);
+     }
+@@ -98,10 +84,10 @@
+             repaint();
+         }
+         (_, ID_UPDATE) => {
+-            let _ = Command::new(winrust_common::launch::system_program("explorer.exe")).arg(format!("{}/latest", update::BASE)).spawn();
++            thread::spawn(|| upstream::sync(true));
+         }
+         (_, ID_SHORTCUTS) => {
+-            let _ = winrust_common::shortcuts::open_tool(None);
++            let _ = Command::new(bin().join("rust-shortcuts.exe")).spawn();
+         }
+         (0, ID_UPD_PAGE) => {
+             open_update_page();
+@@ -112,16 +98,11 @@
+             repaint();
+         }
+         (0, ID_TRY) => {
+-            // its own process: the trial outlives this window and always puts the taskbar back
+-            match env::current_exe().and_then(|e| Command::new(e).arg("try").spawn()) {
+-                Ok(_) => { ShowWindow(hwnd, SW_MINIMIZE); }
+-                Err(e) => *MSG.lock().unwrap() = (tf!("Ошибка: {e}", "Error: {e}", ja: "エラー: {e}", pt: "Erro: {e}", zh: "错误：{e}", es: "Error: {e}", de: "Fehler: {e}", fr: "Erreur : {e}", tr: "Hata: {e}", tw: "錯誤：{e}", uk: "Помилка: {e}"), false),
+-            }
+-            repaint();
++            save_sources(hwnd);
+         }
+         (0, ID_ROLLBACK) => ask(hwnd, Dialog {
+-            title: t!("Удалить WinRust?", "Remove WinRust?", ja: "WinRust を削除しますか?", pt: "Remover a WinRust?", zh: "移除 WinRust？", es: "¿Quitar WinRust?", de: "WinRust entfernen?", fr: "Désinstaller WinRust ?", tr: "WinRust kaldırılsın mı?", tw: "要移除 WinRust 嗎？", uk: "Видалити WinRust?").into(),
+-            text: t!("Все компоненты будут удалены. Вернутся поиск Windows, стандартный диспетчер задач, панель задач и обычный Проводник.", "All components will be removed. Windows Search, the stock Task Manager, the taskbar and regular Explorer come back.", ja: "すべてのコンポーネントが削除されます。Windows 検索、標準のタスク マネージャー、タスクバー、通常のエクスプローラーが元に戻ります。", pt: "Todos os componentes serão removidos. A Pesquisa do Windows, o Gerenciador de Tarefas padrão, a barra de tarefas e o Explorer comum voltam.", zh: "所有组件都将被移除。Windows 搜索、系统自带的任务管理器、任务栏和常规资源管理器都会恢复。", es: "Se quitarán todos los componentes. Vuelven la Búsqueda de Windows, el Administrador de tareas original, la barra de tareas y el Explorador normal.", de: "Alle Komponenten werden entfernt. Die Windows-Suche, der Standard-Task-Manager, die Taskleiste und der normale Explorer kommen zurück.", fr: "Tous les composants seront supprimés. La recherche Windows, le Gestionnaire des tâches, la barre des tâches et l’Explorateur seront restaurés.", tr: "Tüm bileşenler kaldırılacak. Windows Arama, yerleşik Görev Yöneticisi, görev çubuğu ve normal Explorer geri gelecek.", tw: "所有元件都將被移除。Windows Search、系統內建的工作管理員、工作列與標準檔案總管將會還原。", uk: "Усі компоненти буде видалено. Повернуться пошук Windows, стандартний диспетчер завдань, панель завдань і звичайний Провідник.").into(),
++            title: t!("Удалить WinRustSmooth?", "Remove WinRustSmooth?", ja: "WinRust を削除しますか?", pt: "Remover a WinRust?", zh: "移除 WinRust？", es: "¿Quitar WinRust?", de: "WinRust entfernen?", fr: "Désinstaller WinRust ?", tr: "WinRust kaldırılsın mı?", tw: "要移除 WinRust 嗎？", uk: "Видалити WinRust?").into(),
++            text: t!("Удалить компоненты для этой учётной записи? Настройки и репозитории Git сохранятся.", "Remove these components for this user? Settings and Git repositories will be kept.").into(),
+             ok: t!("Удалить всё", "Remove all", ja: "すべて削除", pt: "Remover tudo", zh: "全部移除", es: "Quitar todo", de: "Alles entfernen", fr: "Tout supprimer", tr: "Hepsini kaldır", tw: "全部移除", uk: "Видалити все").into(),
+             danger: true,
+             act: Act::Rollback,
+@@ -146,7 +127,7 @@
+         (0, ID_MAIN) if UPD_ONLY.get() => {
+             ask(hwnd, Dialog {
+                 title: t!("Обновить выбранные?", "Update the selected?", ja: "選択したものを更新しますか?", pt: "Atualizar os selecionados?", zh: "更新所选项目？", es: "¿Actualizar lo seleccionado?", tw: "要更新所選項目嗎？", uk: "Оновити вибрані?").into(),
+-                text: tf!("Будут обновлены из этой версии установщика: {}. Остальные компоненты не трогаются, настройки сохраняются.", "Updated from this installer: {}. The other components are left alone, settings are kept.", ja: "このインストーラーから更新: {}。他のコンポーネントは変更されず、設定は保持されます。", pt: "Atualizados a partir deste instalador: {}. Os outros componentes ficam como estão, as configurações são mantidas.", zh: "将用此安装程序更新：{}。其他组件保持不变，设置会保留。", es: "Actualizado desde este instalador: {}. Los demás componentes se dejan como están, la configuración se conserva.", tw: "將由此安裝程式更新：{}。其他元件保持不變，設定將會保留。", uk: "Буде оновлено з цієї версії інсталятора: {}. Інші компоненти залишаться без змін, налаштування збережуться.", names(&picked())),
++                text: format!("{} {}.\n\n{}",t!("Обновить","Update"),picked().iter().map(|&i|PLUGINS[i].title.get()).collect::<Vec<_>>().join(", "),if picked().iter().any(|&i|PLUGINS[i].name=="wisp"){t!("Курсоры и тайлинг применятся сразу. Панель обновится при следующем входе.","Cursors and tiling take effect immediately. The taskbar updates at your next sign-in.")}else if picked().iter().any(|&i|PLUGINS[i].name=="rust-explorer-app"){t!("Папки и диски будут открываться в Проводнике WinRust. Тайлинг изменит расположение открытых окон сразу.", "Folders and drives will open in Rust Explorer. Tiling will rearrange open windows immediately.")}else{t!("Изменения панели и оболочки применятся при следующем входе.", "Taskbar and shell changes apply at the next sign-in.")}),
+                 ok: t!("Обновить", "Update", ja: "更新", pt: "Atualizar", zh: "更新", es: "Actualizar", tw: "更新", uk: "Оновити").into(),
+                 danger: false,
+                 act: Act::UpdatePicked,
+@@ -163,15 +144,12 @@
+                     SELECTED[o].store(v, Relaxed);
+                 }
+                 DRAGGED.set(memory);
++                dependencies(i, on);
+             }
+             repaint();
+         }
+         (0, ID_MAIN) => {
+             let (rm, add) = diff();
+-            if rm.is_empty() && add.iter().all(|&i| replaces_nothing(PLUGINS[i].name)) {
+-                let h = hwnd as isize;
+-                return start(hwnd, STARTING, move || apply(h)); // nothing in Windows changes: no questions
+-            }
+             let mut text = String::new();
+             if !add.is_empty() {
+                 text.push_str(&tf!("Будет установлено: {}.", "To be installed: {}.", ja: "インストールされるもの: {}。", pt: "Serão instalados: {}.", zh: "将安装：{}。", es: "Se instalará: {}.", de: "Wird installiert: {}.", fr: "À installer : {}.", tr: "Yüklenecek: {}.", tw: "將安裝：{}。", uk: "Буде встановлено: {}.", names(&add)));
+@@ -180,24 +158,15 @@
+                 if !text.is_empty() {
+                     text.push('\n');
+                 }
+-                text.push_str(&tf!("Будет удалено: {} (вернутся стандартные части Windows).", "To be removed: {} (the stock Windows parts come back).", ja: "削除されるもの: {} (Windows 標準の部品が元に戻ります)。", pt: "Serão removidos: {} (as partes originais do Windows voltam).", zh: "将移除：{}（系统自带的 Windows 部件会恢复）。", es: "Se quitará: {} (vuelven las partes originales de Windows).", de: "Wird entfernt: {} (die Standardteile von Windows kommen zurück).", fr: "À supprimer : {} (les composants Windows d’origine seront restaurés).", tr: "Kaldırılacak: {} (Windows'un kendi bileşenleri geri gelir).", tw: "將移除：{}（Windows 原廠元件將會還原）。", uk: "Буде видалено: {} (повернуться стандартні компоненти Windows).", names(&rm)));
++                text.push_str(&format!("{} {}.",t!("Удаление", "Removing"), rm.iter().map(|&i| PLUGINS[i].title.get()).collect::<Vec<_>>().join(", ")));
+             }
+             // what the big ones change gets its own warning
+             let mut big: Vec<usize> = add.iter().copied().filter(|&i| PLUGINS[i].name == RUST_EXPLORER || !PLUGINS[i].bulk).collect();
+             big.sort_by_key(|&i| PLUGINS[i].name != "purge"); // the one that cannot be undone is read first
+             for i in big {
+                 text.push_str(&format!("\n\n{}: {}", PLUGINS[i].title.get(), PLUGINS[i].warn.get()));
+-                if let Some(note) = (PLUGINS[i].name == RUST_EXPLORER).then(rx_guests_note).flatten() {
+-                    text.push_str(&format!("\n{note}"));
+-                }
+-            }
+-            if !add.is_empty() {
+-                text.push_str(t!("\n\nТочка восстановления создаётся, если включена защита системы.", "\n\nA restore point is made if System Protection is on.", ja: "\n\nシステムの保護が有効なら復元ポイントを作成します。", pt: "\n\nUm ponto de restauração é criado se a Proteção do Sistema estiver ativa.", zh: "\n\n如果已开启系统保护，安装前会创建还原点。", es: "\n\nSe crea un punto de restauración si la Protección del sistema está activada.", de: "\n\nEin Wiederherstellungspunkt wird erstellt, wenn der Systemschutz aktiviert ist.", fr: "\n\nUn point de restauration est créé si la protection du système est activée.", tr: "\n\nSistem Koruması açıksa geri yükleme noktası oluşturulur.", tw: "\n\n如果已開啟系統保護，將會建立還原點。", uk: "\n\nТочка відновлення створюється, якщо увімкнено захист системи."));
+-            }
+-            let purge = add.iter().any(|&i| PLUGINS[i].name == "purge");
+-            let (title, ok, danger) = if purge {
+-                (t!("Удалить приложения навсегда?", "Remove apps for good?", ja: "アプリを完全に削除しますか?", pt: "Remover os apps de vez?", zh: "永久删除应用？", es: "¿Quitar las aplicaciones para siempre?", de: "Apps dauerhaft entfernen?", fr: "Supprimer définitivement les applications ?", tr: "Uygulamalar kalıcı olarak silinsin mi?", tw: "要永久移除應用程式嗎？", uk: "Видалити програми назавжди?"), t!("Удалить навсегда", "Remove for good", ja: "完全に削除", pt: "Remover de vez", zh: "永久删除", es: "Quitar para siempre", de: "Dauerhaft entfernen", fr: "Supprimer définitivement", tr: "Kalıcı olarak sil", tw: "永久移除", uk: "Видалити назавжди"), true)
+-            } else if add.is_empty() {
++            }
++            let (title, ok, danger) = if add.is_empty() {
+                 (t!("Удалить выбранное?", "Remove the selected?", ja: "選択したものを削除しますか?", pt: "Remover os selecionados?", zh: "移除所选项目？", es: "¿Quitar lo seleccionado?", de: "Auswahl entfernen?", fr: "Supprimer les éléments sélectionnés ?", tr: "Seçilenler kaldırılsın mı?", tw: "要移除選取的項目嗎？", uk: "Видалити вибране?"), t!("Удалить", "Remove", ja: "削除", pt: "Remover", zh: "移除", es: "Quitar", de: "Entfernen", fr: "Supprimer", tr: "Kaldır", tw: "移除", uk: "Видалити"), true)
+             } else if rm.is_empty() {
+                 (t!("Установить выбранное?", "Install the selected?", ja: "選択したものをインストールしますか?", pt: "Instalar os selecionados?", zh: "安装所选项目？", es: "¿Instalar lo seleccionado?", de: "Auswahl installieren?", fr: "Installer les éléments sélectionnés ?", tr: "Seçilenler yüklensin mi?", tw: "要安裝選取的項目嗎？", uk: "Установити вибране?"), t!("Установить", "Install", ja: "インストール", pt: "Instalar", zh: "安装", es: "Instalar", de: "Installieren", fr: "Installer", tr: "Yükle", tw: "安裝", ko: "설치", uk: "Установити"), false)
+@@ -205,12 +174,6 @@
+                 (t!("Применить изменения?", "Apply the changes?", ja: "変更を適用しますか?", pt: "Aplicar as alterações?", zh: "应用更改？", es: "¿Aplicar los cambios?", de: "Änderungen anwenden?", fr: "Appliquer les modifications ?", tr: "Değişiklikler uygulansın mı?", tw: "要套用變更嗎？", uk: "Застосувати зміни?"), t!("Применить", "Apply", ja: "適用", pt: "Aplicar", zh: "应用", es: "Aplicar", de: "Anwenden", fr: "Appliquer", tr: "Uygula", tw: "套用", uk: "Застосувати"), false)
+             };
+             ask(hwnd, Dialog { title: title.into(), text, ok: ok.into(), danger, act: Act::InstallAll });
+-        }
+-        (3, ID_DEFAULT_APPS) => {
+-            // the installer runs elevated: explorer.exe opens Settings as the desktop user; one click there sets the default
+-            // RegisteredApplications keeps the English name in every UI language
+-            let uri = winrust_common::settings::default_apps_uri("WinRust Notepad");
+-            let _ = Command::new(winrust_common::launch::system_program("explorer.exe")).arg(uri).spawn();
+         }
+         (3, ID_BACK) => {
+             reset_selection();
+diff --git a/src/ui/layout.rs b/src/ui/layout.rs
+--- a/src/ui/layout.rs
++++ b/src/ui/layout.rs
+@@ -3,31 +3,22 @@
+ pub(crate) const DESK_W: f32 = 980.0;
+ /// The picture ends here and the footer with the buttons starts.
+ pub(crate) const DESK_H: f32 = 594.0;
+-/// The taskbar at the bottom of the picture: the topbar component.
+-pub(crate) const BAR_T: f32 = 548.0;
++/// The taskbar at the bottom of the picture: the smooth component.
++pub(crate) const BAR_T: f32 = 588.0;
+ /// Below the windows: the headline and up to three lines under it.
+-pub(crate) const SAY_T: f32 = 456.0;
++pub(crate) const SAY_T: f32 = 580.0;
+ const _: () = assert!(SAY_T < BAR_T && BAR_T < DESK_H);
+ 
+-/// A component's window on the desktop: left, top, right, bottom. None = the taskbar (topbar), or a component nobody placed.
++/// A component's window on the desktop: left, top, right, bottom. None = the taskbar (smooth), or a component nobody placed.
+ pub(crate) fn place(name: &str) -> Option<[f32; 4]> {
+-    let (l, t, w, h) = match name {
+-        "rust-settings" => (20.0, 20.0, 190.0, 130.0),
+-        "rust-shortcuts" => (20.0, 164.0, 190.0, 126.0),
+-        "wintools" => (20.0, 304.0, 190.0, 140.0),
+-        "rust-explorer" => (226.0, 20.0, 262.0, 190.0),
+-        "rust-explorer-app" => (226.0, 224.0, 172.0, 140.0),
+-        "rust-search" => (414.0, 224.0, 200.0, 156.0),
+-        "rtaskmgr-win32" => (504.0, 20.0, 210.0, 190.0),
+-        "photoview" => (730.0, 20.0, 230.0, 160.0),
+-        "wiztree" => (630.0, 224.0, 180.0, 156.0),
+-        "debloat" => (826.0, 194.0, 134.0, 122.0),
+-        "purge" => (826.0, 330.0, 134.0, 118.0),
+-        _ => return None,
+-    };
+-    Some([l, t, l + w, t + h])
++    let index=["rust-explorer","smooth","rust-explorer-app","cute-borders","rust-search","rust-settings",
++        "rtaskmgr-win32","rust-shortcuts","wintools","photoview","wiztree","rs-wallpaper"].iter().position(|n|*n==name);
++    if name=="wisp"{return Some([39.,333.,335.,398.]);}
++    let index=index?;
++    let x=373.0+301.0*(index/6) as f32;
++    let y=143.0+71.0*(index%6) as f32;
++    Some([x,y,x+271.,y+68.])
+ }
+-
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -39,14 +30,14 @@
+             "RUST_EXPLORER" => "rust-explorer",
+             quoted => quoted.trim_matches('"'),
+         }).collect();
+-        assert!(names.contains(&"topbar") && names.len() >= 12, "the PLUGINS table was not read: {names:?}");
++        assert!(names.contains(&"smooth") && names.len() >= 12, "the PLUGINS table was not read: {names:?}");
+         names
+     }
+ 
+     #[test]
+     fn every_component_has_a_window() {
+         for n in plugin_names() {
+-            assert!(n == "topbar" || place(n).is_some(), "{n} has no place on the installer's desktop: the window could not install it");
++            assert!(n == "smooth" || place(n).is_some(), "{n} has no place on the installer's desktop: the window could not install it");
+         }
+     }
+ 
+diff --git a/src/ui/mod.rs b/src/ui/mod.rs
+--- a/src/ui/mod.rs
++++ b/src/ui/mod.rs
+@@ -1,5 +1,4 @@
+ mod actions;
+-mod art;
+ mod boxes;
+ mod desk;
+ mod draw;
+@@ -19,6 +18,5 @@
+ pub(crate) use draw::ACCENT;
+ pub(crate) use paint::paint;
+ use crate::*;
+-use art::*;
+ use desk::*;
+ use layout::*;
+diff --git a/src/ui/paint.rs b/src/ui/paint.rs
+--- a/src/ui/paint.rs
++++ b/src/ui/paint.rs
+@@ -43,40 +43,19 @@
+     if let Some((title, text, ok_label, danger)) = dialog {
+         ui.shape([0.0, 0.0, w, WIN_H + 1.0], 0.0, argb(0, 160));
+         let (d, cancel, okb) = dialog_boxes(w);
+-        ui.round(d, 4.0, PANEL, BORDER);
+-        ui.shape([d[0], d[1], d[2], d[1] + 3.0], 0.0, argb(if danger { BAD } else { ACCENT }, 255));
++        ui.round(d, 21.0, PANEL, BORDER);
++        
+         // the red of a danger is close to the accent: a warning sign tells them apart
+         let tl = if danger { d[0] + 54.0 } else { d[0] + 24.0 };
+         if danger {
+             ui.text_in("\u{E7BA}", [d[0] + 24.0, d[1] + 22.0, tl, d[1] + 50.0], 20.0, 400, rgb(255, 204, 0), DT_LEFT | DT_VCENTER | DT_SINGLELINE, winrust_common::style::icon_face());
+         }
+-        ui.text(&title, [tl, d[1] + 22.0, d[2] - 24.0, d[1] + 50.0], 16.0, 600, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+-        ui.text(&text, [d[0] + 24.0, d[1] + 60.0, d[2] - 24.0, cancel[1] - 14.0], 12.5, 400, DIM, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
++        ui.text(&title, [tl, d[1] + 22.0, d[2] - 24.0, d[1] + 50.0], 18.0, 600, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
++        ui.text(&text, [d[0] + 24.0, d[1] + 60.0, d[2] - 24.0, cancel[1] - 14.0], 14.0, 400, DIM, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+         button(&ui, cancel, t!("Отмена", "Cancel", ja: "キャンセル", pt: "Cancelar", zh: "取消", es: "Cancelar", de: "Abbrechen", fr: "Annuler", tr: "İptal", tw: "取消", uk: "Скасувати"), 1, hot(ID_CANCEL));
+         button(&ui, okb, &ok_label, if danger { 2 } else { 0 }, hot(ID_OK));
+     }
+ 
+-    // settings panel of a plugin (topbar: the OneDrive icon, rust-search: Windows' own search)
+-    if let Some(i) = SETTINGS.get() {
+-        ui.shape([0.0, 0.0, w, WIN_H + 1.0], 0.0, argb(0, 160));
+-        let (d, _, closeb) = settings_boxes(w);
+-        ui.round(d, 4.0, PANEL, BORDER);
+-        ui.shape([d[0], d[1], d[2], d[1] + 3.0], 0.0, argb(ACCENT, 255));
+-        ui.text(&tf!("Настройки: {}", "{} settings", ja: "{} の設定", pt: "Configurações de {}", zh: "{} 设置", es: "Configuración de {}", de: "{}-Einstellungen", fr: "Paramètres de {}", tr: "{} ayarları", tw: "{} 設定", uk: "Налаштування: {}", PLUGINS[i].title.get()), [d[0] + 24.0, d[1] + 22.0, d[2] - 24.0, d[1] + 50.0], 16.0, 600, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+-        let group = [d[0] + 24.0, d[1] + 72.0, d[2] - 24.0, d[1] + 72.0 + 64.0];
+-        let inner = rgb(56, 56, 56);
+-        ui.round(group, 3.0, inner, inner);
+-        let (sw, t) = (switch_box(w), group[1]);
+-        let (label, sub, on) = if PLUGINS[i].name == "rust-search" {
+-            (t!("Оставить поиск Windows включённым", "Keep Windows Search on", ja: "Windows 検索を有効のままにする", pt: "Manter a pesquisa do Windows ativa", zh: "保持 Windows 搜索启用", es: "Mantener activa la búsqueda de Windows", de: "Windows-Suche eingeschaltet lassen", fr: "Garder la recherche Windows active", tr: "Windows aramasını açık tut", tw: "保持 Windows 搜尋啟用", ko: "Windows 검색을 켜 둔 채로 사용", uk: "Залишити пошук Windows увімкненим"), t!("Работает рядом с поиском WinRust, а не заменяется им", "It works next to WinRust's search instead of being replaced", ja: "置き換えずに、WinRust の検索と並べて使えます", pt: "Funciona ao lado da pesquisa da WinRust em vez de ser substituída", zh: "与 WinRust 搜索并存，而不是被取代", es: "Funciona junto a la búsqueda de WinRust en vez de ser reemplazada", de: "Sie läuft neben der WinRust-Suche, statt ersetzt zu werden", fr: "Elle fonctionne à côté de celle de WinRust au lieu d’être remplacée", tr: "WinRust aramasının yerine geçmesi yerine onunla birlikte çalışır", tw: "與 WinRust 搜尋並存，而不是被取代", ko: "WinRust 검색으로 바뀌지 않고 함께 작동합니다", uk: "Працює поруч із пошуком WinRust, а не замінюється ним"), keep_windows_search())
+-        } else {
+-            (t!("Скрыть значок OneDrive", "Hide the OneDrive icon", ja: "OneDrive アイコンを隠す", pt: "Ocultar o ícone do OneDrive", zh: "隐藏 OneDrive 图标", es: "Ocultar el ícono de OneDrive", de: "OneDrive-Symbol ausblenden", fr: "Masquer l’icône OneDrive", tr: "OneDrive simgesini gizle", tw: "隱藏 OneDrive 圖示", uk: "Приховати значок OneDrive"), t!("Синхронизация продолжает работать", "Sync keeps working", ja: "同期は引き続き動作します", pt: "A sincronização continua funcionando", zh: "同步功能仍可正常使用", es: "La sincronización sigue funcionando", de: "Die Synchronisierung läuft weiter", fr: "La synchronisation continue de fonctionner", tr: "Eşitleme çalışmaya devam eder", tw: "同步處理功能仍可正常運作", uk: "Синхронізація продовжує працювати"), od_hidden())
+-        };
+-        ui.text(label, [group[0] + 16.0, t + 12.0, sw[0] - 12.0, t + 32.0], 14.0, 500, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+-        ui.text(sub, [group[0] + 16.0, t + 32.0, sw[0] - 12.0, t + 52.0], 12.0, 400, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+-        switch(&ui, sw, on, BUSY.load(Relaxed));
+-        button(&ui, closeb, t!("Готово", "Done", ja: "完了", pt: "Concluído", zh: "完成", es: "Listo", de: "Fertig", fr: "Terminé", tr: "Tamamlandı", tw: "完成", uk: "Готово"), 0, hot(ID_CANCEL));
+-    }
+ 
+     GdipDeleteGraphics(g);
+     BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
+@@ -91,23 +70,21 @@
+ pub(crate) unsafe fn footer(ui: &Ui, s: &State, hover: Option<usize>) {
+     let hot = |id: usize| hover == Some(id);
+     let icons = winrust_common::style::icon_face();
+-    ui.shape([0.0, DESK_H, WIN_W, WIN_H + 1.0], 0.0, argb(HEAD, 255));
++    ui.shape([0.0, DESK_H, WIN_W, WIN_H + 1.0], 0.0, argb(HEAD, 155));
+     let link = |id: usize| if hot(id) { TEXT } else { LIT };
+     let left = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+ 
+-    ui.text(&format!("WinRust {}", update::current()), [PAD, UP_T, PAD + 130.0, UP_T + LINK_H], 12.0, 400, lerp(DIM, HEAD, 0.15), left);
+-    if let Some(v) = update::NEWER.lock().unwrap().clone() {
+-        ui.text(&tf!("Новая версия {} ›", "New version {} ›", ja: "新しいバージョン {} ›", pt: "Nova versão {} ›", zh: "新版本 {} ›", es: "Nueva versión {} ›", de: "Neue Version {} ›", fr: "Nouvelle version {} ›", tr: "Yeni sürüm {} kapıda ›", tw: "新版本 {} ›", uk: "Нова версія {} ›", v), update_box(), 12.0, 600, link(ID_UPDATE), left);
+-    }
++    ui.text("WinRustSmooth 0.6", [PAD, UP_T, PAD + 130.0, UP_T + LINK_H], 12.0, 400, LIT, left);
++    ui.text(t!("Проверить GitHub","Check GitHub"), update_box(), 12.0, 600, link(ID_UPDATE), left);
+     match s.page {
+         0 if s.upd => {}
+         0 if rows().any(|i| INSTALLED[i].load(Relaxed)) => {
+-            ui.text(t!("Удалить WinRust", "Remove WinRust", ja: "WinRust を削除", pt: "Remover a WinRust", zh: "移除 WinRust", es: "Quitar WinRust", de: "WinRust entfernen", fr: "Désinstaller WinRust", tr: "WinRust'u kaldır", tw: "移除 WinRust", ko: "WinRust 제거", uk: "Видалити WinRust"), rollback_box(), 13.0, 400, if hot(ID_ROLLBACK) { TEXT } else { rgb(255, 138, 128) }, left);
+-            if winrust_common::shortcuts::tool_exe().is_some() {
++            ui.text(t!("Удалить WinRustSmooth", "Remove WinRustSmooth", ja: "WinRust を削除", pt: "Remover a WinRust", zh: "移除 WinRust", es: "Quitar WinRust", de: "WinRust entfernen", fr: "Désinstaller WinRust", tr: "WinRust'u kaldır", tw: "移除 WinRust", ko: "WinRust 제거", uk: "Видалити WinRust"), rollback_box(), 13.0, 400, if hot(ID_ROLLBACK) { TEXT } else { rgb(255, 138, 128) }, left);
++            if installed("rust-shortcuts") {
+                 ui.text(t!("Горячие клавиши…", "Shortcuts…", ja: "ショートカット…", pt: "Atalhos…", zh: "快捷键设置…", es: "Accesos directos.", tw: "快速鍵…", uk: "Гарячі клавіші…"), shortcuts_box(), 13.0, 600, link(ID_SHORTCUTS), left);
+             }
+         }
+-        0 => ui.text(t!("Попробовать 15 минут без установки", "Try for 15 minutes without installing", ja: "インストールせずに 15 分間試す", pt: "Testar por 15 minutos sem instalar", zh: "免安装试用 15 分钟", es: "Probar 15 minutos sin instalar", de: "15 Minuten ohne Installation testen", fr: "Essayer pendant 15 minutes sans installer", tr: "Yüklemeden 15 dakika dene", tw: "免安裝試用 15 分鐘", ko: "설치 없이 15분 동안 사용해 보기", uk: "Спробувати 15 хвилин без встановлення"), wide_link_box(), 13.0, 600, link(ID_TRY), left),
++        0 => ui.text(t!("Сохранить исходники…", "Save source code…"), wide_link_box(), 13.0, 600, link(ID_TRY), left),
+         3 if show_default_link() => ui.text(t!("Сделать Блокнот WinRust программой по умолчанию…", "Make WinRust Notepad the default app…", ja: "WinRust メモ帳を既定のアプリにする…", pt: "Definir o Bloco de Notas WinRust como padrão…", zh: "将 WinRust 记事本设为默认应用…", es: "Hacer de WinRust Bloc de notas la app predeterminada…", de: "WinRust Editor als Standard-App festlegen…", fr: "Faire de WinRust Bloc-notes l’app par défaut…", tr: "WinRust Not Defteri'ni varsayılan uygulama yap…", tw: "將 WinRust 記事本設為預設應用程式…", uk: "Зробити Блокнот WinRust програмою за замовчуванням…"), wide_link_box(), 13.0, 600, link(ID_DEFAULT_APPS), left),
+         _ => {}
+     }
+@@ -124,7 +101,7 @@
+     }
+     let lb = lang_box();
+     let open = LANG_OPEN.get().is_some();
+-    ui.round(lb, 4.0, if hot(ID_LANG) || open { rgb(38, 54, 72) } else { HEAD }, if open { LIT } else { rgb(82, 98, 116) });
++    ui.round(lb, 15.0, if hot(ID_LANG) || open { rgb(38, 54, 72) } else { HEAD }, if open { LIT } else { rgb(82, 98, 116) });
+     ui.text(i18n::lang().name(), [lb[0] + 10.0, lb[1], lb[2] - 26.0, lb[3]], 13.0, 400, TEXT, left);
+     ui.text_in(if open { "\u{E70D}" } else { "\u{E70E}" }, [lb[2] - 22.0, lb[1], lb[2] - 8.0, lb[3]], 9.0, 400, DIM, DT_RIGHT | DT_SINGLELINE | DT_VCENTER, icons); // the list opens upwards
+     if let Some((id, label)) = secondary() {
+diff --git a/src/ui/state.rs b/src/ui/state.rs
+--- a/src/ui/state.rs
++++ b/src/ui/state.rs
+@@ -18,8 +18,8 @@
+ pub(crate) const ID_CHECK: usize = 100; // + plugin index: the whole window toggles it
+ pub(crate) const STARTING: usize = usize::MAX - 1; // JOB before apply() picks its first step
+ 
+-pub(crate) const HEAD: u32 = rgb(13, 27, 42); // footer and title bar
+-pub(crate) const ON_ACCENT: u32 = rgb(255, 255, 255); // text and ticks on the accent colour
++pub(crate) const HEAD: u32 = rgb(25, 25, 42); // footer and title bar
++pub(crate) const ON_ACCENT: u32 = rgb(23, 19, 41); // text and ticks on the accent colour
+ 
+ thread_local! {
+     pub(crate) static PAGE: Cell<u8> = const { Cell::new(0) }; // 0 choosing, 2 working, 3 done
+@@ -40,7 +40,7 @@
+ }
+ 
+ pub(crate) fn updatable() -> impl Iterator<Item = usize> {
+-    ready().filter(|&i| INSTALLED[i].load(Relaxed))
++    ready().filter(|&i| INSTALLED[i].load(Relaxed) || (PLUGINS[i].name=="wisp"&&STALE[i].load(Relaxed)))
+ }
+ 
+ /// Whether an installed component differs from the copy this installer carries: what the Update page offers (#1411).
+@@ -83,7 +83,10 @@
+     PICK.iter().for_each(|p| p.store(false, Relaxed));
+     let fresh = !rows().any(|i| INSTALLED[i].load(Relaxed));
+     for i in rows() {
+-        SELECTED[i].store(preselected(PLUGINS[i].name, INSTALLED[i].load(Relaxed), fresh), Relaxed);
++        SELECTED[i].store(fresh || INSTALLED[i].load(Relaxed), Relaxed);
++    }
++    if let Some(i)=rows().find(|&i| PLUGINS[i].name==RUST_EXPLORER && SELECTED[i].load(Relaxed)) {
++        dependencies(i,true);
+     }
+ }
+ 
+diff --git a/src/upstream.rs b/src/upstream.rs
+new file mode 100644
+--- /dev/null
++++ b/src/upstream.rs
+@@ -0,0 +1,57 @@
++use super::*;
++fn git(d:&Path,args:&[&str])->Result<String,String>{
++    let path=PathBuf::from(env::var_os("ProgramFiles").ok_or("ProgramFiles")?).join(r"Git\cmd\git.exe");
++    let out=Command::new(path).current_dir(d).env("GIT_TERMINAL_PROMPT","0").env("GCM_INTERACTIVE","Never")
++        .args(["-c","http.sslBackend=openssl","-c","http.lowSpeedLimit=256","-c","http.lowSpeedTime=60","-c","gc.auto=0"])
++        .args(args).creation_flags(0x08000000).output().map_err(|e|format!("Git for Windows · {e}"))?;
++    if !out.status.success(){return Err(String::from_utf8_lossy(&out.stderr).chars().take(450).collect());}
++    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
++}
++fn fetch(name:&str,url:&str,base:&str)->Result<(u32,String),String>{
++    let dir=home().join("repos").join(format!("{name}.git"));
++    fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
++    if !dir.join("HEAD").is_file(){git(&dir,&["init","--bare","."])?;}
++    if git(&dir,&["rev-parse","--is-bare-repository"])?!="true" {return Err("Invalid Git repository".into());}
++    git(&dir,&["fetch","--atomic","--no-tags",url,"+refs/heads/*:refs/remotes/upstream/*","+refs/tags/*:refs/tags/*"])?;
++    if git(&dir,&["rev-parse","--is-shallow-repository"])?!="false"{return Err("Incomplete history".into());}
++    let head=git(&dir,&["rev-parse","refs/remotes/upstream/main^{commit}"])?;
++    let base=if base.is_empty(){&head}else{base};
++    if base.len()!=40 || !base.bytes().all(|c|c.is_ascii_hexdigit()){return Err("Unknown revision".into());}
++    let range=format!("{base}..{head}");
++    let count=git(&dir,&["rev-list","--count",&range])?.parse::<u32>().map_err(|e|e.to_string())?;
++    let log=git(&dir,&["log","--no-show-signature","-3","--format=%h %s",&range])?;
++    let log=log.lines().map(|s|s.chars().take(75).collect::<String>()).collect::<Vec<_>>().join("\n");
++    Ok((count,format!("{name}   {} → {}   (+{count})\n{log}",&base[..8],&head[..8])))
++}
++fn store(file:&str,data:&str){
++    let tmp=home().join(format!("{file}-{}.tmp",std::process::id()));
++    if fs::write(&tmp,data).is_ok(){let _=fs::rename(tmp,home().join(file));}
++}
++pub fn sync(show:bool){
++    let repos=[
++        ("WinRust","https://github.com/HuhDept/WinRust.git","b90e3b0c9782e7367a46b34dc7d7157c8c3db2dc"),
++        ("Smooth","https://github.com/fursonek/smooth.git","54532c464760170e32c128003fa35e560bff170e"),
++        ("WinRustSmooth","https://github.com/silenceremember/WinRustSmooth.git",option_env!("WRS_REV").unwrap_or(""))
++    ];
++    let _=fs::create_dir_all(home());
++    let mut report=String::new();
++    let mut total=0u32;
++    let mut failed=false;
++    let checks=repos.map(|(n,url,base)|thread::spawn(move||fetch(n,url,base)));
++    for ((name,_,_),check) in repos.into_iter().zip(checks){
++        let cache=format!("{name}.count");
++        match check.join().unwrap_or_else(|_|Err("Git worker exited".into())){
++            Ok((count,text))=>{total=total.saturating_add(count);store(&cache,&count.to_string());report+=&text;}
++            Err(e)=>{
++                total=total.saturating_add(fs::read_to_string(home().join(cache)).ok().and_then(|v|v.parse().ok()).unwrap_or(0));
++                failed=true;
++                report+=&format!("{name} · {}",e.chars().take(160).collect::<String>());
++            }
++        }
++        report.push_str("\n\n");
++    }
++    report.push_str("Скачаны только доступные исходники и история Git.\nОбновление приложений требует сборки и запуска установщика.");
++    store("updates.txt",&report);
++    store("updates.state",&format!("{total} {}",if failed{"offline"}else{"ok"}));
++    if show {unsafe{MessageBoxW(null_mut(),wide(&report).as_ptr(),wide("WinRustSmooth · GitHub").as_ptr(),MB_OK);}}
++}

@@ -1,0 +1,517 @@
+diff --git a/crates/platform/Cargo.toml b/crates/platform/Cargo.toml
+--- a/crates/platform/Cargo.toml
++++ b/crates/platform/Cargo.toml
+@@ -8,6 +8,7 @@
+ license.workspace = true
+ 
+ [dependencies]
++winrust-common = { path = "../../../WinRust/common" }
+ smooth-core.workspace = true
+ windows.workspace = true
+ windows-core.workspace = true
+diff --git a/crates/platform/src/apps.rs b/crates/platform/src/apps.rs
+--- a/crates/platform/src/apps.rs
++++ b/crates/platform/src/apps.rs
+@@ -301,6 +301,15 @@
+ }
+ 
+ pub fn launch(id: &str, admin: bool) -> bool {
++    if crate::fusion::active() && !admin {
++        let lower=id.to_ascii_lowercase();
++        let target=if lower.ends_with(".lnk") {link_target(id).unwrap_or_default().to_ascii_lowercase()} else {lower};
++        if target=="microsoft.windows.explorer" || target=="explorer.exe" || target.ends_with(r"\explorer.exe") ||
++            target.ends_with(r"\file explorer.lnk") || target=="windows.explorer" {
++            return crate::fusion::explorer(&[]);
++        }
++        if let Some(ok)=crate::fusion::open(id){return ok;}
++    }
+     if id.starts_with("steam:") {
+         return crate::util::open(id);
+     }
+diff --git a/crates/platform/src/files.rs b/crates/platform/src/files.rs
+--- a/crates/platform/src/files.rs
++++ b/crates/platform/src/files.rs
+@@ -1,58 +1,6 @@
+-//! Finding files through the index Windows already keeps. Nothing is indexed here.
+-use windows::core::*;
+-use windows::Storage::Search::*;
+-use windows::Storage::*;
+-
+ #[derive(Clone, Debug, PartialEq)]
+ pub struct Hit {
+     pub name: String,
+     pub path: String,
+     pub folder: bool,
+ }
+-
+-/// Files and folders under the user's profile whose name contains every word of `query`.
+-pub fn search(query: &str, max: usize) -> Result<Vec<Hit>> {
+-    let Some((home, names)) = home().zip(names(query)) else { return Ok(vec![]) };
+-    find(&home, &names, max)
+-}
+-/// The same everywhere else, for those who let Windows index more than their own folders. A disk it does not index has
+-/// nothing to say, and says so at once.
+-pub fn elsewhere(query: &str, max: usize) -> Vec<Hit> {
+-    let Some((home, names)) = home().zip(names(query)) else { return vec![] };
+-    let filter = format!("{names} AND NOT System.ItemPathDisplay:~<\"{home}\\\"");
+-    let mut out = vec![];
+-    for disk in crate::stats::fixed() {
+-        if out.len() < max {
+-            out.extend(find(&format!("{disk}:\\"), &filter, max - out.len()).unwrap_or_default());
+-        }
+-    }
+-    out
+-}
+-
+-/// What programs keep for themselves, and shortcuts to apps, which are found as apps.
+-const OF_NO_USE: [&str; 2] = [r"\AppData\", r"\Start Menu\"];
+-
+-fn home() -> Option<String> {
+-    std::env::var("USERPROFILE").ok().filter(|h| !h.is_empty())
+-}
+-/// The question to the index: every word somewhere in the name.
+-fn names(query: &str) -> Option<String> {
+-    let words: Vec<String> = query.split_whitespace().map(|w| w.replace(['"', '*', '(', ')', ':'], "")).filter(|w| !w.is_empty()).collect();
+-    (!words.is_empty()).then(|| words.iter().map(|w| format!("System.FileName:~=\"{w}\"")).collect::<Vec<_>>().join(" AND "))
+-}
+-fn find(dir: &str, filter: &str, max: usize) -> Result<Vec<Hit>> {
+-    let o = QueryOptions::new()?;
+-    o.SetFolderDepth(FolderDepth::Deep)?;
+-    o.SetIndexerOption(IndexerOption::OnlyUseIndexer)?;
+-    o.SetUserSearchFilter(&HSTRING::from(filter))?;
+-    let sort = o.SortOrder()?;
+-    sort.Clear()?;
+-    sort.Append(&SortEntry { PropertyName: h!("System.DateModified").clone(), AscendingOrder: false })?;
+-    let dir = StorageFolder::GetFolderFromPathAsync(&HSTRING::from(dir))?.join()?;
+-    let items = dir.CreateItemQueryWithOptions(&o)?.GetItemsAsync(0, max as u32)?.join()?;
+-    Ok(items
+-        .into_iter()
+-        .filter_map(|i| Some(Hit { name: i.Name().ok()?.to_string(), path: i.Path().ok()?.to_string(), folder: i.IsOfType(StorageItemTypes::Folder).unwrap_or(false) }))
+-        .filter(|h| !h.path.is_empty() && !OF_NO_USE.iter().any(|p| h.path.contains(p)))
+-        .collect())
+-}
+diff --git a/crates/platform/src/fusion.rs b/crates/platform/src/fusion.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/platform/src/fusion.rs
+@@ -0,0 +1,110 @@
++//! Only WinRust handles file lookup, directory navigation and the system shortcuts below.
++use crate::files::Hit;
++use std::{path::Path,process::Command,sync::OnceLock};
++use windows::Win32::{Foundation::{LPARAM,WPARAM,RECT},Graphics::Gdi::{GetMonitorInfoW,HMONITOR,MONITORINFO},UI::WindowsAndMessaging::*};
++pub fn active()->bool{
++    static V:OnceLock<bool>=OnceLock::new();
++    *V.get_or_init(||std::env::var_os("WR_SMOOTH_SESSION").is_some())
++}
++fn run(name:&str,args:&[&str])->bool {
++    let Ok(exe)=std::env::current_exe() else{return false;};
++    Command::new(exe.with_file_name(name)).args(args).spawn().is_ok()
++}
++pub fn explorer(args:&[&str])->bool {run("rust-explorer.exe",args)}
++pub fn open(t:&str)->Option<bool>{
++    if t.starts_with("ms-settings:"){return Some(run("rust-settings.exe",&[t]));}
++    let p=Path::new(t);
++    if p.is_absolute() && p.is_dir(){return Some(explorer(&[t]));}
++    None
++}
++pub fn key(vk:u16){
++    match vk {
++        0x45=>{explorer(&[]);}
++        0x44=>winrust_common::desktop::toggle_shortcut(),
++        0x49=>{run("rust-settings.exe",&[]);}
++        0x1b=>{run("rtaskmgr-win32.exe",&[]);}
++        0x52=>unsafe{
++            if let Ok(h)=FindWindowW(windows::core::w!("rs_launcher"),None){
++                let _=PostMessageW(Some(h),WM_HOTKEY,WPARAM(2),LPARAM(0));
++            }
++        }
++        _=>{}
++    }
++}
++fn hits(paths:Vec<String>,max:usize)->Vec<Hit>{
++    let mut seen=std::collections::HashSet::new();
++    paths.into_iter().filter_map(|path|{
++        let p=Path::new(&path);
++        if !p.is_absolute() || !seen.insert(path.to_lowercase()){return None;}
++        Some(Hit{name:p.file_name()?.to_string_lossy().into_owned(), folder:p.is_dir(),path})
++    }).take(max).collect()
++}
++pub fn results(q:&str,max:usize)->Vec<Hit>{
++    let q=q.trim();
++    if q.is_empty() || q.len()>2048 || q.contains(['\n','\r','\0']){return vec![];}
++    hits(winrust_common::search::ask_all(q),max)
++}
++
++fn area(x:i32,y:i32,w:i32,h:i32,top:bool,height:i32)->Option<RECT>{
++    if height<0 || height>h/3 || w<=0 || h<=0{return None;}
++    let mut r=RECT{left:x,top:y,right:x+w,bottom:y+h};
++    if top{r.top+=height;}else{r.bottom-=height;}
++    Some(r)
++}
++fn pad(mut r:RECT,px:i32)->RECT{
++    let gap=px.clamp(0,((r.right-r.left).min(r.bottom-r.top)/5).max(0));
++    r.left+=gap; r.top+=gap; r.right-=gap; r.bottom-=gap; r
++}
++#[cfg(test)] #[test] fn check_margins(){
++    let left=pad(area(-1920,0,1920,1080,false,60).unwrap(),12);
++    assert_eq!((left.left,left.top,left.right,left.bottom),(-1908,12,-12,1008));
++    let hi=pad(area(0,0,2560,1440,true,96).unwrap(),18);
++    assert_eq!((hi.left,hi.top,hi.right,hi.bottom),(18,114,2542,1422));
++}
++pub fn clear_area(){
++    if !active() || !crate::taskbar::explorer_bars().is_empty(){return;}
++    for m in crate::util::monitors(){
++        let mut r=RECT{left:m.x,top:m.y,right:m.x+m.w,bottom:m.y+m.h};
++        unsafe{let _=SystemParametersInfoW(SPI_SETWORKAREA,0,Some((&mut r as *mut RECT).cast()),Default::default());}
++    }
++}
++pub fn reserve(m:&crate::util::Monitor,top:bool,height:i32){
++    let Some(r)=area(m.x,m.y,m.w,m.h,top,height) else{return;};
++    let mut r=pad(r,(12.0*m.scale).round() as i32);
++    let mut info=MONITORINFO{cbSize:std::mem::size_of::<MONITORINFO>() as _,..Default::default()};
++    unsafe {
++        if GetMonitorInfoW(HMONITOR(m.id as _),&mut info).as_bool() && info.rcWork!=r {
++            let _=SystemParametersInfoW(SPI_SETWORKAREA,0,Some((&mut r as *mut RECT).cast()),Default::default());
++            let _=PostMessageW(Some(HWND_BROADCAST),WM_SETTINGCHANGE,WPARAM(SPI_SETWORKAREA.0 as usize),LPARAM(0));
++        }
++    }
++}
++#[cfg(test)] mod tests{
++    use super::*;
++    #[test] fn dedup_and_limit(){
++        let v=hits(vec![r"C:\Game\a.blend",r"c:\Game\A.blend","relative","",r"D:\b.png"].into_iter().map(String::from).collect(),8);
++        assert_eq!(v.iter().map(|p|p.name.as_str()).collect::<Vec<_>>(),["a.blend","b.png"]);
++    }
++    #[test] fn two_screens(){
++        assert_eq!(area(-1920,0,1920,1080,true,48).unwrap().top,48);
++        assert_eq!(area(0,0,2560,1440,false,60).unwrap().bottom,1380);
++        assert!(area(0,0,200,100,false,500).is_none());
++    }
++    #[test] fn invalid_query(){
++        for s in ["","  ","a\nb","\0"]{assert!(results(s,8).is_empty());}
++    }
++}
++pub fn changes()->Option<(u32,bool)>{
++    if !active(){return None;}
++    let p=std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("WinRustSmooth/updates.state");
++    let s=std::fs::read_to_string(p).unwrap_or_default();
++    let mut words=s.split_whitespace();
++    Some((words.next().and_then(|n|n.parse().ok()).unwrap_or(0),words.next()==Some("offline")))
++}
++pub fn report(){
++    if !active(){return;}
++    if let Ok(e)=std::env::current_exe(){
++        let file=if e.with_file_name("WinRustSmooth.exe").is_file(){"WinRustSmooth.exe"}else{"WinRust.exe"};
++        run(file,&["--sync"]);
++    }
++}
+diff --git a/crates/platform/src/keys.rs b/crates/platform/src/keys.rs
+--- a/crates/platform/src/keys.rs
++++ b/crates/platform/src/keys.rs
+@@ -18,6 +18,7 @@
+     Quick,
+     Tray,
+     Search,
++    Bridge(u16),
+     /// Win+V: what was copied.
+     Clips,
+     /// Alt+Tab pressed; true goes backwards.
+@@ -169,6 +170,9 @@
+             }
+             _ => {}
+         }
++        if crate::fusion::active() && !self.alt && !self.win && self.shift && v == VK_ESCAPE && (self.down[VK_LCONTROL.0 as usize] || self.down[VK_RCONTROL.0 as usize]) {
++            return Verdict { swallow: true, mask: false, key: (down && !was).then_some(Key::Bridge(0x1b)) };
++        }
+         if on.volume && !self.win {
+             let k = match v {
+                 VK_VOLUME_UP => Some(Key::VolumeUp),
+@@ -194,6 +198,7 @@
+                     0x56 if on.clips && !self.shift => Some(Key::Clips),
+                     _ if !on.win => None,
+                     0x31..=0x39 => Some(Key::App(vk as usize - 0x31, self.shift)),
++                    0x45 | 0x44 | 0x49 | 0x52 if !self.shift && crate::fusion::active() => Some(Key::Bridge(vk)),
+                     0x41 if !self.shift => Some(Key::Quick),
+                     0x42 if !self.shift => Some(Key::Tray),
+                     // Win+Shift+S is a screenshot and stays with Windows.
+diff --git a/crates/platform/src/lib.rs b/crates/platform/src/lib.rs
+--- a/crates/platform/src/lib.rs
++++ b/crates/platform/src/lib.rs
+@@ -7,6 +7,7 @@
+ pub mod audio;
+ pub mod clipboard;
+ pub mod files;
++pub mod fusion;
+ pub mod image;
+ pub mod keys;
+ pub mod media;
+diff --git a/crates/platform/src/taskbar.rs b/crates/platform/src/taskbar.rs
+--- a/crates/platform/src/taskbar.rs
++++ b/crates/platform/src/taskbar.rs
+@@ -198,6 +198,7 @@
+         let (from, to) = if top { (m.y, m.y + height) } else { (m.y + m.h - height, m.y + m.h) };
+         let edge = if top { ABE_TOP } else { ABE_BOTTOM };
+         let strip = [self.hwnd as i64, edge as i64, m.x as i64, from as i64, (m.x + m.w) as i64, to as i64];
++        if explorer_bars().is_empty() { crate::fusion::reserve(m,top,height); return; }
+         ask(move || send_out(strip));
+     }
+ }
+diff --git a/crates/platform/src/tray.rs b/crates/platform/src/tray.rs
+--- a/crates/platform/src/tray.rs
++++ b/crates/platform/src/tray.rs
+@@ -184,7 +184,7 @@
+ unsafe fn lend_tasks(h: HWND) {
+     const NAME: PCWSTR = w!("TaskbandHWND");
+     unsafe {
+-        let real = explorer().map(|e| GetPropW(e, NAME)).unwrap_or_default();
++        let real = explorer().map(|e| GetPropW(e, NAME)).unwrap_or(HANDLE(h.0));
+         if real == GetPropW(h, NAME) {
+             return;
+         }
+diff --git a/crates/platform/src/util.rs b/crates/platform/src/util.rs
+--- a/crates/platform/src/util.rs
++++ b/crates/platform/src/util.rs
+@@ -225,9 +225,16 @@
+ 
+ /// Open anything the shell can open: a path, a link, `ms-settings:` pages.
+ pub fn open(target: &str) -> bool {
++    if let Some(ok)=crate::fusion::open(target) {return ok;}
+     run(target, "", false)
+ }
+ pub fn run(target: &str, args: &str, admin: bool) -> bool {
++    if crate::fusion::active() && !admin && args.is_empty() {
++        let lower=target.to_ascii_lowercase();
++        if lower=="explorer.exe" || lower.ends_with(r"\explorer.exe") || lower.ends_with(r"\file explorer.lnk")
++            || lower==r"shell:appsfolder\microsoft.windows.explorer" {return crate::fusion::explorer(&[]);}
++        if let Some(ok)=crate::fusion::open(target){return ok;}
++    }
+     let dir = std::path::Path::new(target).parent().filter(|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+     unsafe {
+         let r = ShellExecuteW(None, if admin { w!("runas") } else { w!("open") }, &HSTRING::from(target), &HSTRING::from(args), &HSTRING::from(dir), SW_SHOWNORMAL);
+@@ -240,7 +247,7 @@
+ }
+ /// Show a file selected in its folder.
+ pub fn reveal(path: &str) {
+-    run("explorer.exe", &format!("/select,\"{path}\""), false);
++    let _=crate::fusion::explorer(&["/select",path]);
+ }
+ 
+ /// Ask Windows for the right to bring a window forward. It is granted to whoever sent the last input.
+diff --git a/crates/shell/src/acts.rs b/crates/shell/src/acts.rs
+--- a/crates/shell/src/acts.rs
++++ b/crates/shell/src/acts.rs
+@@ -11,7 +11,7 @@
+ use smooth_core::stash::StashKind;
+ use smooth_core::store::{OwnEvent, Todo};
+ use smooth_core::{quickadd, Rect};
+-use smooth_platform::{apps, audio, clipboard, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
++use smooth_platform::{apps, audio, clipboard, media, net, notify, power, tray, util, wallpaper, wins};
+ use std::time::{Duration, Instant};
+ 
+ /// Where an action was started.
+@@ -31,6 +31,10 @@
+             self.close_menu();
+         }
+         match a {
++            Act::GitUpdates => {
++                self.close(false);
++                util::thread("git-status", smooth_platform::fusion::report);
++            }
+             Act::None | Act::Slide(_) => {}
+             Act::Open(What::Menu(m)) => {
+                 // A menu of the bar has nothing to do with the panel that is open next to it.
+@@ -389,18 +393,7 @@
+                 crate::pick::colour(&self.link);
+             }
+             Act::Quit => self.quit(),
+-            Act::RestartExplorer => util::thread("explorer", || {
+-                let mut pids: Vec<u32> = taskbar::explorer_bars().into_iter().map(wins::pid).collect();
+-                pids.dedup();
+-                for p in pids {
+-                    wins::end(p);
+-                }
+-                // Windows usually starts it again by itself.
+-                std::thread::sleep(Duration::from_secs(3));
+-                if taskbar::explorer_bars().is_empty() {
+-                    util::run("explorer.exe", "", false);
+-                }
+-            }),
++            Act::RestartExplorer => self.quit(),
+         }
+     }
+ 
+diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
+--- a/crates/shell/src/app.rs
++++ b/crates/shell/src/app.rs
+@@ -512,6 +512,7 @@
+     fn tick(&mut self, t: Tick) {
+         match t {
+             Tick::Minute => {
++                self.st.changes = smooth_platform::fusion::changes();
+                 self.st.now = util::local_now();
+                 self.dirty |= topic::CLOCK | topic::AGENDA;
+                 self.power();
+@@ -566,7 +567,7 @@
+                 self.look_around();
+                 self.after(Tick::Look, 2000);
+             }
+-            Tick::Cover => taskbar::cover(),
++            Tick::Cover => { if !self.run.hands_off { self.reserve(); if !taskbar::explorer_bars().is_empty(){ self.later(Tick::Cover, 700); } } },
+             Tick::Tip => self.show_tip(),
+             Tick::Unhover => {
+                 if self.soft {
+@@ -1199,7 +1200,7 @@
+             keys::stop();
+         }
+         if on && g.replace_taskbar {
+-            taskbar::hide();
++            // The session manager owns the handoff. No taskbar snapshot.
+             self.after(Tick::Cover, 500);
+             // Better before there is a tray host of ours in between, but not at any price.
+             taskbar::finish(Duration::from_millis(300));
+@@ -1215,7 +1216,7 @@
+     fn reserve(&mut self) {
+         let c = &self.st.cfg;
+         wins::FOLLOW.store(c.bar.hide == Hide::Covered, Relaxed);
+-        let on = c.bar.reserve_space && c.bar.hide == Hide::Never && c.general.replace_taskbar && !self.run.trial;
++        let on = !self.run.trial && !self.run.hands_off && smooth_platform::fusion::active();
+         for s in &mut self.screens {
+             s.reserve(&self.st, on);
+         }
+@@ -2029,7 +2030,8 @@
+         tray::stop();
+         self.screens.clear();
+         if !self.run.trial {
+-            taskbar::give_back(Duration::from_secs(2));
++            smooth_platform::fusion::clear_area();
++        taskbar::give_back(Duration::from_secs(2));
+         }
+     }
+ 
+diff --git a/crates/shell/src/input.rs b/crates/shell/src/input.rs
+--- a/crates/shell/src/input.rs
++++ b/crates/shell/src/input.rs
+@@ -975,6 +975,7 @@
+                 }
+             }
+             Key::Search => toggle(self, What::Start),
++            Key::Bridge(vk) => { self.close(false); util::thread("bridge-key",move || smooth_platform::fusion::key(vk)); }
+             Key::Clips => toggle(self, What::Clips),
+             Key::Quick => toggle(self, What::Quick(Quick::Main)),
+             Key::Tray => {
+diff --git a/crates/shell/src/jobs.rs b/crates/shell/src/jobs.rs
+--- a/crates/shell/src/jobs.rs
++++ b/crates/shell/src/jobs.rs
+@@ -283,17 +283,8 @@
+         const MAX: usize = 8;
+         // Something else may be typed in the meantime.
+         let current = || QUERY.load(SeqCst) == turn;
+-        let mut hits = os::files::search(&query, MAX).unwrap_or_default();
+-        if current() {
+-            link.send(Msg::Files(query.clone(), hits.clone()));
+-        }
+-        if hits.len() < MAX && current() {
+-            let more = os::files::elsewhere(&query, MAX - hits.len());
+-            if !more.is_empty() && current() {
+-                hits.extend(more);
+-                link.send(Msg::Files(query, hits));
+-            }
+-        }
++        let hits = os::fusion::results(&query, MAX);
++        if current() { link.send(Msg::Files(query, hits)); }
+     });
+ }
+ 
+diff --git a/crates/shell/src/main.rs b/crates/shell/src/main.rs
+--- a/crates/shell/src/main.rs
++++ b/crates/shell/src/main.rs
+@@ -56,7 +56,7 @@
+     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+     smooth_core::i18n::set_polish(util::system_look().polish);
+     match first {
+-        "" | "--try" => run(first == "--try"),
++        "" if smooth_platform::fusion::active() => run(false),
+         "--render" => {
+             if let Err(e) = render::run(&args[1..]) {
+                 eprintln!("{e}");
+@@ -102,7 +102,7 @@
+     if !trial {
+         // A copy that did not end properly may have left the taskbar hidden.
+         taskbar::give_back(PATIENCE);
+-        guard::start();
++        if !smooth_platform::fusion::active() { guard::start(); }
+     }
+     let before = std::panic::take_hook();
+     std::panic::set_hook(Box::new(move |p| {
+diff --git a/crates/shell/src/state.rs b/crates/shell/src/state.rs
+--- a/crates/shell/src/state.rs
++++ b/crates/shell/src/state.rs
+@@ -141,6 +141,7 @@
+ /// What happens when something is clicked.
+ #[derive(Clone)]
+ pub enum Act {
++    GitUpdates,
+     None,
+     Open(What),
+     Toggle(What),
+@@ -370,6 +371,7 @@
+     pub plans: Vec<os::power::Plan>,
+     pub in_use: os::privacy::InUse,
+ 
++    pub changes: Option<(u32,bool)>,
+     pub stats: os::stats::Stats,
+     pub cpu: VecDeque<f32>,
+     pub traffic: VecDeque<(f32, f32)>,
+@@ -459,6 +461,7 @@
+             mode: None,
+             plans: vec![],
+             in_use: Default::default(),
++            changes: smooth_platform::fusion::changes(),
+             stats: Default::default(),
+             cpu: Default::default(),
+             traffic: Default::default(),
+diff --git a/crates/shell/src/update.rs b/crates/shell/src/update.rs
+--- a/crates/shell/src/update.rs
++++ b/crates/shell/src/update.rs
+@@ -51,6 +51,7 @@
+ }
+ 
+ pub fn look(link: &Link) {
++    if smooth_platform::fusion::active() { link.send(Msg::Release(Answer::Nothing)); return; }
+     let link = link.clone();
+     thread("update", move || {
+         let path = format!("repos/{REPO}/releases/latest");
+@@ -67,6 +68,7 @@
+ 
+ /// Fetch it and put it in place. When that has worked, this program only has to end.
+ pub fn fetch(link: &Link, r: Release, trial: bool) {
++    if smooth_platform::fusion::active() { return; }
+     let link = link.clone();
+     thread("update", move || {
+         let done = bytes(&link, &r).and_then(|b| replace(&exe(), &b, &r, trial));
+diff --git a/crates/shell/src/views/bar.rs b/crates/shell/src/views/bar.rs
+--- a/crates/shell/src/views/bar.rs
++++ b/crates/shell/src/views/bar.rs
+@@ -277,6 +277,22 @@
+                     s.detail = detail;
+                 }
+             };
++            if let Some((n,offline))=st.changes {
++                let label=if n>0 {format!("+{}",n)} else if offline {"!".into()} else {"Git".into()};
++                let color=if n>0 {c.accent} else if offline {c.warn} else {c.dim};
++                let hint=if offline {"GitHub · повторить проверку"}else{"WinRustSmooth · обновления GitHub"};
++                let w=if n>999 {82.0} else {63.0};
++                f.add(w, |ui,r| {
++                    let a=r.center(w-2.,30.);
++                    ui.p.fill(a,15.,color.alpha(if n>0 {0.19}else{0.095}));
++                    ui.p.icon('\u{E895}',rect(a.x+8.,a.y+7.,16.,16.),14.,color);
++                    ui.text(&label,rect(a.x+24.,a.y,a.w-28.,a.h),12.,600,color);
++                    let s=ui.spot(a,hint,15.,Act::GitUpdates);
++                    s.tip=Some(hint.into());
++                    s.detail=format!("{} · {}",hint,n);
++                });
++                f.gap(4.);
++            }
+             if let Some(w) = &st.weather {
+                 chunk(f, tr("Weather"), degrees(st, w.temp), Act::Toggle(What::Weather), &mut |f| {
+                     f.text(sky_glyph(w.sky, w.day), 14.0, 400, c.text);

@@ -1,0 +1,197 @@
+//! keifufu/cute-borders d4705cfec66dbff7d6358653f82017d99f3a6a94
+//! MIT, Copyright 2024 keifufu. Adapted for a managed session 2026-12-26.
+#![windows_subsystem="windows"]
+use windows_sys::Win32::{Foundation::*,Graphics::{Dwm::*,Gdi::*},UI::{WindowsAndMessaging::*,HiDpi::*,Input::KeyboardAndMouse::*},System::Threading::*};
+struct Logger;
+impl Logger {fn log(s:&str){eprintln!("{s}");}}
+const COLOR_INVALID:u32=0x000000ff;
+const DWMWA_COLOR_DEFAULT:u32=0xffffffff;
+const DWMWA_COLOR_NONE:u32=0xfffffffe;
+pub fn hex_to_colorref(hex: &str) -> u32 {
+  if hex == "default" {
+    return DWMWA_COLOR_DEFAULT;
+  }
+
+  if hex == "transparent" {
+    return DWMWA_COLOR_NONE;
+  }
+
+  if hex == "accent" {
+    let mut colorization: u32 = 0;
+    let mut opaqueblend: i32 = 0;
+    // should not call this every single fucking time but whatever
+    let result = unsafe { DwmGetColorizationColor(&mut colorization, &mut opaqueblend) };
+    if result >= 0 {
+      let red = (colorization & 0x00FF0000) >> 16;
+      let green = (colorization & 0x0000FF00) >> 8;
+      let blue = (colorization & 0x000000FF) >> 0;
+      let bbggrr = (blue << 16) | (green << 8) | red;
+      return bbggrr;
+    } else {
+      Logger::log(&format!(
+        "[ERROR] Failed to retrieve accent color: 0x{:08X})",
+        result
+      ));
+      // Not returning COLOR_INVALID here since the config is not invalid,
+      // instead returning DWMWA_COLOR_DEFAULT to let the system handle it.
+      return DWMWA_COLOR_DEFAULT;
+    }
+  }
+
+  if !hex.is_ascii() || hex.len() != 7 || !hex.starts_with('#') {
+    Logger::log(&format!("[ERROR] Invalid hex: {}", hex));
+    return COLOR_INVALID;
+  }
+
+  let r = u8::from_str_radix(&hex[1..3], 16);
+  let g = u8::from_str_radix(&hex[3..5], 16);
+  let b = u8::from_str_radix(&hex[5..7], 16);
+
+  match (r, g, b) {
+    (Ok(r), Ok(g), Ok(b)) => (b as u32) << 16 | (g as u32) << 8 | r as u32,
+    _ => {
+      Logger::log(&format!("[ERROR] Invalid hex: {}", hex));
+      COLOR_INVALID
+    }
+  }
+}
+
+#[allow(dead_code)] mod layout;
+mod tiles;
+mod glass;
+mod wall;
+const DEFAULT:&str=include_str!("data/config.yaml");
+unsafe extern "system" fn collect(h:HWND, lp:LPARAM)->i32{
+    if IsWindowVisible(h)!=0 && GetWindowLongW(h,GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW==0
+       && GetWindowLongW(h,GWL_STYLE) as u32 & WS_CAPTION != 0 {
+        (*(lp as *mut Vec<HWND>)).push(h);
+    }
+    1
+}
+use std::{cell::RefCell,collections::HashSet};
+use windows_sys::Win32::UI::Accessibility::*;
+thread_local! {static DIRTY:RefCell<HashSet<HWND>>=RefCell::new(HashSet::new());}
+unsafe extern "system" fn changed(_:HWINEVENTHOOK,ev:u32,h:HWND,obj:i32,child:i32,_:u32,_:u32){
+    if h.is_null() || obj!=0 || child!=0 || (ev!=EVENT_SYSTEM_FOREGROUND && GetAncestor(h,GA_ROOT)!=h){return;}
+    if ev==EVENT_SYSTEM_MOVESIZESTART || ev==EVENT_SYSTEM_MOVESIZEEND {
+        DRAG.with_borrow_mut(|v|v.push((h,ev==EVENT_SYSTEM_MOVESIZESTART)));
+    }
+    if ev==EVENT_OBJECT_LOCATIONCHANGE && h!=GetForegroundWindow() && IsZoomed(h)==0{return;}
+    DIRTY.with_borrow_mut(|v|{v.insert(h);});
+}
+unsafe fn draw(h:HWND,active:HWND,colors:(u32,u32)){
+    if h.is_null() || IsWindowVisible(h)==0 || GetWindowLongW(h,GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW!=0 ||
+        GetWindowLongW(h,GWL_STYLE) as u32 & WS_CAPTION==0{return;}
+    let col=if h==active{colors.0}else{colors.1};
+    let mut old=0u32;
+    if DwmGetWindowAttribute(h,DWMWA_BORDER_COLOR as u32,(&mut old as *mut u32).cast(),4)<0 || old!=col {
+        DwmSetWindowAttribute(h,DWMWA_BORDER_COLOR as u32,(&col as *const u32).cast(),4);
+    }
+}
+unsafe fn all(active:HWND,colors:(u32,u32)){
+    let mut handles:Vec<HWND>=Vec::new();
+    EnumWindows(Some(collect),(&mut handles as *mut Vec<HWND>) as isize);
+    for h in handles {draw(h,active,colors);}
+}
+#[derive(serde::Deserialize)]
+struct Config {active_border_color:String,inactive_border_color:String}
+fn palette(yaml:&str)->Option<(u32,u32)>{
+    let s:Config=serde_yaml::from_str(yaml).ok()?;
+    Some((hex_to_colorref(&s.active_border_color),hex_to_colorref(&s.inactive_border_color)))
+}
+
+thread_local!{static DRAG:RefCell<Vec<(HWND,bool)>>=const{RefCell::new(vec![])};}
+fn load(path:&std::path::Path)->(u32,u32){
+    let old=std::fs::read_to_string(path).unwrap_or_default();
+    if let Some(p)=palette(&old){
+        return p;
+    }
+    palette(DEFAULT).unwrap()
+}
+fn main(){
+    use std::time::{Duration,Instant};
+    let Some(pid)=std::env::args().nth(1).and_then(|v|v.parse::<u32>().ok()) else{return;};
+    let root=std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("WinRustSmooth");
+    let path=root.join("cute-borders.yaml");
+    let old=std::fs::read_to_string(&path).unwrap_or_default();
+    if old.is_empty() || old.replace("\r","").trim()=="active_border_color: \"#81e1cb\"\ninactive_border_color: \"#38465c\"" {
+        let _=std::fs::write(&path,DEFAULT);
+    }
+    let mut colors=load(&path);
+    unsafe{
+        let parent=OpenProcess(0x00100000,0,pid);
+        if parent.is_null(){std::process::exit(2);}
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let mut keys=["busy";8];
+        let mut glass=glass::Glass::default();
+        let mode_key=RegisterHotKey(std::ptr::null_mut(),9,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_SPACE.into())!=0;
+        let mut last=None;
+        let mut active=GetForegroundWindow();
+        let hooks=[EVENT_SYSTEM_FOREGROUND,EVENT_OBJECT_SHOW,EVENT_OBJECT_HIDE,EVENT_OBJECT_DESTROY,EVENT_OBJECT_UNCLOAKED,
+            EVENT_OBJECT_CLOAKED,EVENT_SYSTEM_MINIMIZEEND,EVENT_SYSTEM_MINIMIZESTART,EVENT_SYSTEM_MOVESIZESTART,EVENT_SYSTEM_MOVESIZEEND,
+            EVENT_OBJECT_LOCATIONCHANGE].map(|e|SetWinEventHook(e,e,std::ptr::null_mut(),Some(changed),0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS));
+        if hooks.iter().any(|h|h.is_null()){std::process::exit(3);}
+        let mut state=tiles::Tiles::default();
+        let mut check=Instant::now();
+        let mut next=Some(check);
+        let mut settle=None;
+        let notified=wall::refresh();
+        all(active,colors);
+        let mut prev=RECT::default();
+        let mut report=String::new();
+        loop {
+            let now=Instant::now();
+            if now>=check{
+                let stamp=path.metadata().ok().and_then(|m|m.modified().ok());
+                if stamp!=last{colors=load(&path);all(active,colors);last=stamp;}
+                for i in 0..8{
+                    let key=[VK_LEFT,VK_UP,VK_RIGHT,VK_DOWN][i%4];
+                    if keys[i]=="busy"{
+                        for (label,mods) in [("Win",MOD_WIN),("Ctrl+Alt",MOD_CONTROL|MOD_ALT)]{
+                            if RegisterHotKey(std::ptr::null_mut(),i as i32+1,mods|MOD_NOREPEAT|if i>=4{MOD_SHIFT}else{0},key.into())!=0{keys[i]=label;break;}
+                        }
+                    }
+                }
+                let mut work=RECT::default();
+                if SystemParametersInfoW(SPI_GETWORKAREA,0,(&mut work as *mut RECT).cast(),0)!=0{
+                    if (work.left,work.top,work.right,work.bottom)!=(prev.left,prev.top,prev.right,prev.bottom){prev=work;next=Some(now);}
+                }
+                let mode=if state.master{"Master"}else{"Dwindle"};
+                let status=format!("WinRustSmooth 0.6\n{mode} · 12 DIP\nWallpaper reload {notified}\nWork area {} {} {} {}\nTiled windows {}\nAccent {:06x} / {:08x}\nGlass {}\nCtrl+Alt+Space {mode_key}\nHotkeys {:?}",prev.left,prev.top,prev.right,prev.bottom,state.count(),colors.0,colors.1,glass.visible(),keys);
+                if report!=status{let _=std::fs::write(root.join("layout-status.txt"),&status);report=status;}
+                check=now+Duration::from_secs(2);
+            }
+            if next.is_some_and(|t|now>=t) || settle.is_some_and(|t|now>=t) {
+                let finishing=settle.is_some_and(|t|now>=t);
+                if finishing{settle=None;}
+                next=None;
+                if state.sync(finishing)&&!finishing{settle=Some(now+Duration::from_millis(220));}
+            }
+            state.highlight(&mut glass,colors.0);
+            let until=next.into_iter().chain(settle).chain([check]).min().unwrap();
+            let delay=until.saturating_duration_since(Instant::now()).as_millis() as u32;
+            let delay=if state.drag.is_some(){delay.min(16)}else{delay};
+            let ret=MsgWaitForMultipleObjectsEx(1,&parent,delay+1,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+            if ret==WAIT_OBJECT_0 || ret==WAIT_FAILED{break;}
+            let mut msg=std::mem::zeroed();
+            while PeekMessageW(&mut msg,std::ptr::null_mut(),0,0,PM_REMOVE)!=0{
+                if msg.message==WM_HOTKEY{if msg.wParam==9{state.toggle();}else{state.key(msg.wParam);}next=Some(Instant::now());}
+                else{TranslateMessage(&msg);DispatchMessageW(&msg);}
+            }
+            for (h,start) in DRAG.with(|v|v.take()){if start{state.begin(h);}else{state.end();}}
+            let current=GetForegroundWindow();
+            let mut dirty=DIRTY.with(|v|v.take());
+            if current!=active{dirty.insert(active);dirty.insert(current);active=current;}
+            if !dirty.is_empty()&&next.is_none(){next=Some(Instant::now()+Duration::from_millis(45));}
+            for h in dirty{draw(h,active,colors);}
+        }
+        for h in hooks{UnhookWinEvent(h);}
+        all(active,(DWMWA_COLOR_DEFAULT,DWMWA_COLOR_DEFAULT));
+        CloseHandle(parent);
+    }
+}
+#[cfg(test)]mod tests{
+    use super::*;
+    #[test]fn palette_defaults(){assert_eq!(palette(DEFAULT).unwrap().1,DWMWA_COLOR_NONE);}
+    #[test]fn bgr(){assert_eq!(hex_to_colorref("#112233"),0x332211);}
+}
