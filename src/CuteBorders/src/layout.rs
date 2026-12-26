@@ -56,9 +56,17 @@ pub(crate) fn tile(mode: Mode, area: Rect, min: &[[i32; 2]], gap: i32, ratio: i3
         Mode::Dwindle => halve(others_plan, others, &min[1..], gap, shares, &mut node, cuts, &mut out),
         Mode::Master => {
             let mut stack = others;
-            for left in (2..n).rev() {
-                let (a, b) = cut(stack, !beside, share(shares, node, (1, left as i32)), gap);
-                cuts.push(Cut::new(node, stack, a, if beside { 1 } else { 0 }, gap));
+            let axis = usize::from(beside);
+            while node + 1 < n {
+                // Divide usable pixels, after subtracting *all* remaining gutters.
+                // A direct 1/n split of the full stack makes the first tile visibly taller.
+                let tail = &min[node..];
+                let span = stack[axis + 2] - stack[axis];
+                let target = stack_share(span, tail, axis, gap);
+                let plan = cut(stack, !beside, share(shares, node, (target, (span-gap).max(1))), gap);
+                let need = tail[1..].iter().map(|m| m[axis].max(1)).sum::<i32>() + (tail.len() as i32 - 2) * gap;
+                let (a, b) = make_room(stack, !beside, plan, [tail[0][axis].max(1), need], gap);
+                cuts.push(Cut::new(node, stack, a, axis, gap));
                 node += 1;
                 out.push(a);
                 stack = b;
@@ -67,6 +75,23 @@ pub(crate) fn tile(mode: Mode, area: Rect, min: &[[i32; 2]], gap: i32, ratio: i3
         }
     }
     out
+}
+
+/// Remaining stack windows share the same height (width on portrait displays).
+/// Reserve each large minimum before splitting the rest evenly.
+fn stack_share(span: i32, tail: &[[i32; 2]], axis: usize, gap: i32) -> i32 {
+    let available = span - gap * (tail.len() as i32 - 1);
+    let mut level = available / tail.len() as i32;
+    while level > 1 {
+        let mut room = available;
+        let mut free = 0;
+        for m in tail {
+            if m[axis] > level { room -= m[axis]; } else { free += 1; }
+        }
+        if free == 0 || room / free >= level { break; }
+        level = room / free;
+    }
+    level.max(tail[0][axis]).max(1)
 }
 
 /// The planned cut of `r`, its edge moved so that each side gets the length it needs, as far as both can.
@@ -244,6 +269,31 @@ mod tests {
         let m = tile(Mode::Master, SCREEN, &[[0, 0]; 4], 0, 55, &[0; 16], &mut Vec::new());
         assert_eq!(m[0], [0, 0, 1056, 1080]);
         assert!(m[1..].iter().all(|r| r[0] == 1056 && r[3] - r[1] == 360));
+    }
+
+    #[test]
+    fn master_partitions_after_gutters_in_both_orientations() {
+        for (area, axis) in [(SCREEN, 1), ([-1080, 0, 0, 1920], 0)] {
+            for n in 3..12 {
+                let cells = tile(Mode::Master, area, &vec![[0, 0]; n], 12, 50, &[0; 16], &mut vec![]);
+                let sizes: Vec<_> = cells[1..].iter().map(|r| r[axis+2]-r[axis]).collect();
+                assert!(sizes.iter().max().unwrap()-sizes.iter().min().unwrap() <= 1, "{cells:?}");
+                assert!(cells[1..].windows(2).all(|ab| ab[1][axis]-ab[0][axis+2] == 12));
+                assert_eq!(cells.last().unwrap()[axis+2], area[axis+2]-12);
+            }
+        }
+    }
+
+    #[test]
+    fn master_reserves_minimums_even_after_drag() {
+        let min = [[0,0], [0,0], [0,600], [0,0]];
+        let mut shares = [0;16];
+        let cells = tile(Mode::Master, SCREEN, &min, 12, 50, &shares, &mut vec![]);
+        assert_eq!(cells[1..].iter().map(|r| r[3]-r[1]).collect::<Vec<_>>(), [216,600,216]);
+        shares[1]=60;
+        let cells = tile(Mode::Master, SCREEN, &min, 12, 50, &shares, &mut vec![]);
+        assert!(cells[2][3]-cells[2][1]>=600);
+        assert!(cells[1..].windows(2).all(|ab|ab[1][1]-ab[0][3]==12));
     }
 
     #[test]

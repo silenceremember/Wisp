@@ -106,7 +106,7 @@ diff --git a/crates/platform/src/fusion.rs b/crates/platform/src/fusion.rs
 new file mode 100644
 --- /dev/null
 +++ b/crates/platform/src/fusion.rs
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,187 @@
 +//! Only WinRust handles file lookup, directory navigation and the system shortcuts below.
 +use crate::files::Hit;
 +use std::{path::Path,process::Command,sync::OnceLock};
@@ -272,6 +272,16 @@ new file mode 100644
 +        assert_eq!(change(a,1,None).unwrap()[0],8);
 +        assert_eq!(change(a,6,None).unwrap(),[10,1,0x332211,3,4,5,6,0]);
 +        assert!(parse_channels("8 broken 2 3 4 5 6 0").is_none());
++    }
++}
++
++/// Keep animation choices independent of the palette file used by older WinRust clients.
++pub fn publish_motion(speed:&str,calm:bool){
++    if !active(){return;}
++    let Ok(path)=prefs("smooth.motion") else{return;};
++    let value=format!("{} {}",speed,if calm{"calm"}else{"springy"});
++    if std::fs::read_to_string(path).ok().as_deref()!=Some(&value){
++        let _=save("smooth.motion",&value);
 +    }
 +}
 +
@@ -613,7 +623,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          let accent = accent.unwrap_or(self.st.accent);
          self.motion = Motion {
              style: if cfg.look.style == MotionStyle::Calm { Style::Calm } else { Style::Springy },
-@@ -1096,6 +1117,15 @@
+@@ -1096,6 +1117,18 @@
              reduced: !sys.animations,
          };
          self.st.pal = Palette::new(dark, accent, cfg.look.tint);
@@ -624,12 +634,15 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
 +            let selected=over(p.card).mix(p.accent,0.17);
 +            let colors=[base,over(p.line),over(p.card),selected,p.accent,p.text,over(p.dim)];
 +            let byte=|v:f32|(v*255.).round()as u32;
++            smooth_platform::fusion::publish_motion(match self.motion.speed{
++                Speed::Relaxed=>"relaxed",Speed::Normal=>"normal",Speed::Snappy=>"snappy",
++            }, self.motion.style==Style::Calm);
 +            smooth_platform::fusion::publish_palette(dark,colors.map(|c|byte(c.r)|(byte(c.g)<<8)|(byte(c.b)<<16)));
 +        }
      }
      /// Without transparency in Windows there is nothing to blur.
      fn solid(&self) -> bool {
-@@ -1199,7 +1229,7 @@
+@@ -1199,7 +1232,7 @@
              keys::stop();
          }
          if on && g.replace_taskbar {
@@ -638,7 +651,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
              self.after(Tick::Cover, 500);
              // Better before there is a tray host of ours in between, but not at any price.
              taskbar::finish(Duration::from_millis(300));
-@@ -1215,7 +1245,7 @@
+@@ -1215,7 +1248,7 @@
      fn reserve(&mut self) {
          let c = &self.st.cfg;
          wins::FOLLOW.store(c.bar.hide == Hide::Covered, Relaxed);
@@ -647,7 +660,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          for s in &mut self.screens {
              s.reserve(&self.st, on);
          }
-@@ -1554,7 +1584,7 @@
+@@ -1554,7 +1587,7 @@
                          self.after(Tick::Rescan, 0);
                      }
                      Quick::Main => {
@@ -656,7 +669,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                      }
                      _ => {}
                  }
-@@ -1570,7 +1600,10 @@
+@@ -1570,7 +1603,10 @@
                  self.st.top.clear();
                  self.later(Tick::Stats, 0);
              }
@@ -668,7 +681,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                  let c = &self.st.cfg;
                  for (f, t) in [(Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github)] {
                      self.st.drafts.insert(f, TextBox::new(t));
-@@ -2029,7 +2062,8 @@
+@@ -2029,7 +2065,8 @@
          tray::stop();
          self.screens.clear();
          if !self.run.trial {

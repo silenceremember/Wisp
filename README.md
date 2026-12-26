@@ -11,7 +11,10 @@ Install Git for Windows, Python 3.11 or newer, Rust stable and MSVC with the Win
 
 Open the generated EXE under `outputs` and select components. The status chip in Smooth checks for new commits. No downloaded binaries are launched automatically.
 
+## Window layout and theme
+Only restored application windows participate in tiling. Maximized windows occupy the native work area. The 12-pixel gaps are measured using visible DWM bounds. The window manager uses Smooth's smooth-motion crate (MIT or Apache-2.0) and the same speed and style settings as the panel. The default WinRust interface follows Smooth colours. Explicit application themes take priority.
+
 ## Components
 The two patches are applied to the original Git archives. Full source snapshots and license notices are included in the installer. Smooth and its changes are GPLv3, WinRust is MIT or Apache 2.0, CuteBorders is MIT. Cursor resources are separate from these software licenses.
 
-[Инструкция на русском](README-0.8.txt)
+[Инструкция на русском](README-0.9.txt)

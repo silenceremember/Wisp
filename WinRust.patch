@@ -15,7 +15,7 @@ diff --git a/app.manifest b/app.manifest
 diff --git a/Cargo.toml b/Cargo.toml
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -64,7 +64,7 @@
+@@ -68,7 +68,7 @@
  winrust-common = { path = "common" }
  ed25519-dalek = "3.0.0" # signed update manifests (src/update)
  sha2 = "0.10.8"
@@ -40,6 +40,15 @@ diff --git a/common/src/style/fonts.rs b/common/src/style/fonts.rs
 diff --git a/common/src/style/mod.rs b/common/src/style/mod.rs
 --- a/common/src/style/mod.rs
 +++ b/common/src/style/mod.rs
+@@ -44,7 +44,7 @@
+ pub use menus::{high_contrast, menus};
+ pub use own::{OwnStyle, set_own_style};
+ pub use palette::{
+-    BAD, COLOR_NAMES, GOOD, MAC_LIGHT, PALS, Pal, WARN, card, custom_colors, mix, on_accent, pal,
++    BAD, COLOR_NAMES, GOOD, MAC_LIGHT, PALS, Pal, WARN, accent_ink, card, custom_colors, mix, on_accent, pal,
+     reset_custom, rgb, set_custom_color, try_reset_custom, try_set_custom_color,
+ };
+ pub use storage::{SHARED_FILES, data_dir, data_file, is_writable, write_atomic_bytes};
 @@ -150,6 +150,7 @@
      }
      /// Dark text on a light background.
@@ -130,6 +139,35 @@ diff --git a/common/src/style/palette.rs b/common/src/style/palette.rs
      // one leaked copy per (style, overrides): a handful at most, and pal() has to hand out a reference
      static CACHE: std::sync::Mutex<Vec<(usize, [u32; 7], &'static Pal)>> = std::sync::Mutex::new(Vec::new());
      let key = base as *const Pal as usize;
+@@ -165,8 +222,28 @@
+     if style().light() { rgb(255, 255, 255) } else { mix(pal().bg, pal().text, 0.06) }
+ }
+ 
++/// Use the same two foreground choices as Smooth, measured in linear sRGB.
++pub fn accent_ink(color:u32)->u32{
++    fn luma(c:u32)->f32{
++        let channel=|k:u32|{
++            let x=((c>>k)&255)as f32/255.;
++            if x<=0.04045{x/12.92}else{((x+0.055)/1.055).powf(2.4)}
++        };
++        0.2126*channel(0)+0.7152*channel(8)+0.0722*channel(16)
++    }
++    let dark=rgb(16,16,20);
++    let y=luma(color)+0.05;
++    if y*y>=1.05*(luma(dark)+0.05){dark}else{rgb(255,255,255)}
++}
++#[cfg(test)]
++#[test]
++fn choose_ink_on_both_ends_of_the_palette(){
++    for c in [rgb(12,14,17),rgb(50,40,120),rgb(0,0,255)]{assert_eq!(accent_ink(c),0xffffff);}
++    for c in [rgb(203,166,247),rgb(124,164,248),rgb(255,255,255)]{assert_eq!(accent_ink(c),rgb(16,16,20));}
++}
+ /// Text and glyphs drawn on an accent fill.
+ pub fn on_accent() -> u32 {
++    if style()==Style::Normal{return accent_ink(pal().accent);}
+     if style().light() || matches!(style(), Style::Ruby | Style::Mac) || dark(pal().accent) { rgb(255, 255, 255) } else { pal().bg }
+ }
+ 
 diff --git a/plugins/rs-shell/src/bridge.rs b/plugins/rs-shell/src/bridge.rs
 new file mode 100644
 --- /dev/null
@@ -455,8 +493,8 @@ diff --git a/plugins/rs-shell/src/main.rs b/plugins/rs-shell/src/main.rs
  // rs-shell              run as the user's shell: wallpaper, Run keys + Startup folders, topbar (restarted when it dies),
  //                       explorer.exe as the fallback shell if topbar keeps dying
  // rs-shell --enable     make it THIS user's shell (HKCU Winlogon\Shell; other users and the system are untouched)
-@@ -18,6 +20,8 @@
- mod restarts;
+@@ -19,6 +21,8 @@
+ mod runonce;
  mod schedule;
  mod shell;
 +mod bridge;
@@ -464,7 +502,7 @@ diff --git a/plugins/rs-shell/src/main.rs b/plugins/rs-shell/src/main.rs
  
  use autostart::{autostart, night_light_cmd, split_exe_command, startup_run};
  use overlay::{DesktopPolicy, bootstrap, overlay, replace_on};
-@@ -43,6 +47,7 @@
+@@ -44,6 +48,7 @@
  
  
  fn main() {
@@ -472,6 +510,117 @@ diff --git a/plugins/rs-shell/src/main.rs b/plugins/rs-shell/src/main.rs
      let a: Vec<String> = winrust_common::launch::args().skip(1).collect();
      let code = match a.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
          [] => { if !bootstrap() { run_shell(); } 0 }
+diff --git a/plugins/rtaskmgr-win32/src/app/lifecycle.rs b/plugins/rtaskmgr-win32/src/app/lifecycle.rs
+--- a/plugins/rtaskmgr-win32/src/app/lifecycle.rs
++++ b/plugins/rtaskmgr-win32/src/app/lifecycle.rs
+@@ -79,7 +79,13 @@
+         let (Ok(data), Ok(ui)) = (self.data.try_borrow(), self.ui.try_borrow_mut()) else { return };
+         let look_changed = winrust_common::style::refresh_windows_look();
+         let current_style = winrust_common::style::style();
+-        let changed = look_changed || needs_theme_refresh(data.cfg.theme, ui.th.dark, ui.last_style, current_style, sys::system_dark);
++        let linked=current_style==winrust_common::style::Style::Normal;
++        let expected=||if linked{!current_style.light()}else{sys::system_dark()};
++        let palette_changed=linked && {
++            let next=crate::ui::current_theme(ui.th.dark);
++            next.bg!=ui.th.bg||next.accent!=ui.th.accent||next.sel!=ui.th.sel||next.text!=ui.th.text
++        };
++        let changed = palette_changed || look_changed || needs_theme_refresh(data.cfg.theme, ui.th.dark, ui.last_style, current_style, expected);
+         drop(ui);
+         drop(data);
+         if changed {
+@@ -93,6 +99,7 @@
+             match d.cfg.theme {
+                 0 => false,
+                 1 => true,
++                _ if winrust_common::style::style()==winrust_common::style::Style::Normal => !winrust_common::style::style().light(),
+                 _ => sys::system_dark(),
+             }
+         };
+diff --git a/plugins/rtaskmgr-win32/src/draw/table.rs b/plugins/rtaskmgr-win32/src/draw/table.rs
+--- a/plugins/rtaskmgr-win32/src/draw/table.rs
++++ b/plugins/rtaskmgr-win32/src/draw/table.rs
+@@ -16,6 +16,7 @@
+     // ---------------- боковая панель ----------------
+     pub fn draw_nav(&self, g: &G, ui: &Ui, lay: &Lay) {
+         let th = g.th;
++        let smooth=winrust_common::style::style()==winrust_common::style::Style::Normal;
+         g.fill(lay.nav, th.nav);
+         g.glyph(lay.nav_toggle, '\u{E700}', th.text, false);
+         if ui.hit == Hit::NavToggle {
+@@ -27,13 +28,20 @@
+             let sel = page == ui.page;
+             let hov = ui.hit == Hit::Nav(i);
+             if sel || hov {
+-                g.round(r.inset(g.px(3.0)), g.px(5.0), Some(if sel { th.sel } else { th.hover }), None);
+-            }
+-            if sel {
++                g.round(r.inset(g.px(3.0)), g.px(if smooth{13.0}else{5.0}), Some(if sel { th.sel } else { th.hover }), None);
++            }
++            if sel && !smooth {
+                 g.round(R::new(r.l + g.px(3.0), r.t + r.h() / 2 - g.px(8.0), r.l + g.px(6.0), r.t + r.h() / 2 + g.px(8.0)), g.px(2.0), Some(th.accent), None);
+             }
+             let ir = R::new(r.l, r.t, r.l + g.px(NAV_W), r.b);
+-            g.glyph(ir, icon, if sel { th.accent } else { th.text }, false);
++            if smooth && sel{
++                let (cx,cy,radius)=((ir.l+ir.r)/2,(ir.t+ir.b)/2,g.px(14.0).min(ir.h()/2-g.px(4.0)));
++                g.round(R::new(cx-radius,cy-radius,cx+radius,cy+radius),radius,Some(th.accent),None);
++                let ink=winrust_common::style::accent_ink(th.accent.c());
++                g.glyph(ir,icon,Rgb(ink as u8,(ink>>8)as u8,(ink>>16)as u8),false);
++            }else{
++                g.glyph(ir, icon, if sel { th.accent } else if smooth && !hov{th.dim}else{th.text}, false);
++            }
+             if ui.nav_open {
+                 g.text(R::new(r.l + g.px(NAV_W), r.t, r.r - g.px(8.0), r.b), label, Font::Ui, th.text);
+             }
+@@ -46,8 +54,10 @@
+         g.fill(lay.band, th.bg);
+         g.text(lay.title, page_title(ui.page), Font::Title, th.text);
+         if ui.page_has_search() {
+-            g.round(lay.search, g.px(5.0), Some(th.panel), Some(th.border));
+-            g.hline(lay.search.l + g.px(5.0), lay.search.r - g.px(5.0), lay.search.b - 1, th.accent.lerp(th.panel, 0.4));
++            let smooth=winrust_common::style::style()==winrust_common::style::Style::Normal;
++            g.round(lay.search, if smooth{lay.search.h()/2}else{g.px(5.0)}, Some(th.panel), (!smooth).then_some(th.border));
++            if !smooth {g.hline(lay.search.l + g.px(5.0), lay.search.r - g.px(5.0), lay.search.b - 1, th.accent.lerp(th.panel, 0.4));
++            }
+             g.glyph(R::new(lay.search.r - g.px(32.0), lay.search.t, lay.search.r - g.px(4.0), lay.search.b), '\u{E721}', th.dim, true);
+         }
+         for (r, btn, label, glyph) in &lay.buttons {
+diff --git a/plugins/rtaskmgr-win32/src/ui/mod.rs b/plugins/rtaskmgr-win32/src/ui/mod.rs
+--- a/plugins/rtaskmgr-win32/src/ui/mod.rs
++++ b/plugins/rtaskmgr-win32/src/ui/mod.rs
+@@ -73,7 +73,31 @@
+ 
+ /// What the window wears.
+ pub fn current_theme(dark: bool) -> Theme {
+-    if theme_fixed() { win98_theme() } else { theme(dark) }
++    if theme_fixed(){return win98_theme();}
++    let mut t=theme(dark);
++    use winrust_common::style::{pal,style,Style};
++    if style()!=Style::Normal{return t;}
++    let p=pal();
++    let color=|v:u32|Rgb(v as u8,(v>>8)as u8,(v>>16)as u8);
++    let accent=color(p.accent);
++    if dark!=style().light(){
++        t.bg=color(p.bg);
++        t.nav=t.bg.lerp(color(p.hover),0.27);
++        t.text=color(p.text);
++        t.dim=color(p.dim).readable_on(t.bg,t.text);
++        t.panel=color(p.hover);
++        t.hover=t.panel;
++        t.border=color(p.line);
++        t.sel=color(p.active);
++    }else{
++        // Retain an explicit light or dark choice in Task Manager.
++        t.sel=t.panel.lerp(accent,0.18);
++    }
++    t.accent=accent;
++    t.heat0=t.bg.lerp(accent,0.06);
++    t.heat1=t.bg.lerp(accent,if dark{0.52}else{0.41});
++    t
++
+ }
+ 
+ pub fn theme(dark: bool) -> Theme {
 diff --git a/plugins/rust-explorer/src/classic.rs b/plugins/rust-explorer/src/classic.rs
 --- a/plugins/rust-explorer/src/classic.rs
 +++ b/plugins/rust-explorer/src/classic.rs
@@ -484,21 +633,414 @@ diff --git a/plugins/rust-explorer/src/classic.rs b/plugins/rust-explorer/src/cl
          return;
      }
      OWNER.store(owner as isize, Relaxed);
+diff --git a/plugins/rust-explorer/src/details/paint.rs b/plugins/rust-explorer/src/details/paint.rs
+--- a/plugins/rust-explorer/src/details/paint.rs
++++ b/plugins/rust-explorer/src/details/paint.rs
+@@ -156,11 +156,13 @@
+     SelectObject(dc, layout.fonts[2]);
+     let on = HOVER.get() && info.can_props;
+     let (t, p) = if info.can_props { (ui::hover_amt(PROP_KEY, on), ui::press_amt(PROP_KEY)) } else { (0.0, 0.0) };
++    let smooth = winrust_common::style::style() == winrust_common::style::Style::Normal;
+     let edge = if info.can_props { pal().line } else { ui::mix(pal().line, pal().bg, 0.4) };
+-    ui::fill(dc, btn, ui::mix(edge, pal().text, 0.18 * t), sc(8));
++    if !smooth { ui::fill(dc, btn, ui::mix(edge, pal().text, 0.18 * t), sc(8)); }
+     let inner = RECT { left: btn.left + 1, top: btn.top + 1, right: btn.right - 1, bottom: btn.bottom - 1 };
+     let base = if info.can_props { ui::mix(ui::mix(ui::pill(), pal().hover, t), pal().accent, 0.35 * p) } else { ui::mix(ui::pill(), pal().bg, 0.3) };
+-    ui::fill(dc, inner, base, sc(7));
++    if smooth { ui::fill(dc, btn, ui::mix(base, pal().text, 0.065 * t), btn.bottom - btn.top); }
++    else { ui::fill(dc, inner, base, sc(7)); }
+     ui::text(dc, properties_label(), btn, if info.can_props { pal().text } else { ui::off() }, DT_CENTER);
+     drop(layout);
+ 
+diff --git a/plugins/rust-explorer/src/ui/drive_tiles.rs b/plugins/rust-explorer/src/ui/drive_tiles.rs
+--- a/plugins/rust-explorer/src/ui/drive_tiles.rs
++++ b/plugins/rust-explorer/src/ui/drive_tiles.rs
+@@ -56,10 +56,14 @@
+ 
+ /// The usage bar of a drive like Windows' "This PC": accent, red once the drive is more than 90 % full.
+ pub(crate) unsafe fn usage_bar(dc: HDC, bar: RECT, back: u32, (free, total): (u64, u64)) {
+-    let (h, used) = (bar.bottom - bar.top, 1.0 - free as f32 / total as f32);
++    let h = bar.bottom - bar.top;
++    let width = bar.right - bar.left;
++    if width <= 0 || h <= 0 { return; }
++    let used = if total == 0 { 0.0 } else { 1.0 - free.min(total) as f32 / total as f32 };
+     fill(dc, bar, mix(back, pal().text, 0.12), h);
+-    let w = ((bar.right - bar.left) as f32 * used) as i32;
+-    fill(dc, rc(bar.left, bar.top, bar.left + w.max(h), bar.bottom), if used > 0.9 { winrust_common::style::BAD } else { pal().accent }, h);
++    if used <= 0.0 { return; }
++    let w = (width as f32 * used) as i32;
++    fill(dc, rc(bar.left, bar.top, bar.left + w.max(h).min(width), bar.bottom), if used > 0.9 { winrust_common::style::BAD } else { pal().accent }, h);
+ }
+ 
+ /// "56 GB free of 238 GB"
+@@ -105,7 +109,7 @@
+ 
+ unsafe fn draw_tile(dc: HDC, card: RECT, t: Tile, root: &str, icon: i32, back: u32) {
+     let Some((title, kind, cap)) = drive_info(root) else { return };
+-    if back != listbg() { fill(dc, card, back, sc(10)); }
++    if back != listbg() { fill(dc, card, back, smooth::diameter(10, 32)); }
+     let (pad, px) = (sc(PAD), sc(t.icon));
+     let text_h = sc(if cap.is_some() { TEXT_H } else { TITLE_H + NOTE_H }); // a drive without a known capacity has no bar
+     let (ix, iy, left, mut y) = if t.beside {
+@@ -118,7 +122,7 @@
+     let (right, align) = (card.right - pad, if t.beside { DT_LEFT } else { DT_CENTER });
+     let (f_name, f_note) = list_fonts();
+     SetBkMode(dc, TRANSPARENT as i32);
+-    let old = SelectObject(dc, f_name as HFONT);
++    let old = SelectObject(dc, if smooth::enabled() { kept_font(14, 600, ui_face()) as HFONT } else { f_name as HFONT });
+     text(dc, &title, rc(left, y, right, y + sc(TITLE_H)), pal().text, align);
+     y += sc(TITLE_H);
+     if let Some(cap) = cap {
+diff --git a/plugins/rust-explorer/src/ui/layout.rs b/plugins/rust-explorer/src/ui/layout.rs
+--- a/plugins/rust-explorer/src/ui/layout.rs
++++ b/plugins/rust-explorer/src/ui/layout.rs
+@@ -32,7 +32,7 @@
+ }
+ 
+ pub(crate) fn layout(cw: i32, n: usize) -> Layout {
+-    let (ty0, ty1) = (sc(8), sc(36));
++    let (ty0, ty1) = if smooth::enabled() { (sc(6), sc(38)) } else { (sc(8), sc(36)) };
+     let tw = ((cw - sc(12) * 2 - sc(36)) / n.max(1) as i32 - sc(4)).clamp(sc(44), sc(220));
+     let tabs: Vec<RECT> = (0..n as i32).map(|i| { let l = sc(12) + i * (tw + sc(4)); rc(l, ty0, l + tw, ty1) }).collect();
+     // a tab too narrow for a name beside the cross has one only while it is the active one, as in browsers
+diff --git a/plugins/rust-explorer/src/ui/list_draw.rs b/plugins/rust-explorer/src/ui/list_draw.rs
+--- a/plugins/rust-explorer/src/ui/list_draw.rs
++++ b/plugins/rust-explorer/src/ui/list_draw.rs
+@@ -87,6 +87,15 @@
+ 
+ /// The colour of a row or tile card: the selection (stronger while the list has the focus), a soft one under the pointer.
+ pub(crate) fn card_bg(sel: bool, hot: bool, focus: bool) -> u32 {
++    if smooth::enabled() {
++        let c = pal();
++        let base = match (sel, focus) {
++            (true, true) => c.active,
++            (true, false) => mix(c.hover, c.active, 0.64),
++            _ => mix(c.bg, c.hover, 0.68),
++        };
++        return if hot { mix(base, c.text, 0.065) } else { base };
++    }
+     match (sel, focus) {
+         (true, true) => mix(listbg(), pal().accent, if hot { 0.26 } else { 0.20 }),
+         (true, false) => mix(listbg(), pal().text, 0.10),
+@@ -155,11 +164,12 @@
+             clear_below_rows(list, dc, cr, n);
+             // The Explorer list theme draws column lines in the body, but the rows painted above cover them. Draw the
+             // dividers over the whole body so they pass over the rows too, aligned with the header separators.
+-            let cw = get_metrics().1;
+-            let mut x = 0;
+-            for w in cw {
+-                x += w;
+-                if x > 1 && x <= cr.right { fill(dc, rc(x - 1, top, x, cr.bottom), pal().line, 0); }
++            if !smooth::enabled() {
++                let mut x = 0;
++                for w in get_metrics().1 {
++                    x += w;
++                    if x > 1 && x <= cr.right { fill(dc, rc(x - 1, top, x, cr.bottom), pal().line, 0); }
++                }
+             }
+             if n == 0 {
+                 // an empty folder says so instead of showing a blank list
+@@ -220,14 +230,19 @@
+             let focus = GetFocus() == list;
+             let spacing = compact::cur();
+             let pill = rc(sc(CARD_X), r.top + sc(spacing.card_top), right - sc(CARD_X), r.bottom - sc(spacing.card_bottom));
+-            let bg = card_bg(sel, hot, focus);
++            // Leave the optional Finder stripes visible in idle rows.
++            let bg = if zebra::on() && !sel && !hot { base } else { card_bg(sel, hot, focus) };
+             let card = if bg != base { bg } else { row_bg };
++            let curve = smooth::diameter(10, 22);
+             if clip == clipcue::COPY {
+                 // a copied file waiting to be pasted: a thin accent outline round the row
+-                fill(dc, pill, mix(base, pal().accent, 0.55), sc(10));
+-                fill(dc, rc(pill.left + 1, pill.top + 1, pill.right - 1, pill.bottom - 1), card, sc(10) - 2);
+-            } else if bg != base { fill(dc, pill, bg, sc(10)); }
+-            if sel { fill(dc, rc(pill.left, pill.top + sc(8), pill.left + sc(3), pill.bottom - sc(8)), if focus { pal().accent } else { pal().dim }, sc(3)); }
++                fill(dc, pill, mix(base, pal().accent, 0.55), curve);
++                fill(dc, rc(pill.left + 1, pill.top + 1, pill.right - 1, pill.bottom - 1), card, curve - 2);
++            } else if bg != base { fill(dc, pill, bg, curve); }
++            if sel {
++                let x = pill.left + if smooth::enabled() { sc(4) } else { 0 };
++                fill(dc, rc(x, pill.top + sc(8), x + sc(3), pill.bottom - sc(8)), if focus { pal().accent } else { pal().dim }, sc(3));
++            }
+             if checks::on() && !drives && (sel || hot) { checks::draw(dc, checks::row_box(r.left, pill), sel); }
+             // columns from the header widths cached in CDDS_PREPAINT (left of the row = minus the horizontal scroll)
+             let (_, cw, himl, iw, ih) = get_metrics();
+diff --git a/plugins/rust-explorer/src/ui/mod.rs b/plugins/rust-explorer/src/ui/mod.rs
+--- a/plugins/rust-explorer/src/ui/mod.rs
++++ b/plugins/rust-explorer/src/ui/mod.rs
+@@ -18,6 +18,7 @@
+ mod list_proc;
+ mod layout;
+ mod paint;
++mod smooth;
+ mod status;
+ mod tips;
+ mod chrome;
+@@ -65,8 +66,8 @@
+ // sunk surfaces: darker than the window on the dark styles, white on the light one
+ // a background the user picked is used as is: darkened, a white one turned grey (#355)
+ pub(crate) fn own_bg() -> bool { winrust_common::style::custom_colors().is_some_and(|c| c[0] != u32::MAX) }
+-pub fn listbg() -> u32 { if own_bg() { pal().bg } else if winrust_common::style::style().light() { winrust_common::style::card() } else { mix(pal().bg, 0, 0.22) } }
+-pub fn pill() -> u32 { if own_bg() { mix(pal().bg, pal().text, 0.06) } else if winrust_common::style::style().light() { mix(pal().bg, pal().text, 0.06) } else { mix(pal().bg, 0, 0.35) } }
++pub fn listbg() -> u32 { if smooth::enabled() { pal().bg } else if own_bg() { pal().bg } else if winrust_common::style::style().light() { winrust_common::style::card() } else { mix(pal().bg, 0, 0.22) } }
++pub fn pill() -> u32 { if smooth::enabled() { pal().hover } else if own_bg() { mix(pal().bg, pal().text, 0.06) } else if winrust_common::style::style().light() { mix(pal().bg, pal().text, 0.06) } else { mix(pal().bg, 0, 0.35) } }
+ pub fn off() -> u32 { mix(pal().dim, pal().bg, 0.45) }
+ 
+ pub const CHROME_H: i32 = 88;
+diff --git a/plugins/rust-explorer/src/ui/nav_paint.rs b/plugins/rust-explorer/src/ui/nav_paint.rs
+--- a/plugins/rust-explorer/src/ui/nav_paint.rs
++++ b/plugins/rust-explorer/src/ui/nav_paint.rs
+@@ -34,6 +34,8 @@
+     let gap = NAVGAP.get().filter(|_| dragged.is_some());
+     let gap_line = |dc: HDC, y: i32| fill(dc, rc(sc(24), y - sc(1), cr.right - sc(24), y + sc(1)), pal().accent, sc(1));
+     let spacing = compact::cur();
++    let smooth = smooth::enabled();
++    let f_active = kept_font(13, 600, ui_face()) as HFONT;
+     NAV.with_borrow(|n| {
+         let here = n.iter().enumerate().filter(|(_, it)| !it.path.as_os_str().is_empty() && is_inside(&cur, &it.path.to_string_lossy().to_lowercase())).max_by_key(|(_, it)| (it.path.as_os_str().len(), it.glyph != FAVORITE_GLYPH)).map(|(i, _)| i);
+         let mut y = sc(8) - NAVSCROLL.get();
+@@ -42,16 +44,19 @@
+                 let drop = pin_hot && i == 0; // the Quick access heading is the drop target for pinning
+                 if drop { fill(dc, rc(sc(8), y, cr.right - sc(8), y + sc(spacing.nav_head)), pal().hover, sc(8)); }
+                 SelectObject(dc, f_head);
+-                text(dc, &it.title.to_uppercase(), rc(sc(18), y + sc(6), cr.right - sc(8), y + sc(spacing.nav_head)), if drop { pal().accent } else { pal().dim }, DT_LEFT);
++                let heading = if smooth { it.title.clone() } else { it.title.to_uppercase() };
++                text(dc, &heading, rc(sc(18), y + sc(if smooth { 0 } else { 6 }), cr.right - sc(8), y + sc(spacing.nav_head)), if drop { pal().accent } else { pal().dim }, DT_LEFT);
+                 y += sc(spacing.nav_head);
+                 continue;
+             }
+             let hgt = nav_h(it);
+-            let r = rc(sc(8), y, cr.right - sc(8), y + hgt);
++            let pad = if smooth { sc(1) } else { 0 };
++            let r = rc(sc(8), y + pad, cr.right - sc(8), y + hgt - pad);
+             let (th, ta) = (hv(5000 + i as i32, hot == i as i32), hv(6000 + i as i32, here == Some(i)));
+             let p = press_t(5000 + i as i32);
+-            if th.max(ta) > 0.01 || p > 0.0 { fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), pal().active, ta), pal().accent, 0.3 * p), sc(10)); }
+-            if ta > 0.01 { fill(dc, rc(r.left, y + sc(10), r.left + sc(3), y + hgt - sc(10)), mix(pal().active, pal().accent, ta), sc(3)); }
++            let row = mix(mix(mix(pal().bg, pal().hover, th), pal().active, ta), pal().accent, 0.3 * p);
++            if th.max(ta) > 0.01 || p > 0.0 { fill(dc, r, row, smooth::diameter(10, 24)); }
++            if !smooth && ta > 0.01 { fill(dc, rc(r.left, y + sc(10), r.left + sc(3), y + hgt - sc(10)), mix(pal().active, pal().accent, ta), sc(3)); }
+             let label = labels::color(&it.path);
+             let inset = if it.glyph == FAVORITE_GLYPH { sc(12) } else { 0 }; // below "Favorites"
+             let line = rc(r.left + inset, y, r.right, y + sc(spacing.nav_row)); // the title line (a drive has its usage bar below it)
+@@ -64,16 +69,16 @@
+                 ImageList_Draw(himl as _, icon, dc, line.left + sc(25) - iw / 2, (line.top + line.bottom - ih) / 2, ILD_TRANSPARENT);
+             } else {
+                 SelectObject(dc, f_glyph);
+-                let ink = label.filter(|_| inset > 0).unwrap_or_else(|| mix(pal().dim, pal().accent, ta));
++                let ink = label.filter(|_| inset > 0).unwrap_or_else(|| if smooth { smooth::nav_chip(dc, line, ta, th) } else { mix(pal().dim, pal().accent, ta) });
+                 text(dc, it.glyph, rc(line.left + sc(10), line.top, line.left + sc(40), line.bottom), ink, DT_CENTER);
+             }
+-            SelectObject(dc, f_txt);
++            SelectObject(dc, if smooth && here == Some(i) { f_active } else { f_txt });
+             let dot = label.filter(|_| inset == 0);
+             if let Some(c) = dot { spot(dc, r.right - sc(16), (line.top + line.bottom) / 2, c); }
+-            text(dc, &it.title, rc(line.left + sc(48), line.top, r.right - sc(if dot.is_some() { 26 } else { 8 }), line.bottom), mix(pal().dim, pal().text, ta.max(th)), DT_LEFT);
++            text(dc, &it.title, rc(line.left + sc(48), line.top, r.right - sc(if dot.is_some() { 26 } else { 8 }), line.bottom), mix(pal().dim, pal().text, ta.max(th).max(if smooth { 0.68 } else { 0.0 })), DT_LEFT);
+             if let Some(drive) = it.cap {
+                 let bar = rc(r.left + sc(48), y + sc(spacing.nav_bar), r.right - sc(14), y + sc(spacing.nav_bar + 4));
+-                usage_bar(dc, bar, pal().bg, drive);
++                usage_bar(dc, bar, if smooth { row } else { pal().bg }, drive);
+                 SelectObject(dc, f_small);
+                 text(dc, &free_text(drive), rc(bar.left, bar.bottom + sc(1), r.right - sc(8), y + hgt - sc(2)), pal().dim, DT_LEFT);
+             }
+@@ -84,7 +89,7 @@
+     });
+     let grip = hv(4999, NAV_DRAG.get().is_some() || NAV_GRIP_HOT.get());
+     let gw = if grip > 0.05 { sc(2).max(2) } else { 1 };
+-    fill(dc, rc(cr.right - gw, 0, cr.right, cr.bottom), mix(pal().line, pal().accent, grip), 0); // hairline/splitter between the pane and the list
++    fill(dc, rc(cr.right - gw, 0, cr.right, cr.bottom), mix(if smooth { pal().bg } else { pal().line }, pal().accent, grip), 0); // hairline/splitter between the pane and the list
+     FRAME.with(|f| f.show(wdc, &cr));
+     SelectObject(dc, of);
+     if BUSY.get() { winrust_common::frames::next(hwnd, 4); } else { KillTimer(hwnd, 4); }
+diff --git a/plugins/rust-explorer/src/ui/paint.rs b/plugins/rust-explorer/src/ui/paint.rs
+--- a/plugins/rust-explorer/src/ui/paint.rs
++++ b/plugins/rust-explorer/src/ui/paint.rs
+@@ -112,6 +112,8 @@
+     SetBkMode(dc, TRANSPARENT as i32);
+     let l = layout(cr.right, labels.len());
+     let hot = HOT.get();
++    let smooth = smooth::enabled();
++    let f_title = kept_font(13, 600, ui_face()) as HFONT;
+     let (f_txt, f_glyph, f_small, f_chip) = (kept_font(13, 400, ui_face()) as HFONT, kept_font(16, 400, winrust_common::style::icon_face()) as HFONT, kept_font(12, 400, winrust_common::style::icon_face()) as HFONT, kept_font(12, 400, ui_face()) as HFONT);
+     let of = SelectObject(dc, f_txt);
+ 
+@@ -121,17 +123,18 @@
+         let on = i == active;
+         let (th, ta) = (hv(TAB + i as i32, hot == TAB + i as i32 || hot == CLOSE + i as i32), hv(1000 + i as i32, on));
+         let p = press_t(TAB + i as i32);
+-        let base = mix(mix(mix(pal().bg, pal().hover, th), pal().active, ta), pal().accent, 0.35 * p);
++        let idle = if smooth { mix(pal().bg, pal().hover, 0.45) } else { pal().bg };
++        let base = mix(mix(mix(idle, pal().hover, th), pal().active, ta), pal().accent, 0.35 * p);
+         let (picked, pulled) = drag.map_or((false, false), |d| (d.from == i, d.from == i && d.outside && (l.tabs.len() > 1 || !d.target.is_null())));
+         // the dragged tab is dimmed in its old place (or lit while it is being pulled out into a new window)
+-        fill(dc, *t, if pulled { mix(base, pal().accent, 0.45) } else if picked { mix(base, pal().bg, 0.55) } else { base }, sc(8));
+-        if ta > 0.01 { fill(dc, rc(t.left + (t.right - t.left) / 2 - sc(12), t.bottom - sc(3), t.left + (t.right - t.left) / 2 + sc(12), t.bottom), mix(pal().active, pal().accent, ta), sc(3)); }
+-        SelectObject(dc, f_txt);
++        fill(dc, *t, if pulled { mix(base, pal().accent, 0.45) } else if picked { mix(base, pal().bg, 0.55) } else { base }, smooth::diameter(8, 28));
++        if !smooth && ta > 0.01 { fill(dc, rc(t.left + (t.right - t.left) / 2 - sc(12), t.bottom - sc(3), t.left + (t.right - t.left) / 2 + sc(12), t.bottom), mix(pal().active, pal().accent, ta), sc(3)); }
++        SelectObject(dc, if smooth && on { f_title } else { f_txt });
+         if let Some(c) = colors[i] { spot(dc, t.left + sc(16), (t.top + t.bottom) / 2, c); }
+         text(dc, &labels[i], rc(t.left + sc(if colors[i].is_some() { 26 } else { 14 }), t.top, t.right - sc(if labels.len() > 1 && l.close[i].right > 0 { 30 } else { 10 }), t.bottom), mix(pal().dim, pal().text, ta.max(th)), DT_LEFT);
+         if labels.len() > 1 && l.close[i].right > 0 && (on || th > 0.05) {
+             let c = l.close[i];
+-            glow(dc, CLOSE + i as i32, c, mix(pal().bg, pal().active, ta), pal().hover, sc(6), hot == CLOSE + i as i32);
++            glow(dc, CLOSE + i as i32, c, base, pal().hover, smooth::diameter(6, 20), hot == CLOSE + i as i32);
+             SelectObject(dc, f_small);
+             text(dc, "\u{E711}", c, mix(pal().dim, pal().text, if hot == CLOSE + i as i32 { 1.0 } else { 0.4 }), DT_CENTER);
+         }
+@@ -161,45 +164,52 @@
+             text(dc, &labels[d.from], rc(g.left + sc(10), g.top, g.right - sc(10), g.bottom), pal().text, DT_LEFT);
+         }
+     }
+-    glow(dc, PLUS, l.plus, pal().bg, pal().hover, sc(6), hot == PLUS);
++    if smooth { smooth::tile(dc, PLUS, l.plus, hot == PLUS, pal().hover, sc(26)); }
++    else { glow(dc, PLUS, l.plus, pal().bg, pal().hover, sc(6), hot == PLUS); }
+     SelectObject(dc, f_small);
+     text(dc, "\u{E710}", l.plus, pal().dim, DT_CENTER);
+ 
+     // toolbar buttons
+     SelectObject(dc, f_glyph);
+     for (k, r, g, enabled) in [(BACK, l.back, "\u{E72B}", can_back), (FWD, l.fwd, "\u{E72A}", can_fwd), (UP, l.up, "\u{E74A}", true), (RELOAD, l.reload, "\u{E72C}", true), (SEARCH, l.search, "\u{E721}", true), (VIEW, l.view, if thumbs { "\u{E80A}" } else { "\u{E8FD}" }, true), (MORE, l.more, "\u{E712}", true)] {
+-        if enabled { glow(dc, k, r, pal().bg, pal().hover, sc(8), hot == k); }
++        if smooth && k == SEARCH { smooth::tile(dc, k, r, hot == k, pal().hover, sc(36)); }
++        else if enabled { glow(dc, k, r, pal().bg, pal().hover, smooth::diameter(8, 26), hot == k); }
+         text(dc, g, r, if enabled { pal().text } else { off() }, DT_CENTER);
+     }
+     // the details pane toggle: lit while the pane is shown
+     let side_on = crate::details::enabled();
+     let side_base = if side_on { mix(pal().bg, pal().accent, 0.16) } else { pal().bg };
+-    if side_on { fill(dc, l.side, side_base, sc(8)); }
+-    glow(dc, SIDE, l.side, side_base, pal().hover, sc(8), hot == SIDE);
++    if smooth { smooth::tile(dc, SIDE, l.side, hot == SIDE, if side_on { pal().active } else { pal().bg }, sc(26)); }
++    else {
++        if side_on { fill(dc, l.side, side_base, sc(8)); }
++        glow(dc, SIDE, l.side, side_base, pal().hover, sc(8), hot == SIDE);
++    }
+     text(dc, "\u{E946}", l.side, if side_on { pal().accent } else { pal().text }, DT_CENTER);
+ 
+     // New button with its drop-down chevron
+     if l.new.right > l.new.left {
+-        glow(dc, NEW, l.new, pal().bg, pal().hover, sc(8), hot == NEW);
++        let ink = if smooth { winrust_common::style::on_accent() } else { pal().text };
++        if smooth { smooth::tile(dc, NEW, l.new, hot == NEW, pal().accent, sc(36)); }
++        else { glow(dc, NEW, l.new, pal().bg, pal().hover, sc(8), hot == NEW); }
+         SelectObject(dc, f_glyph);
+-        text(dc, "\u{E710}", rc(l.new.left + sc(10), l.new.top, l.new.left + sc(26), l.new.bottom), pal().text, DT_CENTER);
++        text(dc, "\u{E710}", rc(l.new.left + sc(10), l.new.top, l.new.left + sc(26), l.new.bottom), ink, DT_CENTER);
+         SelectObject(dc, f_txt);
+-        text(dc, new_label(), rc(l.new.left + sc(30), l.new.top, l.new.right - sc(20), l.new.bottom), pal().text, DT_LEFT);
++        text(dc, new_label(), rc(l.new.left + sc(30), l.new.top, l.new.right - sc(20), l.new.bottom), ink, DT_LEFT);
+         SelectObject(dc, f_small);
+-        text(dc, "\u{E70D}", rc(l.new.right - sc(20), l.new.top, l.new.right - sc(6), l.new.bottom), pal().dim, DT_CENTER);
++        text(dc, "\u{E70D}", rc(l.new.right - sc(20), l.new.top, l.new.right - sc(6), l.new.bottom), if smooth { ink } else { pal().dim }, DT_CENTER);
+         SelectObject(dc, f_glyph);
+     }
+ 
+     for (i, r) in l.cmds.iter().enumerate() {
+-        glow(dc, CMD + i as i32, *r, pal().bg, pal().hover, sc(8), hot == CMD + i as i32);
++        glow(dc, CMD + i as i32, *r, pal().bg, pal().hover, smooth::diameter(8, 26), hot == CMD + i as i32);
+         text(dc, CMD_GLYPHS[i], *r, pal().text, DT_CENTER);
+     }
+ 
+     // address pill: accent outline while it is being edited
+     let focused = !edit.is_null() && GetFocus() == edit;
+     let f = hv(2000, focused);
+-    fill(dc, l.pill, mix(pal().line, pal().accent, f), sc(18));
+-    fill(dc, rc(l.pill.left + 1, l.pill.top + 1, l.pill.right - 1, l.pill.bottom - 1), pill(), sc(17));
++    fill(dc, l.pill, mix(if smooth { pill() } else { pal().line }, pal().accent, f), smooth::diameter(18, 36));
++    fill(dc, rc(l.pill.left + 1, l.pill.top + 1, l.pill.right - 1, l.pill.bottom - 1), pill(), smooth::diameter(17, 34));
+     SelectObject(dc, f_glyph);
+     let searching = SEARCHING.with_borrow(|s| s.clone());
+     text(dc, if recent() && !asking() { "\u{E823}" } else if searching.is_some() || asking() { "\u{E721}" } else { "\u{E838}" }, rc(l.pill.left + sc(10), l.pill.top, l.pill.left + sc(38), l.pill.bottom), mix(pal().dim, pal().accent, f), DT_CENTER);
+@@ -241,7 +251,7 @@
+             let last = shown.len().saturating_sub(1);
+             for (i, (label, path, wd)) in shown.into_iter().enumerate() {
+                 let r = rc(x, t, (x + wd).min(x1), b);
+-                glow(dc, CRUMB + i as i32, r, pill(), pal().hover, sc(8), hot == CRUMB + i as i32);
++                glow(dc, CRUMB + i as i32, r, pill(), if smooth { pal().active } else { pal().hover }, smooth::diameter(8, 20), hot == CRUMB + i as i32);
+                 SelectObject(dc, f_txt);
+                 text(dc, &label, r, if i == last { pal().text } else { mix(pal().dim, pal().text, if hot == CRUMB + i as i32 { 1.0 } else { 0.35 }) }, DT_CENTER);
+                 crumbs.push((r, path));
+@@ -256,7 +266,7 @@
+     }
+     CRUMBS.set(crumbs);
+ 
+-    fill(dc, rc(0, cr.bottom - 1, cr.right, cr.bottom), pal().line, 0); // hairline under the chrome
++    if !smooth { fill(dc, rc(0, cr.bottom - 1, cr.right, cr.bottom), pal().line, 0); }
+     FRAME.with(|f| f.show(wdc, &cr));
+     SelectObject(dc, of);
+     if BUSY.get() { winrust_common::frames::next(hwnd, 4); } else { KillTimer(hwnd, 4); }
+diff --git a/plugins/rust-explorer/src/ui/smooth.rs b/plugins/rust-explorer/src/ui/smooth.rs
+new file mode 100644
+--- /dev/null
++++ b/plugins/rust-explorer/src/ui/smooth.rs
+@@ -0,0 +1,30 @@
++//! Native Explorer controls keep their normal hit regions. Smooth paints inside those regions.
++#![allow(unsafe_op_in_unsafe_fn)]
++use super::*;
++
++pub(super) fn enabled() -> bool {
++    winrust_common::style::style() == winrust_common::style::Style::Normal
++}
++
++pub(super) fn diameter(classic: i32, normal: i32) -> i32 {
++    sc(if enabled() { normal } else { classic })
++}
++
++/// A small animated tile. Both the button and the hover highlight share one contour.
++pub(super) unsafe fn tile(dc: HDC, key: i32, r: RECT, hot: bool, base: u32, diameter: i32) {
++    let t = hv(key, hot);
++    let p = press_t(key);
++    let over = mix(base, pal().text, 0.065 * t);
++    fill(dc, r, mix(over, pal().accent, 0.18 * p), diameter);
++}
++
++/// Shallow chip around a navigation glyph, transitioning from a faint well to the shared accent.
++pub(super) unsafe fn nav_chip(dc: HDC, line: RECT, active: f32, hot: f32) -> u32 {
++    let size = (line.bottom - line.top - sc(8)).clamp(sc(16), sc(26));
++    let cx = line.left + sc(25);
++    let x = cx - size / 2;
++    let y = line.top + (line.bottom - line.top - size) / 2;
++    let base = mix(pal().hover, pal().text, 0.055 * hot);
++    fill(dc, rc(x, y, x + size, y + size), mix(base, pal().accent, active), size);
++    mix(pal().text, winrust_common::style::on_accent(), active)
++}
+diff --git a/plugins/rust-explorer/src/ui/status.rs b/plugins/rust-explorer/src/ui/status.rs
+--- a/plugins/rust-explorer/src/ui/status.rs
++++ b/plugins/rust-explorer/src/ui/status.rs
+@@ -54,7 +54,7 @@
+     FillRect(dc, &strip, bg);
+     DeleteObject(bg);
+     winrust_common::style::backdrop(dc, strip, sc(100) as f32 / 100.0);
+-    fill(dc, rc(0, strip.top, cr.right, strip.top + 1), pal().line, 0); // hairline above the status line
++    if !smooth::enabled() { fill(dc, rc(0, strip.top, cr.right, strip.top + 1), pal().line, 0); }
+     let snap = ST.with(|c| {
+         c.try_borrow().ok().map(|s| {
+             // selected count and the total size of the selected files
+@@ -77,6 +77,7 @@
+             (s, 0) => format!("{}  \u{00B7}  {}", items_text(n), selected(s)),
+             (s, b) => format!("{}  \u{00B7}  {}  \u{00B7}  {}", items_text(n), selected(s), size_text(b)),
+         };
++        let left = if smooth::enabled() { left.replace('\u{00B7}', " ") } else { left };
+         let left = crate::jobs::status_text().unwrap_or(left); // a copy, packing or unpacking in progress
+         let by = [
+             t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", ko: "이름", uk: "Ім'я"),
 diff --git a/plugins/rust-explorer/src/wndproc.rs b/plugins/rust-explorer/src/wndproc.rs
 --- a/plugins/rust-explorer/src/wndproc.rs
 +++ b/plugins/rust-explorer/src/wndproc.rs
-@@ -387,6 +387,7 @@
+@@ -392,6 +392,7 @@
              }
              // Alt+F4 on the desktop or its icon list (Windows passes it up to us) ends up here. Like Explorer's desktop it
              // offers to shut down; DefWindowProcW would destroy the desktop, wallpaper and icons included (#189)
 +            WM_CLOSE if desk() && wp == 0x53574d && std::env::var_os("WR_SMOOTH_SESSION").is_some() => { DestroyWindow(h); 0 }
              WM_CLOSE if desk() => { power::ask(); 0 }
              WM_CLOSE if defer_move_close() || defer_job_close(h) => 0,
-             WM_DESTROY => { wm::NETWORK_NAV.bump(); wm::LISTING.bump(); cancel_dir_sizes(); if !desk() && GetWindowLongW(h, GWL_STYLE) as u32 & WS_OVERLAPPEDWINDOW != 0 { save_place(h); } windows_sys::Win32::System::DataExchange::RemoveClipboardFormatListener(h); shellwin::revoke(); PostQuitMessage(0); 0 }
+             WM_DESTROY => { wm::NETWORK_NAV.bump(); wm::LISTING.bump(); cancel_dir_sizes(); if !desk() && GetWindowLongW(h, GWL_STYLE) as u32 & WS_OVERLAPPEDWINDOW != 0 { save_place(h); } clipcue::leave(h); shellwin::revoke(); PostQuitMessage(0); 0 }
 diff --git a/plugins/rust-search/src/main.rs b/plugins/rust-search/src/main.rs
 --- a/plugins/rust-search/src/main.rs
 +++ b/plugins/rust-search/src/main.rs
-@@ -41,7 +41,7 @@
+@@ -43,7 +43,7 @@
  /// (full control for SYSTEM, Administrators and the owner; others may read but cannot send a query).
  fn pipe_security(allow: Option<&str>) -> Result<Option<SECURITY_ATTRIBUTES>, String> {
      let Some(sid) = allow else { return Ok(None) };
@@ -519,6 +1061,235 @@ diff --git a/plugins/rust-settings/build.rs b/plugins/rust-settings/build.rs
      // wlanapi.dll only on first use: Windows Server without the Wireless LAN Service has none, and a missing import
      // stopped the exe before main (#390). Every Wlan* call asks winrust_common::wlan_api() first.
      println!("cargo:rustc-link-arg=/DELAYLOAD:wlanapi.dll");
+diff --git a/plugins/rust-settings/src/draw/ink.rs b/plugins/rust-settings/src/draw/ink.rs
+--- a/plugins/rust-settings/src/draw/ink.rs
++++ b/plugins/rust-settings/src/draw/ink.rs
+@@ -61,13 +61,19 @@
+                 w.flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS
+             }
+         };
++        let smooth = style::style() == style::Style::Normal;
+         let runs: Vec<dwrite::Run> = words.iter().map(|w| {
+             let (face, weight) = match w.face {
+                 Face::Body => (style::ui_face(), 400),
+                 Face::Bold => (style::ui_face(), 600),
+                 Face::Icon => (style::icon_face(), 400),
+             };
+-            dwrite::Run { text: &w.s, face, weight, px: px(w.px), flags: how(w), rect: w.r, clip: w.clip, color: w.color, alpha: w.alpha }
++            let size = match w.face {
++                Face::Body | Face::Bold if smooth && w.px == 14.5 => 13.5,
++                Face::Body if smooth && w.px == 12.0 => 11.5,
++                _ => w.px,
++            };
++            dwrite::Run { text: &w.s, face, weight, px: px(size), flags: how(w), rect: w.r, clip: w.clip, color: w.color, alpha: w.alpha }
+         }).collect();
+         if unsafe { dwrite::draw_runs(dc, bounds, &runs) } {
+             return;
+diff --git a/plugins/rust-settings/src/draw/mod.rs b/plugins/rust-settings/src/draw/mod.rs
+--- a/plugins/rust-settings/src/draw/mod.rs
++++ b/plugins/rust-settings/src/draw/mod.rs
+@@ -11,16 +11,21 @@
+ 
+ pub(super) fn theme_for(p: &winrust_common::style::Pal, s: winrust_common::style::Style, custom_bg: Option<u32>, aurora_on: bool, card: u32) -> Theme {
+     let (glass, light, white) = (glass::use_aurora(s, aurora_on), s.light(), rgb(255, 255, 255));
++    if s == winrust_common::style::Style::Normal {
++        let bg = glass::solid_base_color(p.bg, custom_bg);
++        return Theme { bg, card: p.hover, sep: p.line, hover: p.active, accent: p.accent,
++            fg: p.text, dim: p.dim, off: mix(bg, p.text, 0.14), square: false, smooth: true, glass: false, light };
++    }
+     if !glass {
+         let bg = glass::solid_base_color(p.bg, custom_bg);
+         let up = |t: f32| mix(bg, p.text, t);
+-        return Theme { bg, card, sep: up(0.1), hover: mix(card, p.text, 0.045), accent: p.accent, fg: p.text, dim: p.dim, off: up(0.2), square: s.square(), glass, light };
++        return Theme { bg, card, sep: up(0.1), hover: mix(card, p.text, 0.045), accent: p.accent, fg: p.text, dim: p.dim, off: up(0.2), smooth: false, square: s.square(), glass, light };
+     }
+     // the slate of the glass, unless the user picked a background; the solid colours stand in where nothing shines through
+     let bg = glass::solid_base_color(if light { rgb(220, 228, 242) } else { rgb(34, 40, 58) }, custom_bg);
+     let card = mix(bg, white, if light { 0.72 } else { 0.10 });
+     let accent = if light { p.accent } else { mix(p.accent, white, 0.42) };
+-    Theme { bg, card, sep: mix(card, p.text, 0.14), hover: mix(card, p.text, 0.08), accent, fg: p.text, dim: mix(bg, p.text, 0.66), off: mix(card, p.text, 0.22), square: s.square(), glass, light }
++    Theme { bg, card, sep: mix(card, p.text, 0.14), hover: mix(card, p.text, 0.08), accent, fg: p.text, dim: mix(bg, p.text, 0.66), off: mix(card, p.text, 0.22), smooth: false, square: s.square(), glass, light }
+ }
+ 
+ pub(super) fn theme() -> Theme {
+@@ -213,14 +218,16 @@
+         let norm = pal(Style::Normal);
+         let card_dark = mix(norm.bg, norm.text, 0.06);
+ 
+-        let aurora = theme_for(norm, Style::Normal, None, true, card_dark);
+-        assert!(aurora.glass);
++        let aurora = theme_for(pal(Style::Dock), Style::Dock, None, true, card_dark);
++        assert!(aurora.glass && !aurora.smooth);
+         assert_eq!(aurora.bg, rgb(34, 40, 58));
+ 
+         let solid = theme_for(norm, Style::Normal, None, false, card_dark);
+         assert!(!solid.glass);
+-        assert_eq!(solid.bg, rgb(22, 22, 24));
+-        assert_eq!(solid.card, card_dark);
++        assert!(solid.smooth);
++        assert_eq!(solid.bg, norm.bg);
++        assert_eq!(solid.card, norm.hover);
++        assert_eq!(solid.accent, norm.accent);
+ 
+         let custom = rgb(16, 32, 48);
+         let solid_custom = theme_for(norm, Style::Normal, Some(custom), false, mix(custom, norm.text, 0.06));
+diff --git a/plugins/rust-settings/src/draw/paint.rs b/plugins/rust-settings/src/draw/paint.rs
+--- a/plugins/rust-settings/src/draw/paint.rs
++++ b/plugins/rust-settings/src/draw/paint.rs
+@@ -116,10 +116,10 @@
+                 _ => pg.title.clone(),
+             };
+             let heads: Vec<&str> = pg.rows.iter().filter_map(|r| if let Row::Header(s) = r { Some(s.as_str()) } else { None }).filter(|s| *s != pg.title && *s != name).collect();
+-            (name, heads.join(" • "))
++            (name, heads.join(if t.smooth { "    " } else { " • " }))
+         };
+         // the title ends before the caption buttons, the line under it runs below them
+-        ink.bold(25.0, &name, RECT { left: l, top: p(18), right: right.min(chrome::title_right(cw, a.dpi)), bottom: p(56) }, t.fg, DT_LEFT);
+-        ink.body(13.5, &sub, RECT { left: l, top: p(56), right, bottom: p(78) }, t.dim, DT_LEFT);
++        ink.bold(if t.smooth { 20.0 } else { 25.0 }, &name, RECT { left: l, top: p(18), right: right.min(chrome::title_right(cw, a.dpi)), bottom: p(56) }, t.fg, DT_LEFT);
++        ink.body(if t.smooth { 12.5 } else { 13.5 }, &sub, RECT { left: l, top: p(56), right, bottom: p(78) }, t.dim, DT_LEFT);
+     }
+ }
+diff --git a/plugins/rust-settings/src/draw/rows.rs b/plugins/rust-settings/src/draw/rows.rs
+--- a/plugins/rust-settings/src/draw/rows.rs
++++ b/plugins/rust-settings/src/draw/rows.rs
+@@ -42,7 +42,7 @@
+             let r = RECT { left: cl, top: y, right: cr, bottom: y + p(ROW_H) };
+             let inner = RECT { left: r.left + p(18), right: r.right - p(18), ..r };
+             if let Row::Header(s) = row {
+-                ink.bold(14.5, s, RECT { top: r.top + p(HEAD_GAP + 4), ..inner }, t.fg, DT_LEFT);
++                ink.bold(if t.smooth { 12.5 } else { 14.5 }, s, RECT { top: r.top + p(HEAD_GAP + 4), ..inner }, if t.smooth { t.dim } else { t.fg }, DT_LEFT);
+                 continue;
+             }
+             let first = i == 0 || heads[i - 1];
+@@ -72,12 +72,12 @@
+                     switch(i, inner, r, Some(*on));
+                 }
+                 Row::Toggle { label, key, name, on_when, default } => {
+-                    ink.body(14.5, label, inner, t.fg, DT_LEFT);
++                    ink.body(14.5, label, RECT { right: inner.right - p(58), ..inner }, t.fg, DT_LEFT);
+                     switch(i, inner, r, value_switch(i, || Some(is_on(sys::dword(HKEY_CURRENT_USER, key, name), *on_when, *default))));
+                 }
+                 Row::Switch(label, value, _) => {
+                     let v = value_switch(i, value);
+-                    let lr = if hint.is_some() { RECT { right: inner.right - p(58), ..inner } } else { inner };
++                    let lr = RECT { right: inner.right - p(58), ..inner };
+                     row_label(ink, label, hint, r, lr, if v.is_some() { t.fg } else { t.dim }, t.dim, &p);
+                     switch(i, inner, r, v);
+                 }
+diff --git a/plugins/rust-settings/src/glass/back.rs b/plugins/rust-settings/src/glass/back.rs
+--- a/plugins/rust-settings/src/glass/back.rs
++++ b/plugins/rust-settings/src/glass/back.rs
+@@ -213,7 +213,13 @@
+         let back = Back { dc, bmp, old: SelectObject(dc, bmp as _), key };
+         let all = RECT { left: 0, top: 0, right: cw, bottom: ch };
+         let dst = std::slice::from_raw_parts_mut(bits, cw as usize * ch as usize);
+-        write_backdrop_pixels(dst, cw as usize, ch as usize, t.bg, if t.light { 0.45 } else { 1.0 }, style, aurora_on);
++        let strength = if t.smooth { 0.035 } else if t.light { 0.45 } else { 1.0 };
++        write_backdrop_pixels(dst, cw as usize, ch as usize, t.bg, strength, style, aurora_on);
++        if t.smooth {
++            shape(dc, RECT { left: p(SIDE), right: p(SIDE) + 1, top: p(16), bottom: ch - p(16) }, t.sep, 0);
++            GdiFlush();
++            return Some(back);
++        }
+         if !aurora_style_for(style) {
+             let saved = SaveDC(dc);
+             IntersectClipRect(dc, p(SIDE), 0, cw, ch);
+@@ -327,7 +333,7 @@
+ 
+     #[test]
+     fn back_key_invalidates_when_aurora_toggles_even_with_same_bg() {
+-        let t = Theme { bg: rgb(22, 22, 24), card: rgb(36, 36, 40), sep: rgb(46, 46, 50), hover: rgb(44, 44, 49), accent: rgb(10, 132, 255), fg: rgb(245, 245, 247), dim: rgb(142, 142, 147), off: rgb(60, 60, 65), square: false, glass: false, light: false };
++        let t = Theme { bg: rgb(22, 22, 24), card: rgb(36, 36, 40), sep: rgb(46, 46, 50), hover: rgb(44, 44, 49), accent: rgb(10, 132, 255), fg: rgb(245, 245, 247), dim: rgb(142, 142, 147), off: rgb(60, 60, 65), square: false, smooth: true, glass: false, light: false };
+         let k_on = back_key(1010, 740, 96, &t, Style::Normal, true);
+         let k_off = back_key(1010, 740, 96, &t, Style::Normal, false);
+         assert_ne!(k_on, k_off);
+diff --git a/plugins/rust-settings/src/glass/mod.rs b/plugins/rust-settings/src/glass/mod.rs
+--- a/plugins/rust-settings/src/glass/mod.rs
++++ b/plugins/rust-settings/src/glass/mod.rs
+@@ -120,7 +120,9 @@
+ /// A card on the picture. Glass: a white film, denser at the top, with a hairline edge; other styles get their own surface.
+ pub(super) unsafe fn card(g: *mut GpGraphics, r: RECT, t: &Theme, d: i32) {
+     unsafe {
+-        if !t.glass {
++        if t.smooth {
++            fill_rounded_on(g, r, t.card, 1.0, d);
++        } else if !t.glass {
+             fill_rounded_on(g, r, t.card, 1.0, d);
+             outline(g, r, t.sep, 1.0, 1.0, d);
+         } else if t.light {
+@@ -136,6 +138,9 @@
+ /// A field, a button or a tile inside a card; `lit` 0..1 brightens it under the pointer.
+ pub(super) unsafe fn field(g: *mut GpGraphics, r: RECT, t: &Theme, d: i32, lit: f32) {
+     unsafe {
++        if t.smooth {
++            return fill_rounded_on(g, r, t.fg, 0.065 * (1.0 + lit), d);
++        }
+         fill_rounded_on(g, r, t.fg, if t.light { 0.045 } else { 0.085 } + 0.06 * lit, d);
+         outline(g, r, t.fg, 0.12 + 0.14 * lit, 1.0, d);
+     }
+@@ -143,6 +148,13 @@
+ 
+ /// The chosen thing (a page in the sidebar, a segment, a status that is fine): a tinted film with a glowing edge.
+ pub(super) unsafe fn chosen(g: *mut GpGraphics, r: RECT, t: &Theme, d: i32) {
++    if t.smooth {
++        unsafe {
++            fill_rounded_on(g, r, t.hover, 1.0, d);
++            outline(g, r, t.accent, 0.36, 1.0, d);
++        }
++        return;
++    }
+     let glow = if t.light { t.accent } else { mix(t.accent, WHITE, 0.35) };
+     unsafe {
+         if !t.square {
+@@ -159,6 +171,18 @@
+ /// A slider from `l` to `r` (device px) at height `cy`, filled to `v` in the two colours; without a value only its track.
+ pub(super) unsafe fn slider(g: *mut GpGraphics, l: i32, r: i32, cy: i32, v: Option<f32>, colors: (u32, u32), t: &Theme, dpi: i32) {
+     let p = |v: i32| v * dpi / 96;
++    if t.smooth {
++        let h = p(24);
++        let bar = RECT { left: l, top: cy - h / 2, right: r, bottom: cy - h / 2 + h };
++        unsafe {
++            fill_rounded_on(g, bar, t.fg, 0.12, h);
++            if let Some(v) = v {
++                let x = l + ((r-l) as f32 * v.clamp(0.0,1.0)).round() as i32;
++                fill_rounded_on(g, RECT { right: x, ..bar }, t.accent, 1.0, h);
++            }
++        }
++        return;
++    }
+     let (h, rd) = (p(6), |v: i32| if t.square { 0 } else { v });
+     let bar = RECT { left: l, top: cy - h / 2, right: r, bottom: cy - h / 2 + h };
+     unsafe {
+@@ -173,12 +197,28 @@
+     }
+ }
+ 
++/// Same contrast decision as Smooth's Palette::new, including for custom dark accents.
++pub(super) fn on_accent(t: &Theme) -> u32 {
++    if t.smooth { style::accent_ink(t.accent) } else { WHITE }
++}
++
+ /// A switch that ends at `right`; `at` 0 (off) .. 1 (on), None: disabled. `warm`: the night light's amber knob.
+ pub(super) unsafe fn switch(g: *mut GpGraphics, right: i32, cy: i32, at: Option<f32>, t: &Theme, dpi: i32, warm: bool) {
+     let p = |v: i32| v * dpi / 96;
+     let (w, h, rd) = (p(42), p(24), |v: i32| if t.square { 0 } else { v });
+     let r = RECT { left: right - w, top: cy - h / 2, right, bottom: cy - h / 2 + h };
+     unsafe {
++        if t.smooth {
++            let v = at.unwrap_or(0.0).clamp(0.0,1.0);
++            let size = (17.0 * dpi as f32 / 96.0).round() as i32;
++            let pad = (h - size) / 2;
++            let left = r.left + pad + ((w - h) as f32 * v).round() as i32;
++            let top = r.top + pad;
++            let thumb = RECT { left, top, right: left + size, bottom: top + size };
++            fill_rounded_on(g, r, t.fg, 0.12, h);
++            fill_rounded_on(g, r, t.accent, v, h);
++            return fill_rounded_on(g, thumb, mix(t.fg, on_accent(t), v), if at.is_some() { 1.0 } else { 0.28 }, size);
++        }
+         let Some(at) = at else {
+             fill_rounded_on(g, r, t.fg, 0.08, rd(h));
+             let k = RECT { left: r.left + p(2), top: r.top + p(2), right: r.left + h - p(2), bottom: r.bottom - p(2) };
 diff --git a/plugins/rust-settings/src/hotspot.rs b/plugins/rust-settings/src/hotspot.rs
 --- a/plugins/rust-settings/src/hotspot.rs
 +++ b/plugins/rust-settings/src/hotspot.rs
@@ -561,6 +1332,189 @@ diff --git a/plugins/rust-settings/src/hotspot.rs b/plugins/rust-settings/src/ho
              None => t!("Нет подключения к интернету для раздачи", "No internet connection to share", ja: "共有できるインターネット接続がありません", pt: "Sem conexão com a internet para compartilhar", zh: "没有可共享的互联网连接", es: "No hay conexión a internet para compartir", de: "Keine Internetverbindung zum Teilen", fr: "Aucune connexion Internet à partager", tr: "Paylaşılacak internet bağlantısı yok", tw: "沒有可分享的網際網路連線", uk: "Немає підключення до інтернету для роздачі").into(),
          };
          read(note);
+diff --git a/plugins/rust-settings/src/overview/layout.rs b/plugins/rust-settings/src/overview/layout.rs
+--- a/plugins/rust-settings/src/overview/layout.rs
++++ b/plugins/rust-settings/src/overview/layout.rs
+@@ -9,7 +9,7 @@
+ }
+ 
+ /// Places everything for a column `w` wide (logical px, from its top left corner): two columns of cards, one when narrow.
+-pub(super) fn layout(w: i32, rates: usize, bright: bool) -> Layout {
++pub(super) fn layout(w: i32, rates: usize, bright: bool, smooth: bool) -> Layout {
+     let two = w >= 600;
+     let half = if two { (w - GAP) / 2 } else { w };
+     let at = |x: i32, y: i32, w: i32, h: i32| RECT { left: x, top: y, right: x + w, bottom: y + h };
+@@ -39,12 +39,16 @@
+     parts.push((Part::Power, at(x + PAD + (iw + 10) / 2, y + 40, (iw - 10) / 2, 28)));
+     // Network & devices
+     let (y, iw) = (y + 80 + GAP, w - 2 * PAD);
+-    cards.push(at(0, y, w, 86));
++    let h = if smooth { 60 } else { 32 };
++    let stack = smooth && iw < 360;
++    let width = if stack { iw } else { (iw - 10) / 2 };
++    let by = if stack { y + 42 + h + 8 } else { y + 42 };
++    cards.push(at(0, y, w, by - y + h + 12));
+     parts.push((Part::Title(NET_PAGE), at(PAD, y + 8, iw, 28)));
+-    parts.push((Part::Net, at(PAD, y + 42, (iw - 10) / 2, 32)));
+-    parts.push((Part::Bt, at(PAD + (iw + 10) / 2, y + 42, (iw - 10) / 2, 32)));
++    parts.push((Part::Net, at(PAD, y + 42, width, h)));
++    parts.push((Part::Bt, at(if stack { PAD } else { PAD + (iw + 10) / 2 }, by, width, h)));
+     // Windows Update
+-    let y = y + 86 + GAP;
++    let y = by + h + 12 + GAP;
+     cards.push(at(0, y, w, 86));
+     parts.push((Part::Title(WU_PAGE), at(PAD, y + 8, iw, 28)));
+     parts.push((Part::Update, at(PAD, y + 42, (iw - 10) * 2 / 3, 32)));
+@@ -86,7 +90,7 @@
+     fn parts_stay_inside_one_card_and_never_overlap_at_any_width() {
+         for w in (330..=900).step_by(10) {
+             for (rates, bright) in [(0, false), (1, true), (4, true)] {
+-                let l = layout(w, rates, bright);
++                for l in [layout(w, rates, bright, false), layout(w, rates, bright, true)] {
+                 for (i, (pt, r)) in l.parts.iter().enumerate() {
+                     assert!(r.right > r.left && r.bottom > r.top, "{pt:?} is empty at {w}");
+                     assert_eq!(l.cards.iter().filter(|c| r.left >= c.left && r.right <= c.right && r.top >= c.top && r.bottom <= c.bottom).count(), 1, "{pt:?} at {w}");
+@@ -95,6 +99,7 @@
+                     }
+                 }
+                 assert!(l.cards.iter().all(|c| c.left >= 0 && c.right <= w && c.bottom <= l.height));
++                }
+             }
+         }
+     }
+diff --git a/plugins/rust-settings/src/overview/mod.rs b/plugins/rust-settings/src/overview/mod.rs
+--- a/plugins/rust-settings/src/overview/mod.rs
++++ b/plugins/rust-settings/src/overview/mod.rs
+@@ -44,7 +44,7 @@
+ 
+ fn geometry(cw: i32, dpi: i32) -> Layout {
+     let (l, r) = col(cw, dpi);
+-    layout((r - l) * 96 / dpi.max(1), DISP.with_borrow(|d| d.segs.len()), bright::level().is_some())
++    layout((r - l) * 96 / dpi.max(1), DISP.with_borrow(|d| d.segs.len()), bright::level().is_some(), winrust_common::style::style() == winrust_common::style::Style::Normal)
+ }
+ 
+ /// A layout rectangle on screen (device px).
+diff --git a/plugins/rust-settings/src/overview/paint.rs b/plugins/rust-settings/src/overview/paint.rs
+--- a/plugins/rust-settings/src/overview/paint.rs
++++ b/plugins/rust-settings/src/overview/paint.rs
+@@ -14,7 +14,7 @@
+ 
+ pub(crate) fn subtitle() -> String {
+     let what = t!("Управление системой", "System controls", ja: "システムの操作", pt: "Controles do sistema", zh: "系统控制", cs: "Ovládání systému", es: "Controles del sistema", de: "Systemsteuerung", fr: "Commandes du système", tr: "Sistem denetimleri", tw: "系統控制", ko: "시스템 제어", uk: "Керування системою");
+-    DISP.with_borrow(|d| if d.name.is_empty() { what.into() } else { format!("{what} • {}", d.name) })
++    DISP.with_borrow(|d| if d.name.is_empty() { what.into() } else { format!("{what}    {}", d.name) })
+ }
+ 
+ /// "C: 338 of 476 GB used": how much of the drive is used, in one unit.
+@@ -36,7 +36,7 @@
+     let label = |page: usize, want: &dyn Fn(&Row) -> bool| a.pages[page].rows.iter().find(|r| want(r)).and_then(find::label).unwrap_or_default();
+     let above = |r: RECT, dy: i32| RECT { top: r.top - p(dy), bottom: r.top - p(dy) + p(20), ..r };
+     let white = rgb(255, 255, 255);
+-    let icon = |page: usize| if t.square { t.accent } else if t.light { ICONS[page].1 } else { mix(ICONS[page].1, white, 0.35) };
++    let icon = |page: usize| if t.square || t.smooth { t.accent } else if t.light { ICONS[page].1 } else { mix(ICONS[page].1, white, 0.35) };
+     unsafe {
+         glass::with_canvas(mem, |g| {
+             for c in lay.cards.iter().map(on).filter(visible) {
+@@ -84,22 +84,30 @@
+                     }
+                     Part::Hz(k) => {
+                         let hz = d.rates[d.segs[k]];
++                        if t.smooth && d.segs.len() == 1 {
++                            let title = label(0, &|r| matches!(r, Row::Cycle(_, _, Op::Hz)));
++                            let value = RECT { left: r.right - p(88), ..r };
++                            glass::field(g, value, t, rd(30), lit);
++                            ink.body(13.5, title, RECT { right: value.left - p(10), ..r }, t.fg, DT_LEFT);
++                            ink.body(13.5, &format!("{hz} Hz"), value, t.fg, DT_CENTER);
++                            continue;
++                        }
+                         if k == 0 {
+                             let band = RECT { right: r.left + p(lay.cards[0].right - lay.cards[0].left - 2 * PAD), ..r };
+-                            glass::field(g, band, t, rd(16), 0.0);
++                            glass::field(g, band, t, rd(if t.smooth { 30 } else { 16 }), 0.0);
+                             ink.body(13.5, label(0, &|r| matches!(r, Row::Cycle(_, _, Op::Hz))), above(band, 24), mix(t.dim, t.fg, 0.6), DT_LEFT);
+-                        } else {
++                        } else if !t.smooth {
+                             glass::fill_rounded_on(g, RECT { left: r.left, right: r.left + 1, top: r.top + p(8), bottom: r.bottom - p(8) }, t.fg, 0.16, 0);
+                         }
+                         let cur = d.cur.is_some_and(|c| c.hz == hz);
+                         let cell = RECT { left: r.left + p(2), top: r.top + p(2), right: r.right - p(2), bottom: r.bottom - p(2) };
+                         if cur {
+-                            glass::field(g, cell, t, rd(13), 1.0);
++                            if t.smooth { glass::fill_rounded_on(g, cell, t.accent, 1.0, rd(26)); } else { glass::field(g, cell, t, rd(13), 1.0); }
+                         } else {
+                             glass::fill_rounded_on(g, cell, t.fg, 0.07 * lit, rd(13));
+                         }
+                         let s = format!("{hz} Hz");
+-                        if cur { ink.bold(13.5, &s, r, t.fg, DT_CENTER) } else { ink.body(13.5, &s, r, mix(t.dim, t.fg, 0.4), DT_CENTER) }
++                        if cur { ink.bold(13.5, &s, r, if t.smooth { glass::on_accent(t) } else { t.fg }, DT_CENTER) } else { ink.body(13.5, &s, r, mix(t.dim, t.fg, 0.4), DT_CENTER) }
+                     }
+                     Part::Night => {
+                         ink.body(13.5, label(0, &|r| matches!(r, Row::Cycle(_, _, Op::Night))), r, t.fg, DT_LEFT);
+@@ -129,7 +137,6 @@
+                         ink.body(12.0, &snap.power, RECT { left: r.left + p(8), right: r.right - p(4), ..r }, mix(t.dim, t.fg, 0.6), DT_LEFT);
+                     }
+                     Part::Net | Part::Bt => {
+-                        glass::field(g, r, t, rd(16), lit);
+                         let net = *part == Part::Net;
+                         let (glyph, text, dot) = if net {
+                             match &snap.net {
+@@ -145,6 +152,23 @@
+                             };
+                             ("\u{E702}", format!("Bluetooth: {s}"), None)
+                         };
++                        if t.smooth {
++                            let enabled = if net { snap.net.is_some() } else { bt.bt == Some(true) };
++                            let (title, detail) = text.split_once(": ").unwrap_or(("Wi-Fi", text.as_str()));
++                            let cy = (r.top + r.bottom) / 2;
++                            let disc = RECT { left: r.left + p(11), right: r.left + p(47), top: cy - p(18), bottom: cy + p(18) };
++                            let caption = RECT { left: r.left + p(57), right: r.right - p(28), ..r };
++                            glass::field(g, r, t, rd(32), lit);
++                            if enabled { glass::fill_rounded_on(g, r, t.accent, 0.17, rd(32)); }
++                            glass::fill_rounded_on(g, disc, if enabled { t.accent } else { t.fg }, if enabled { 1.0 } else { 0.10 }, rd(36));
++                            ink.icon(16.0, glyph, disc, if enabled { glass::on_accent(t) } else { t.fg }, DT_CENTER);
++                            ink.bold(13.5, title, RECT { top: cy - p(20), bottom: cy + p(1), ..caption }, t.fg, DT_LEFT);
++                            ink.body(11.5, detail, RECT { top: cy, bottom: cy + p(20), ..caption }, t.dim, DT_LEFT);
++                            let warn = net && snap.net.as_ref().is_some_and(|n| !n.good);
++                            ink.icon(11.0, if warn { "\u{E7BA}" } else { "\u{E76C}" }, RECT { left: r.right - p(32), ..r }, if warn { winrust_common::style::WARN } else { t.dim }, DT_CENTER);
++                            continue;
++                        }
++                        glass::field(g, r, t, rd(16), lit);
+                         ink.icon(14.0, glyph, RECT { right: r.left + p(34), ..r }, icon(if net { NET_PAGE } else { BT_PAGE }), DT_CENTER);
+                         ink.body(13.5, &text, RECT { left: r.left + p(36), right: r.right - p(28), ..r }, t.fg, DT_LEFT);
+                         if let Some(c) = dot {
+@@ -166,12 +190,17 @@
+                     Part::Check => {
+                         let s = t!("Проверить", "Check now", ja: "今すぐ確認", pt: "Verificar agora", zh: "立即检查", cs: "Zkontrolovat", es: "Comprobar", de: "Jetzt prüfen", fr: "Vérifier", tr: "Şimdi denetle", tw: "立即檢查", ko: "지금 확인", uk: "Перевірити");
+                         let r = RECT { left: (r.right - p(32) - text_width(mem, a.fonts[0], s)).max(r.left), ..r };
+-                        glass::field(g, r, t, rd(16), lit);
+-                        ink.body(13.5, s, r, if wu.busy.is_some() { t.dim } else { t.fg }, DT_CENTER);
++                        if t.smooth && wu.busy.is_none() {
++                            glass::fill_rounded_on(g, r, mix(t.accent, t.fg, 0.09 * lit), 1.0, rd(32));
++                            ink.bold(13.0, s, r, glass::on_accent(t), DT_CENTER);
++                        } else {
++                            glass::field(g, r, t, rd(16), lit);
++                            ink.body(13.5, s, r, if wu.busy.is_some() { t.dim } else { t.fg }, DT_CENTER);
++                        }
+                     }
+                     Part::Tile(k) => {
+                         let page = TILES[k];
+-                        glass::field(g, r, t, rd(18), lit);
++                        glass::field(g, r, t, rd(if t.smooth { 24 } else { 18 }), lit);
+                         let (sub, ok) = match page {
+                             SECURITY_PAGE => (snap.secure.map(|ok| if ok { t!("Система защищена", "System protected", ja: "システムは保護されています", pt: "Sistema protegido", zh: "系统受保护", cs: "Systém je chráněn", es: "Sistema protegido", de: "System geschützt", fr: "Système protégé", tr: "Sistem korunuyor", tw: "系統受保護", ko: "시스템이 보호됨", uk: "Систему захищено") } else { t!("Требует внимания", "Needs attention", ja: "確認が必要です", pt: "Requer atenção", zh: "需要注意", cs: "Vyžaduje pozornost", es: "Requiere atención", de: "Aktion erforderlich", fr: "Attention requise", tr: "Dikkat gerekiyor", tw: "需要注意", ko: "주의 필요", uk: "Потребує уваги") }.to_string()), snap.secure),
+                             SHORTCUTS_PAGE if snap.shortcuts > 0 => (Some(tf!("Активно: {}", "{} active", ja: "有効: {}", pt: "{} ativos", zh: "已启用 {} 个", cs: "Aktivních: {}", es: "{} activos", de: "{} aktiv", fr: "{} actifs", tr: "{} etkin", tw: "已啟用 {} 個", ko: "{}개 사용 중", uk: "Активних: {}", snap.shortcuts)), None),
+diff --git a/plugins/rust-settings/src/overview/state.rs b/plugins/rust-settings/src/overview/state.rs
+--- a/plugins/rust-settings/src/overview/state.rs
++++ b/plugins/rust-settings/src/overview/state.rs
+@@ -60,7 +60,7 @@
+         Snap {
+             net,
+             disk,
+-            power: [power::percent().map(|p| format!("{p}%")), Some(power::plan_text())].into_iter().flatten().collect::<Vec<_>>().join(" • "),
++            power: [power::percent().map(|p| format!("{p}%")), Some(power::plan_text())].into_iter().flatten().collect::<Vec<_>>().join("   "),
+             volume: audio::volume(audio::Src::Out),
+             out: audio::default_name(false),
+             secure: security::all_good(),
 diff --git a/plugins/rust-settings/src/sharing.rs b/plugins/rust-settings/src/sharing.rs
 new file mode 100644
 --- /dev/null
@@ -601,6 +1555,68 @@ new file mode 100644
 +        for state in [Switching,Unavailable]{assert_eq!(state.next(),None);assert_eq!(state.checked(),None);}
 +    }
 +}
+diff --git a/plugins/rust-settings/src/sidebar.rs b/plugins/rust-settings/src/sidebar.rs
+--- a/plugins/rust-settings/src/sidebar.rs
++++ b/plugins/rust-settings/src/sidebar.rs
+@@ -193,12 +193,16 @@
+         glass::with_canvas(mem, |g| {
+             glass::card(g, lg, t, rd(24));
+             if a.home {
+-                glass::chosen(g, lg, t, rd(24));
++                glass::chosen(g, lg, t, rd(if t.smooth { 28 } else { 24 }));
+             } else {
+                 glass::fill_rounded_on(g, lg, t.fg, 0.05 * hot(Nav::Logo), rd(24));
+             }
+             let mark = RECT { left: lg.left + p(10), top: lg.top + p(12), right: lg.left + p(42), bottom: lg.top + p(44) };
+-            glass::fill_rounded_on(g, mark, if t.light { t.accent } else { mix(t.accent, rgb(255, 255, 255), 0.25) }, if t.square { 1.0 } else { 0.75 }, rd(16));
++            if t.smooth {
++                glass::fill_rounded_on(g, mark, t.accent, 1.0, rd(32));
++            } else {
++                glass::fill_rounded_on(g, mark, if t.light { t.accent } else { mix(t.accent, rgb(255, 255, 255), 0.25) }, if t.square { 1.0 } else { 0.75 }, rd(16));
++            }
+             glass::field(g, sp, t, rd(30), hot(Nav::Search));
+             if searching {
+                 let r = RECT { left: sp.left + 1, top: sp.top + 1, right: sp.right - 1, bottom: sp.bottom - 1 };
+@@ -207,7 +211,7 @@
+             glass::fill_rounded_on(g, RECT { left: p(16), top: foot, right: p(SIDE - 16), bottom: foot + 1 }, t.fg, 0.13, 0);
+             glass::field(g, us, t, rd(16), hot(Nav::User));
+         });
+-        ink.icon(17.0, "\u{E713}", RECT { left: lg.left + p(10), top: lg.top + p(12), right: lg.left + p(42), bottom: lg.top + p(44) }, rgb(255, 255, 255), DT_CENTER);
++        ink.icon(17.0, "\u{E713}", RECT { left: lg.left + p(10), top: lg.top + p(12), right: lg.left + p(42), bottom: lg.top + p(44) }, glass::on_accent(t), DT_CENTER);
+         let tx = lg.left + p(52);
+         ink.bold(14.0, t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定", ko: "설정", uk: "Параметри"), RECT { left: tx, top: lg.top + p(9), right: lg.right - p(8), bottom: lg.top + p(29) }, t.fg, DT_LEFT);
+         ink.body(12.0, t!("Обзор системы", "System overview", ja: "システムの概要", pt: "Visão geral do sistema", zh: "系统概览", cs: "Přehled systému", es: "Resumen del sistema", de: "Systemübersicht", fr: "Vue d’ensemble", tr: "Sisteme genel bakış", tw: "系統概觀", ko: "시스템 개요", uk: "Огляд системи"), RECT { left: tx, top: lg.top + p(28), right: lg.right - p(8), bottom: lg.top + p(47) }, t.dim, DT_LEFT);
+@@ -218,8 +222,8 @@
+         }
+         let user = user_name();
+         let face = RECT { left: us.left + p(6), top: us.top + p(5), right: us.left + p(28), bottom: us.top + p(27) };
+-        glass::with_canvas(mem, |g| glass::fill_rounded_on(g, face, if t.square { t.accent } else { rgb(132, 120, 226) }, 1.0, rd(22)));
+-        ink.bold(12.0, &user.chars().next().map_or(String::new(), |c| c.to_uppercase().to_string()), face, rgb(255, 255, 255), DT_CENTER);
++        glass::with_canvas(mem, |g| glass::fill_rounded_on(g, face, if t.square || t.smooth { t.accent } else { rgb(132, 120, 226) }, 1.0, rd(22)));
++        ink.bold(12.0, &user.chars().next().map_or(String::new(), |c| c.to_uppercase().to_string()), face, glass::on_accent(t), DT_CENTER);
+         ink.body(13.5, &user, RECT { left: face.right + p(9), right: us.right - p(10), ..us }, t.fg, DT_LEFT);
+ 
+         // the list, cut at its top and at the user's strip
+@@ -246,7 +250,7 @@
+             let r = row(i);
+             let (glyph, color) = ICONS[e.page];
+             let on = current(e);
+-            ink.icon(16.0, glyph, RECT { left: r.left + p(8), right: r.left + p(28), ..r }, tint(color), DT_CENTER);
++            ink.icon(16.0, glyph, RECT { left: r.left + p(8), right: r.left + p(28), ..r }, if t.smooth { if on { t.accent } else { t.dim } } else { tint(color) }, DT_CENTER);
+             let room = badges.iter().find(|b| b.0 == i).map_or(0, |b| b.2 + p(6));
+             ink.body(13.5, &line_text(e, &list, &a.pages), RECT { left: r.left + p(36), right: r.right - p(8) - room, ..r }, if on || t.square { t.fg } else { mix(t.dim, t.fg, 0.8) }, DT_LEFT);
+         }
+diff --git a/plugins/rust-settings/src/types.rs b/plugins/rust-settings/src/types.rs
+--- a/plugins/rust-settings/src/types.rs
++++ b/plugins/rust-settings/src/types.rs
+@@ -255,6 +255,7 @@
+     pub(crate) fg: u32,
+     pub(crate) dim: u32,
+     pub(crate) off: u32,
++    pub(crate) smooth: bool,
+     pub(crate) square: bool,
+     pub(crate) glass: bool, // translucent cards over the aurora, see glass.rs
+     pub(crate) light: bool,
 diff --git a/plugins/wintools/build.rs b/plugins/wintools/build.rs
 --- a/plugins/wintools/build.rs
 +++ b/plugins/wintools/build.rs
@@ -613,6 +1629,85 @@ diff --git a/plugins/wintools/build.rs b/plugins/wintools/build.rs
      // Optional graphics DLLs, absent on some WinPE and Server Core images: loaded on first use so the other tools still start.
      // mfplay.dll is not linked at all: player.rs looks up MFPCreateMediaPlayer when the player opens.
      for dll in ["d2d1", "dwrite"] {
+diff --git a/plugins/wintools/src/anim.rs b/plugins/wintools/src/anim.rs
+--- a/plugins/wintools/src/anim.rs
++++ b/plugins/wintools/src/anim.rs
+@@ -66,7 +66,10 @@
+     let t = ease(start.elapsed().as_secs_f32() * 1000.0 / OPEN_MS);
+     alpha(h, (t * 255.0) as u8);
+     unsafe {
+-        SetWindowPos(h, std::ptr::null_mut(), x, y + ((1.0 - t) * px(18) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
++        // Let the shell own position while it brings a new window into its tile.
++        if winrust_common::style::style()!=winrust_common::style::Style::Normal && IsZoomed(h)==0 && IsIconic(h)==0 {
++            SetWindowPos(h, std::ptr::null_mut(), x, y + ((1.0 - t) * px(18) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
++        }
+         if t >= 1.0 {
+             // video and caret draw faster on a plain window
+             SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) & !(WS_EX_LAYERED as isize));
+diff --git a/plugins/wintools/src/draw.rs b/plugins/wintools/src/draw.rs
+--- a/plugins/wintools/src/draw.rs
++++ b/plugins/wintools/src/draw.rs
+@@ -73,7 +73,7 @@
+ 
+ /// One icon-font glyph centred in `r`.
+ pub fn glyph(dc: HDC, g: &str, r: RECT, colour: u32, pt: i32) {
+-    text(dc, g, r, colour, &Font::new(ICONS, pt, 400), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
++    text(dc, g, r, colour, &Font::new(if winrust_common::style::style()==winrust_common::style::Style::Normal{winrust_common::style::icon_face()}else{ICONS}, pt, 400), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+ }
+ 
+ /// This tool's icon at `size` pixels.
+@@ -90,6 +90,7 @@
+ 
+ /// Black or white, whichever reads on `c`.
+ pub fn on(c: u32) -> u32 {
++    if winrust_common::style::style()==winrust_common::style::Style::Normal{return winrust_common::style::accent_ink(c);}
+     let (r, g, b) = (c & 255, (c >> 8) & 255, (c >> 16) & 255);
+     if r * 299 + g * 587 + b * 114 > 150_000 { 0 } else { 0xFF_FFFF }
+ }
+diff --git a/plugins/wintools/src/theme/paint.rs b/plugins/wintools/src/theme/paint.rs
+--- a/plugins/wintools/src/theme/paint.rs
++++ b/plugins/wintools/src/theme/paint.rs
+@@ -55,7 +55,8 @@
+     let pressed = c.uItemState & CDIS_SELECTED != 0;
+     let level = crate::anim::hover(h, c.uItemState & CDIS_HOT != 0);
+     let active = !unsafe { GetPropW(h, w("wr-active").as_ptr()) }.is_null();
+-    let radius = if style::style().square() { 0 } else { px(12) };
++    let smooth=style::style()==style::Style::Normal;
++    let radius = if style::style().square() { 0 } else if smooth{(c.rc.bottom-c.rc.top).min(px(32))}else{px(12)};
+     let mix = crate::anim::mix;
+     let caption = text(h);
+     unsafe { SelectObject(c.hdc, send(h, WM_GETFONT, 0, 0) as HFONT) };
+@@ -63,8 +64,12 @@
+         KIND_TAB => {
+             let s = strip();
+             fill(c.hdc, &c.rc, s);
+-            // the active tab runs on into the window below it
+-            if active {
++            if smooth {
++                let rect=RECT{left:c.rc.left+px(2),top:c.rc.top+px(2),right:c.rc.right-px(2),bottom:c.rc.bottom-px(2)};
++                if active || level>0.0 {
++                    draw::round(c.hdc,&rect,radius,if active{p.active}else{mix(s,p.hover,level)},None);
++                }
++            } else if active {
+                 draw::round(c.hdc, &RECT { bottom: c.rc.bottom + radius, ..c.rc }, radius, p.bg, None);
+             } else if level > 0.0 {
+                 draw::round(c.hdc, &RECT { bottom: c.rc.bottom - px(4), ..c.rc }, radius, mix(s, p.bg, level * 0.8), None);
+@@ -94,12 +99,12 @@
+         }
+         _ => {
+             let border = if c.uItemState & CDIS_FOCUS != 0 { p.accent } else { p.line };
+-            let back = if pressed { p.active } else { mix(p.bg, p.active, level) };
++            let back = if pressed || (smooth && active) { p.active } else { mix(if smooth{p.hover}else{p.bg}, p.active, level) };
+             let border = if level > 0.0 { mix(border, p.accent, level * 0.6) } else { border };
+             fill(c.hdc, &c.rc, p.bg);
+-            draw::round(c.hdc, &c.rc, radius, back, Some(border));
++            draw::round(c.hdc, &c.rc, radius, back, (!smooth||c.uItemState & CDIS_FOCUS!=0).then_some(border));
+             label(c.hdc, &caption, c.rc, p.text, DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+-            if active {
++            if active && !smooth {
+                 fill(c.hdc, &RECT { left: c.rc.left + px(8), right: c.rc.right - px(8), top: c.rc.bottom - px(3), bottom: c.rc.bottom - px(1) }, p.accent);
+             }
+         }
 diff --git a/src/cursor.rs b/src/cursor.rs
 new file mode 100644
 --- /dev/null
@@ -898,7 +1993,7 @@ new file mode 100644
 +    Ok(())
 +}
 +pub fn save_sources(hwnd:HWND){
-+    let p=env::current_exe().unwrap().with_file_name("WinRustSmooth-0.8.zip");
++    let p=env::current_exe().unwrap().with_file_name("WinRustSmooth-0.9.zip");
 +    let msg=if p.exists() && !matches_file(&p,bytes("Sources.zip")) {"Файл с таким именем уже существует.".into()}
 +        else {put(&p,bytes("Sources.zip")).map(|_|p.display().to_string()).unwrap_or_else(|e|e)};
 +    unsafe{MessageBoxW(hwnd,wide(&msg).as_ptr(),wide("WinRustSmooth").as_ptr(),MB_OK);}
@@ -1980,7 +3075,7 @@ diff --git a/src/ui/desk.rs b/src/ui/desk.rs
 +            let (sub, fg) = if let Some(i) = over.filter(|&i|i<PLUGINS.len()) {
 +                (match PLUGINS[i].name{
 +                    "cute-borders"=>t!("Ctrl + Alt + пробел переключает раскладки Dwindle и Master. Перетащите окно на соседнее, чтобы поменять их местами.","Ctrl + Alt + Space switches between Dwindle and Master. Drag a window onto another to swap their positions."),
-+                    "smooth"=>t!("Откройте быстрые настройки Smooth, чтобы проверить обновления трёх репозиториев.","Click the Git badge to check all three repositories for new commits."),
++                    "smooth"=>t!("Откройте быстрые настройки Smooth, чтобы проверить обновления трёх репозиториев.","Open Smooth quick settings to check all three repositories for updates."),
 +                    _=>PLUGINS[i].desc.get()
 +                }.to_string(),SOFT)
              } else if !msg.is_empty() {
@@ -2772,7 +3867,7 @@ new file mode 100644
 +pub const LINK:usize=37;
 +thread_local!{pub static PALETTE:Cell<bool>=const{Cell::new(false)};}
 +pub fn contrast(c:u32)->u32{
-+    if (c&255)*3+((c>>8)&255)*6+(c>>16)>1430{rgb(30,26,41)}else{rgb(255,255,255)}
++    winrust_common::style::accent_ink(c)
 +}
 +
 diff --git a/src/ui/paint.rs b/src/ui/paint.rs
@@ -3434,7 +4529,7 @@ new file mode 100644
 +}
 +pub fn sync(show:bool){
 +    let repos=[
-+        ("WinRust","https://github.com/HuhDept/WinRust.git","b90e3b0c9782e7367a46b34dc7d7157c8c3db2dc"),
++        ("WinRust","https://github.com/HuhDept/WinRust.git","378c9f0878f1dfc08c6d52c1b1cfafbf8fe9e2c3"),
 +        ("Smooth","https://github.com/fursonek/smooth.git","54532c464760170e32c128003fa35e560bff170e"),
 +        ("WinRustSmooth","https://github.com/silenceremember/WinRustSmooth.git",option_env!("WRS_REV").unwrap_or(""))
 +    ];
