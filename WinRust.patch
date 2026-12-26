@@ -52,7 +52,7 @@ diff --git a/Cargo.toml b/Cargo.toml
  ed25519-dalek = "3.0.0" # signed update manifests (src/update)
  sha2 = "0.10.8"
 -windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_Foundation", "Win32_Networking_NetworkListManager", "Win32_System_Com", "Win32_System_Ole", "Win32_System_TaskScheduler", "Win32_System_Variant", "Win32_System_WinRT"] } # src/task.rs + src/update + src/notify_ui: scheduled tasks, connectivity check, native Windows toast without PowerShell
-+windows = { version = "0.62", features = ["Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_DirectWrite", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Data_Xml_Dom", "UI_Notifications", "Win32_Foundation", "Win32_Networking_NetworkListManager", "Win32_System_Com", "Win32_System_Ole", "Win32_System_TaskScheduler", "Win32_System_Variant", "Win32_System_WinRT"] } # src/task.rs + src/update + src/notify_ui: scheduled tasks, connectivity check, native Windows toast without PowerShell
++windows = { version = "0.62", features = ["Win32_Graphics_DirectWrite", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Data_Xml_Dom", "UI_Notifications", "Win32_Foundation", "Win32_Networking_NetworkListManager", "Win32_System_Com", "Win32_System_Ole", "Win32_System_TaskScheduler", "Win32_System_Variant", "Win32_System_WinRT"] } # src/task.rs + src/update + src/notify_ui: scheduled tasks, connectivity check, native Windows toast without PowerShell
  windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_Security", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Environment", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Services", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
  
  [build-dependencies]
@@ -4352,294 +4352,74 @@ diff --git a/plugins/rust-settings/src/tweaks/visual.rs b/plugins/rust-settings/
 new file mode 100644
 --- /dev/null
 +++ b/plugins/rust-settings/src/tweaks/visual.rs
-@@ -0,0 +1,301 @@
-+//! Wisp Windows Preferences. Windows remains the only source of truth. A
-+//! profile describes the current switches; it is never saved or re-applied.
-+use super::{hint, Action, Op, Row, sys};
-+use std::ptr::null_mut;
-+use windows_sys::Win32::{
-+    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HWND},
-+    System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
-+    UI::{Shell::{SHELLSTATEA, SHGetSetSettings, SSF_ICONSONLY}, WindowsAndMessaging::*},
-+};
-+
-+const ADVANCED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
-+const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
-+const DWM: &str = r"Software\Microsoft\Windows\DWM";
-+
-+#[derive(Clone, Copy)]
-+enum Effect {
-+    Flag(u32, u32),  // the setter takes its Boolean in pvParam
-+    Param(u32, u32), // the setter takes its Boolean in uiParam
-+    Animation,
-+    Shell(&'static str, &'static str),
-+}
-+
-+const EFFECTS: [Effect; 17] = [
-+    Effect::Flag(SPI_GETCLIENTAREAANIMATION, SPI_SETCLIENTAREAANIMATION),
-+    Effect::Animation,
-+    Effect::Shell(ADVANCED, "TaskbarAnimations"),
-+    Effect::Flag(SPI_GETMENUANIMATION, SPI_SETMENUANIMATION),
-+    Effect::Flag(SPI_GETTOOLTIPANIMATION, SPI_SETTOOLTIPANIMATION),
-+    Effect::Flag(SPI_GETSELECTIONFADE, SPI_SETSELECTIONFADE),
-+    Effect::Flag(SPI_GETCOMBOBOXANIMATION, SPI_SETCOMBOBOXANIMATION),
-+    Effect::Flag(SPI_GETLISTBOXSMOOTHSCROLLING, SPI_SETLISTBOXSMOOTHSCROLLING),
-+    Effect::Param(SPI_GETFONTSMOOTHING, SPI_SETFONTSMOOTHING),
-+    Effect::Param(SPI_GETDRAGFULLWINDOWS, SPI_SETDRAGFULLWINDOWS),
-+    Effect::Flag(SPI_GETDROPSHADOW, SPI_SETDROPSHADOW),
-+    Effect::Flag(SPI_GETCURSORSHADOW, SPI_SETCURSORSHADOW),
-+    Effect::Shell(PERSONALIZE, "EnableTransparency"),
-+    Effect::Shell(ADVANCED, "IconsOnly"),
-+    Effect::Shell(ADVANCED, "ListviewAlphaSelect"),
-+    Effect::Shell(ADVANCED, "ListviewShadow"),
-+    Effect::Shell(DWM, "EnableAeroPeek"),
-+];
-+
-+type Values = [bool; EFFECTS.len()];
-+type Snapshot = [Option<bool>; EFFECTS.len()];
-+// Same ordering and choices as Wisp's StylePresets.Values. The optimized
-+// preset retains the three main animations, text, dragging and desktop features.
-+const OPTIMIZED: Values = [
-+    true, true, true, false, false, false, false, false,
-+    true, true, false, false, true,
-+    true, true, true, true,
-+];
-+const PROFILES: [Values; 3] = [[true; EFFECTS.len()], OPTIMIZED, [false; EFFECTS.len()]];
-+
-+fn names() -> [&'static str; 3] {
-+    [t!("Максимальное качество", "Full quality"), t!("Оптимизированный", "Optimized"),
-+     t!("Максимальное быстродействие", "Full performance")]
-+}
-+
-+fn detect(current: Snapshot) -> Option<usize> {
-+    PROFILES.iter().position(|p| p.map(Some) == current)
-+}
+@@ -0,0 +1,81 @@
++//! Windows Preferences shares its live settings with the Wisp installer.
++#[path = "../../../../src/preferences.rs"]
++mod preferences;
++use preferences::{COUNT, PROFILES, apply, detect, hints, labels, names, read, read_one};
++use super::{hint, Action, Op, Row};
++use windows_sys::Win32::Foundation::HWND;
 +
 +fn profile_name() -> String {
-+    detect(EFFECTS.map(read)).map_or_else(|| t!("Пользовательский", "Custom").into(), |i| names()[i].into())
++    detect(read()).map_or_else(|| t!("Пользовательский", "Custom").into(), |i| names()[i].into())
 +}
 +
 +pub(crate) fn choices() -> (Vec<String>, Option<usize>) {
-+    (names().into_iter().map(String::from).collect(), detect(EFFECTS.map(read)))
-+}
-+
-+fn shell_value(name: &str, status: u32, raw: u32) -> Option<bool> {
-+    match status {
-+        ERROR_SUCCESS => Some((raw != 0) ^ (name == "IconsOnly")),
-+        // All six options default to enabled. The stored default of IconsOnly is zero.
-+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Some(true),
-+        _ => None,
-+    }
-+}
-+
-+fn read(effect: Effect) -> Option<bool> {
-+    unsafe {
-+        match effect {
-+            Effect::Shell(key, name) => {
-+                let (mut raw, mut n) = (0u32, 4u32);
-+                let rc = RegGetValueW(HKEY_CURRENT_USER, sys::wide(key).as_ptr(), sys::wide(name).as_ptr(),
-+                    RRF_RT_REG_DWORD, null_mut(), (&mut raw as *mut u32).cast(), &mut n);
-+                shell_value(name, rc, raw)
-+            }
-+            Effect::Animation => {
-+                let mut info = ANIMATIONINFO { cbSize: size_of::<ANIMATIONINFO>() as u32, iMinAnimate: 0 };
-+                let ok = SystemParametersInfoW(SPI_GETANIMATION, info.cbSize, (&mut info as *mut ANIMATIONINFO).cast(), 0);
-+                (ok != 0).then_some(info.iMinAnimate != 0)
-+            }
-+            Effect::Flag(get, _) | Effect::Param(get, _) => {
-+                let mut on = 0i32;
-+                let ok = SystemParametersInfoW(get, 0, (&mut on as *mut i32).cast(), 0);
-+                (ok != 0).then_some(on != 0)
-+            }
-+        }
-+    }
-+}
-+
-+fn icons_only(flags: i32, thumbnails: bool) -> i32 {
-+    // SHELLSTATE.fIconsOnly is the fifth bit in its second group of flags.
-+    if thumbnails { flags & !16 } else { flags | 16 }
-+}
-+
-+fn write(effect: Effect, on: bool) -> bool {
-+    let flags = SPIF_UPDATEINIFILE | SPIF_SENDCHANGE;
-+    let ok = unsafe {
-+        match effect {
-+            Effect::Animation => {
-+                let mut info = ANIMATIONINFO { cbSize: size_of::<ANIMATIONINFO>() as u32, iMinAnimate: i32::from(on) };
-+                SystemParametersInfoW(SPI_SETANIMATION, info.cbSize, (&mut info as *mut ANIMATIONINFO).cast(), flags) != 0
-+            }
-+            Effect::Flag(_, set) => SystemParametersInfoW(set, 0, usize::from(on) as *mut _, flags) != 0,
-+            Effect::Param(_, set) => SystemParametersInfoW(set, u32::from(on), null_mut(), flags) != 0,
-+            Effect::Shell(key, name) => {
-+                let value = u32::from(on ^ (name == "IconsOnly"));
-+                if !sys::set_hkcu_dword(key, name, value) { return false; }
-+                if name == "IconsOnly" {
-+                    let mut shell = SHELLSTATEA::default();
-+                    SHGetSetSettings(&mut shell, SSF_ICONSONLY, 0);
-+                    shell._bitfield2 = icons_only(shell._bitfield2, on);
-+                    SHGetSetSettings(&mut shell, SSF_ICONSONLY, 1);
-+                }
-+                true
-+            }
-+        }
-+    };
-+    ok && read(effect) == Some(on)
-+}
-+
-+fn areas(name: &str) -> &'static [&'static str] {
-+    match name {
-+        "EnableTransparency" => &["Personalize", "ImmersiveColorSet"],
-+        "TaskbarAnimations" => &["TraySettings", "Advanced", "VisualEffects", "WindowMetrics"],
-+        "EnableAeroPeek" => &["DWM", "VisualEffects"],
-+        _ => &["Advanced", "ShellState"],
-+    }
-+}
-+
-+// Broadcast only after a user action. Deduplicate areas for a whole preset and
-+// keep a slow or suspended application from blocking the settings window.
-+fn notify(hwnd: HWND, changed: &[&'static str]) {
-+    if changed.is_empty() { return; }
-+    if changed.contains(&"ListviewShadow") {
-+        unsafe {
-+            let msg = RegisterWindowMessageW(sys::wide("WinRustDeskShadowChanged").as_ptr());
-+            if msg != 0 { PostMessageW(HWND_BROADCAST, msg, hwnd as usize, 0); }
-+        }
-+    }
-+    let mut batch = Vec::new();
-+    for name in changed {
-+        for &section in areas(name) {
-+            if !batch.contains(&section) { batch.push(section); }
-+        }
-+    }
-+    let _ = std::thread::Builder::new().name("visual-effects".into()).spawn(move || {
-+        for section in batch {
-+            let section = sys::wide(section);
-+            unsafe {
-+                SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, section.as_ptr() as isize,
-+                    SMTO_ABORTIFHUNG, 200, null_mut());
-+            }
-+        }
-+    });
-+}
-+
-+fn changed_indices(current: Snapshot, target: Values) -> impl Iterator<Item = usize> {
-+    // Never replace a value we could not read. Partial application is reported.
-+    (0..EFFECTS.len()).filter(move |&i| current[i].is_some_and(|v| v != target[i]))
++    (names().into_iter().map(String::from).collect(), detect(read()))
 +}
 +
 +pub(crate) fn select(hwnd: HWND, idx: usize) -> Result<(), &'static str> {
 +    let Some(&target) = PROFILES.get(idx) else {
 +        return Err(t!("Неизвестный профиль", "Unknown preset"));
 +    };
-+    let mut changed = Vec::new();
-+    let mut ok = true;
-+    for i in changed_indices(EFFECTS.map(read), target) {
-+        if !write(EFFECTS[i], target[i]) {
-+            ok = false;
-+        } else if let Effect::Shell(_, name) = EFFECTS[i] {
-+            changed.push(name);
-+        }
-+    }
-+    notify(hwnd, &changed);
-+    if ok && detect(EFFECTS.map(read)) == Some(idx) { Ok(()) } else {
-+        Err(t!("Windows применила не все параметры профиля", "Windows could not apply every setting in this preset"))
-+    }
++    apply(hwnd, target.map(Some))
 +}
 +
 +pub(super) fn activate(hwnd: HWND, id: u8) -> Result<(), &'static str> {
-+    // Zero is the picker. A row click never cycles or applies a whole profile.
-+    let Some(&effect) = id.checked_sub(1).and_then(|i| EFFECTS.get(usize::from(i))) else { return Ok(()) };
-+    let on = read(effect).ok_or(t!("Не удалось прочитать параметр Windows", "Could not read the Windows setting"))?;
-+    if !write(effect, !on) {
-+        return Err(t!("Windows не сохранила изменение", "Windows did not retain the change"));
-+    }
-+    if let Effect::Shell(_, name) = effect { notify(hwnd, &[name]); }
-+    Ok(())
++    // Zero opens the picker. Each other row changes only its own setting.
++    let Some(i) = id.checked_sub(1).map(usize::from).filter(|&i| i < COUNT) else { return Ok(()) };
++    let on = read_one(i).ok_or(t!("Не удалось прочитать параметр Windows", "Could not read the Windows setting"))?;
++    let mut changes = [None; COUNT];
++    changes[i] = Some(!on);
++    apply(hwnd, changes)
 +}
 +
-+fn toggle<const I: usize>(label: &str, detail: &str) -> Row {
-+    hint(Row::Switch(label.into(), || read(EFFECTS[I]), Op::Tweak(Action::Visual((I + 1) as u8))), detail)
++fn toggle<const I: usize>(text: &[&str; COUNT], details: &[&str; COUNT]) -> Row {
++    hint(Row::Switch(text[I].into(), || read_one(I), Op::Tweak(Action::Visual((I + 1) as u8))), details[I])
 +}
 +
 +pub(super) fn rows() -> Vec<Row> {
++    let (text, details) = (labels(), hints());
 +    vec![
 +        Row::Header(t!("Эффекты", "Effects").into()),
 +        hint(Row::Cycle(t!("Профиль", "Preset").into(), profile_name, Op::Tweak(Action::Visual(0))),
 +            t!("Настраивает 17 эффектов Windows", "Applies 17 Windows preferences")),
 +        Row::Header(t!("Анимации", "Animations").into()),
-+        toggle::<0>(t!("Анимации элементов управления", "Animate controls inside windows"),
-+            t!("Переходы в интерфейсе Windows и приложений", "Transitions in Windows and apps")),
-+        toggle::<1>(t!("Сворачивание и разворачивание окон", "Animate minimizing and maximizing"),
-+            t!("Включая восстановление окна", "Includes restoring a window")),
-+        toggle::<2>(t!("Анимации панели задач Windows", "Windows taskbar animations"),
-+            t!("Включая индикаторы активности", "Includes activity indicators")),
-+        toggle::<3>(t!("Анимация меню", "Animate menus"),
-+            t!("Сохраняет выбранный в Windows способ появления", "Keeps the current fade or slide style")),
-+        toggle::<4>(t!("Анимация подсказок", "Animate tooltips"),
-+            t!("Плавное появление при наведении", "Fade or slide into view on hover")),
-+        toggle::<5>(t!("Затухание пунктов меню", "Fade out selected menu items"),
-+            t!("После выбора команды", "After clicking a command")),
-+        toggle::<6>(t!("Раскрытие списков", "Slide open combo boxes"),
-+            t!("Плавное открытие выпадающих списков", "Animate the dropdown opening")),
-+        toggle::<7>(t!("Плавная прокрутка списков", "Smooth scrolling in list boxes"),
-+            t!("Для стандартных списков Windows", "For native Windows list controls")),
++        toggle::<0>(&text, &details),
++        toggle::<1>(&text, &details),
++        toggle::<2>(&text, &details),
++        toggle::<3>(&text, &details),
++        toggle::<4>(&text, &details),
++        toggle::<5>(&text, &details),
++        toggle::<6>(&text, &details),
++        toggle::<7>(&text, &details),
 +        Row::Header(t!("Оформление", "Appearance").into()),
-+        toggle::<8>(t!("Сглаживание шрифтов", "Smooth screen fonts"),
-+            t!("Сохраняет выбранный способ сглаживания", "Keeps the current font smoothing method")),
-+        toggle::<9>(t!("Содержимое окон при перетаскивании", "Show window contents while dragging"),
-+            t!("Перемещает всё окно вместе с рамкой", "Moves the window with its frame")),
-+        toggle::<10>(t!("Тени окон Windows", "Windows drop shadows"),
-+            t!("Для стандартных всплывающих окон", "For supported native popups")),
-+        toggle::<11>(t!("Тень указателя мыши", "Mouse pointer shadow"),
-+            t!("Зависит от выбранного курсора", "Depends on the active cursor")),
-+        toggle::<12>(t!("Эффекты прозрачности", "Transparency effects"),
-+            t!("Полупрозрачный фон областей Windows", "Translucent Windows surfaces")),
++        toggle::<8>(&text, &details),
++        toggle::<9>(&text, &details),
++        toggle::<10>(&text, &details),
++        toggle::<11>(&text, &details),
++        toggle::<12>(&text, &details),
 +        Row::Header(t!("Рабочий стол", "Desktop").into()),
-+        toggle::<13>(t!("Эскизы вместо значков", "Show thumbnails instead of icons"),
-+            t!("Предпросмотр файлов в Проводнике Windows", "File previews in Windows Explorer")),
-+        toggle::<14>(t!("Полупрозрачная область выделения", "Translucent selection rectangle"),
-+            t!("Заливка внутри рамки выделения", "Fill the selection outline")),
-+        toggle::<15>(t!("Тени подписей значков", "Icon label shadows"),
-+            t!("Повышает контраст текста на фоне обоев", "Improves contrast against the wallpaper")),
-+        toggle::<16>(t!("Предпросмотр Peek", "Enable Peek"),
-+            t!("При наведении на эскиз на панели задач Windows", "Hover over a Windows taskbar thumbnail")),
++        toggle::<13>(&text, &details),
++        toggle::<14>(&text, &details),
++        toggle::<15>(&text, &details),
++        toggle::<16>(&text, &details),
 +    ]
 +}
 +
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
-+
-+    #[test]
-+    fn profiles_match_wisp_and_custom_is_read_only() {
-+        for (i, profile) in PROFILES.into_iter().enumerate() {
-+            assert_eq!(detect(profile.map(Some)), Some(i));
-+            assert_eq!(changed_indices(profile.map(Some), profile).count(), 0);
-+        }
-+        let optimized: Vec<_> = OPTIMIZED.iter().enumerate().filter_map(|(i, &on)| on.then_some(i)).collect();
-+        assert_eq!(optimized, [0, 1, 2, 8, 9, 12, 13, 14, 15, 16]);
-+        let mut unknown = OPTIMIZED.map(Some);
-+        unknown[3] = None;
-+        assert_eq!(detect(unknown), None);
-+        assert!(!changed_indices(unknown, PROFILES[0]).any(|i| i == 3));
-+        unknown[3] = Some(true);
-+        assert_eq!(detect(unknown), None);
-+    }
-+
-+    #[test]
-+    fn registry_defaults_inversion_and_shell_mask() {
-+        assert_eq!(shell_value("IconsOnly", ERROR_FILE_NOT_FOUND, 0), Some(true));
-+        assert_eq!(shell_value("IconsOnly", ERROR_SUCCESS, 1), Some(false));
-+        assert_eq!(shell_value("ListviewShadow", ERROR_SUCCESS, 0), Some(false));
-+        assert_eq!(shell_value("EnableTransparency", 5, 1), None);
-+        for before in [0, -1, 0x7654_3210] {
-+            for thumbnails in [false, true] {
-+                let after = icons_only(before, thumbnails);
-+                assert_eq!(after & !16, before & !16);
-+                assert_eq!(after & 16 == 0, thumbnails);
-+            }
-+        }
-+    }
 +
 +    #[test]
 +    fn menu_and_switches_have_distinct_actions() {
@@ -4806,6 +4586,1451 @@ diff --git a/plugins/rust-settings/src/wndproc.rs b/plugins/rust-settings/src/wn
                  frame::shutdown();
                  KillTimer(hwnd, 4);
                  draw::clear_caches();
+diff --git a/plugins/rust-shortcuts/src/editor.rs b/plugins/rust-shortcuts/src/editor.rs
+new file mode 100644
+--- /dev/null
++++ b/plugins/rust-shortcuts/src/editor.rs
+@@ -0,0 +1,156 @@
++//! Drafts live in this process until accepted. All writes go through the shared registry.
++use crate::state::*;
++use winrust_common::shortcuts::{self as sc, Action, Shortcut, Table, Tool};
++
++pub const MODIFIERS: [(u32,&str);4] = [
++    (sc::MOD_WIN,"Win"),(sc::MOD_CONTROL,"Ctrl"),(sc::MOD_ALT,"Alt"),(sc::MOD_SHIFT,"Shift")
++];
++
++pub fn installed(t:Tool)->bool {
++    // Wisp uses a per-user bin folder. Stock WinRust tools may also be in Program Files.
++    let sibling=match t {
++        Tool::Search=>"rs-launcher.exe", Tool::Explorer=>"rust-explorer.exe",
++        Tool::TaskMgr=>"rtaskmgr-win32.exe",Tool::PhotoView=>"photoview.exe",
++        Tool::WizTree=>"wiztree.exe",Tool::Topbar=>"topbar.exe",
++    };
++    std::env::current_exe().is_ok_and(|p|p.with_file_name(sibling).is_file()) || t.is_installed()
++}
++
++pub fn name(t:Tool)->&'static str {
++    t.name().split(" (").next().unwrap_or(t.name())
++}
++
++pub fn included(a:&App,act:Action)->bool {
++    let key=a.table[act as usize];
++    match a.filter { 1=>key!=act.default(), 2=>key.is_none(), _=>true }
++}
++
++pub fn segment(i:usize)->[i32;4] {
++    let x=SIDE_W+27+i as i32*113;
++    [x,76,x+112,110]
++}
++
++pub struct Sheet {
++    pub bounds:[i32;4],
++}
++impl Sheet {
++    pub fn new(w:i32,h:i32)->Self{
++        Self{bounds:[w/2-250,h/2-165,w/2+250,h/2+165]}
++    }
++    pub fn controls(&self)->[(Hit,[i32;4]);8]{
++        let [x,y,_,_]=self.bounds;
++        let b=|l,t,w|[x+l,y+t,x+l+w,y+t+38];
++        [
++            (Hit::Modifier(sc::MOD_WIN), b(24,158,107)),
++            (Hit::Modifier(sc::MOD_CONTROL), b(139,158,107)),
++            (Hit::Modifier(sc::MOD_ALT), b(254,158,107)),
++            (Hit::Modifier(sc::MOD_SHIFT), b(369,158,107)),
++            (Hit::RecDefault,b(24,268,96)),
++            (Hit::RecDisable,b(128,268,106)),
++            (Hit::RecCancel,b(254,268,99)),
++            (Hit::RecSave,b(361,268,115)),
++        ]
++    }
++}
++
++pub fn toggle(a:&mut App,bit:u32){
++    a.toggles^=bit;
++    if let Some(k)=a.pending.as_mut().filter(|k|!k.is_none()){k.mods^=bit;}
++    a.status=None;
++}
++
++pub fn conflict(a:&App,act:Action,key:Shortcut,table:&Table)->Option<Action>{
++    let mut active=*table;
++    if a.installed[tool_idx(act.tool())] {
++        for other in sc::ALL{
++            if !a.installed[tool_idx(other.tool())] { active[other as usize]=sc::NONE; }
++        }
++    }
++    check_assignment(act,key,&active,false).err()
++}
++
++pub fn issue(a:&App,act:Action,key:Shortcut,table:&Table)->Option<String>{
++    if act.global() && !key.valid_global() {
++        return Some(t!("Добавьте Win, Ctrl, Alt или Shift","Add Win, Ctrl, Alt or Shift").into());
++    }
++    if let Some(other)=conflict(a,act,key,table){
++        return Some(format!("{}  {}    {}",t!("Уже занято","Already used by"),name(other.tool()),other.label()));
++    }
++    None
++}
++
++pub fn assign(a:&mut App,act:Action,key:Shortcut)->Result<(),String>{
++    if !a.preview { sc::reload(); a.table=sc::snapshot(); }
++    if let Some(error)=issue(a,act,key,&a.table){return Err(error);}
++    if a.table[act as usize]==key{return Ok(());}
++    if a.preview {
++        a.table[act as usize]=key;
++    }else{
++        sc::set(act,key)?;
++        a.table=sc::snapshot();
++    }
++    Ok(())
++}
++
++pub fn reset(a:&mut App)->Result<(),String>{
++    if !a.preview { sc::reload(); a.table=sc::snapshot(); }
++    let scope=|act:Action|a.nav.is_none_or(|t|t==act.tool());
++    let mut next=a.table;
++    for act in sc::ALL{
++        if scope(act){next[act as usize]=act.default();}
++    }
++    for act in sc::ALL{
++        if scope(act) && next[act as usize]!=a.table[act as usize] {
++            if let Some(e)=issue(a,act,next[act as usize],&next){return Err(e);}
++        }
++    }
++    if !a.preview {
++        match a.nav{Some(t)=>sc::reset_tool(t)?,None=>sc::reset_all()?}
++        next=sc::snapshot();
++    }
++    a.table=next;
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    fn preview()->App {
++        App{preview:true,installed:[true;sc::TOOLS.len()],..App::default()}
++    }
++    #[test]
++    fn changing_a_draft_does_not_modify_the_binding(){
++        let mut a=preview();
++        let old=a.table;
++        a.pending=Some(Shortcut::new(0,0x4b));
++        toggle(&mut a,sc::MOD_WIN);
++        assert_eq!(a.pending,Shortcut::parse("Win+K",true));
++        assert_eq!(a.table,old);
++    }
++    #[test]
++    fn preview_rejects_conflicts_and_bare_global_keys(){
++        let mut a=preview();
++        let old=a.table;
++        assert!(assign(&mut a,Action::SearchOpen,Action::ExplorerNewTab.default()).is_err());
++        assert!(assign(&mut a,Action::SearchOpen,Shortcut::new(0,0x54)).is_err());
++        assert_eq!(a.table,old);
++    }
++    #[test]
++    fn preview_scope_reset_and_filter(){
++        let mut a=preview();
++        a.filter=2;
++        let x=Action::ExplorerNewTab;
++        let y=Action::SearchOpen;
++        assert!(!included(&a,x));
++        assign(&mut a,x,sc::NONE).unwrap();
++        assign(&mut a,y,sc::NONE).unwrap();
++        assert!(included(&a,x));
++        a.nav=Some(Tool::Explorer);
++        reset(&mut a).unwrap();
++        assert!(!included(&a,x));
++        assert!(included(&a,y));
++        a.nav=None;
++        reset(&mut a).unwrap();
++        assert_eq!(a.table,sc::defaults());
++    }
++}
+diff --git a/plugins/rust-shortcuts/src/main.rs b/plugins/rust-shortcuts/src/main.rs
+--- a/plugins/rust-shortcuts/src/main.rs
++++ b/plugins/rust-shortcuts/src/main.rs
+@@ -1,6 +1,6 @@
+ #![windows_subsystem = "windows"]
+ #![allow(unsafe_op_in_unsafe_fn)]
+-//! WinRust Shortcuts: one window to view and change the shortcuts of every installed WinRust tool.
++//! Wisp Shortcuts: one window to view and change the shortcuts of every installed WinRust tool.
+ //! Follows the shared WinRust style and language live; changes are written to %APPDATA%\WinRust\shortcuts.txt and
+ //! broadcast (`WinRustShortcutsChanged`) so every running tool picks them up without a restart.
+ #[macro_use]
+@@ -8,6 +8,7 @@
+ 
+ mod paint;
+ mod rows;
++mod editor;
+ mod state;
+ mod wndproc;
+ 
+@@ -29,7 +30,7 @@
+         WindowsAndMessaging::*,
+     },
+ };
+-use winrust_common::shortcuts::{self as sc, Tool, TOOLS};
++use winrust_common::shortcuts::{self as sc, TOOLS};
+ 
+ const CLASS: &str = "WinRustShortcuts";
+ 
+@@ -58,13 +59,17 @@
+ 
+ fn main() {
+     let arg = winrust_common::launch::args().nth(1).unwrap_or_default();
+-    if focus_existing(&arg) {
++    let preview=arg.eq_ignore_ascii_case("--preview");
++    if !preview && focus_existing(&arg) {
+         return;
+     }
+     let (init_tool, force_all) = parse_cli_arg(&arg);
+-    sc::reload();
+-    let table = sc::snapshot();
+-    let installed = TOOLS.map(Tool::is_installed);
++    let (table,installed)=if preview {
++        (sc::defaults(),[true;TOOLS.len()])
++    }else{
++        sc::reload();
++        (sc::snapshot(),TOOLS.map(editor::installed))
++    };
+     let show_all = force_all || !any_installed(&installed) || init_tool.is_some_and(|tl| !installed[tool_idx(tl)]);
+ 
+     unsafe {
+@@ -76,6 +81,7 @@
+         }
+         let dpi = GetDpiForSystem() as i32;
+         APP.with_borrow_mut(|a| {
++            a.preview=preview;
+             a.dpi = dpi;
+             a.table = table;
+             a.installed = installed;
+@@ -83,7 +89,7 @@
+             a.show_all = show_all;
+         });
+         refresh_fonts();
+-        let (inst, cls) = (GetModuleHandleW(null()), wide(CLASS));
++        let (inst, cls) = (GetModuleHandleW(null()), wide(if preview{"WispShortcutsPreview"}else{CLASS}));
+         let wc = WNDCLASSW {
+             lpfnWndProc: Some(wndproc::proc),
+             hInstance: inst,
+@@ -93,7 +99,7 @@
+             ..zeroed()
+         };
+         RegisterClassW(&wc);
+-        let title = wide(t!("Горячие клавиши WinRust", "WinRust Shortcuts", ar: "اختصارات WinRust", ja: "WinRust ショートカット", pt: "Atalhos da WinRust", zh: "WinRust 快捷键设置", es: "Atajos de WinRust", tw: "WinRust 快速鍵", uk: "Гарячі клавіші WinRust", fr: "Raccourcis WinRust", de: "WinRust-Tastenkürzel", tr: "WinRust Kısayolları"));
++        let title = wide(t!("Wisp    Горячие клавиши","Wisp Shortcuts", ja: "Wisp ショートカット", pt: "Atalhos Wisp", zh: "Wisp 快捷键", es: "Atajos Wisp", fr: "Raccourcis Wisp", de: "Wisp Tastenkürzel", uk: "Сполучення клавіш Wisp"));
+         let hwnd = CreateWindowExW(
+             0,
+             cls.as_ptr(),
+@@ -102,7 +108,7 @@
+             CW_USEDEFAULT,
+             CW_USEDEFAULT,
+             960 * dpi / 96,
+-            640 * dpi / 96,
++            668 * dpi / 96,
+             null_mut(),
+             null_mut(),
+             inst,
+@@ -113,11 +119,13 @@
+             if win_dpi > 0 && win_dpi != dpi {
+                 APP.with_borrow_mut(|a| a.dpi = win_dpi);
+                 refresh_fonts();
+-                SetWindowPos(hwnd, null_mut(), 0, 0, 960 * win_dpi / 96, 640 * win_dpi / 96, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
++                SetWindowPos(hwnd, null_mut(), 0, 0, 960 * win_dpi / 96, 668 * win_dpi / 96, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+             }
+-            sc::allow_broadcast(hwnd as _);
+-            ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, null_mut());
+-            ChangeWindowMessageFilterEx(hwnd, winrust_common::style::msg(), MSGFLT_ALLOW, null_mut());
++            if !preview {
++                sc::allow_broadcast(hwnd as _);
++                ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, null_mut());
++                ChangeWindowMessageFilterEx(hwnd, winrust_common::style::msg(), MSGFLT_ALLOW, null_mut());
++            }
+             frame(hwnd);
+         }
+         let mut m: MSG = zeroed();
+diff --git a/plugins/rust-shortcuts/src/paint/mod.rs b/plugins/rust-shortcuts/src/paint/mod.rs
+--- a/plugins/rust-shortcuts/src/paint/mod.rs
++++ b/plugins/rust-shortcuts/src/paint/mod.rs
+@@ -26,19 +26,19 @@
+ pub(crate) fn theme() -> Theme {
+     let p = winrust_common::style::pal();
+     let up = |t: f32| mix(p.bg, p.text, t);
+-    let card = winrust_common::style::card();
++    let card = mix(up(0.075),p.accent,0.054);
+     Theme {
+         bg: p.bg,
+-        side: up(0.03),
++        side: mix(up(0.035),p.accent,0.036),
+         card,
+         sep: up(0.10),
+-        hover: mix(card, p.text, 0.05),
+-        sel: up(0.10),
++        hover: mix(card,p.text,0.052),
++        sel: mix(card,p.accent,0.185),
+         accent: p.accent,
+         fg: p.text,
+         dim: p.dim,
+         warn: winrust_common::style::WARN,
+-        bad: winrust_common::style::BAD,
++        bad: if winrust_common::style::style().light(){0x3432ae}else{0xb1a3ff},
+         square: winrust_common::style::style().square(),
+     }
+ }
+@@ -101,7 +101,7 @@
+     set(20, !winrust_common::style::style().light() as u32);
+     let bars = if winrust_common::style::style().light() { "Explorer" } else { "DarkMode_Explorer" }; // the scroll bar is Windows' own
+     windows_sys::Win32::UI::Controls::SetWindowTheme(hwnd, wide(bars).as_ptr(), std::ptr::null());
+-    set(35, t.side);
++    set(35, t.bg);
+     set(36, t.fg);
+     set(34, t.sep);
+     set(33, if t.square { 1 } else { 2 });
+@@ -109,14 +109,15 @@
+ 
+ pub(crate) fn refresh_fonts() {
+     let (face, icons) = (winrust_common::style::ui_face(), winrust_common::style::icon_face());
++    let face=if face=="Segoe UI"{"Segoe UI Variable Text"}else{face};
+     APP.with_borrow_mut(|a| {
+         if a.fonts[0] != 0 && a.fonts_dpi == a.dpi && a.face == face {
+             return;
+         }
+         let mk = |h: f32, w: i32, face: &str| unsafe {
+-            CreateFontW(-((h * a.dpi as f32 / 96.0).round() as i32), 0, 0, 0, w, 0, 0, 0, 1, 0, 0, 5, 0, wide(face).as_ptr()) as isize
++            CreateFontW(-((h * a.dpi as f32 / 96.0).round() as i32), 0, 0, 0, w, 0, 0, 0, 1, 0, 0, 4, 0, wide(face).as_ptr()) as isize
+         };
+-        let new = [mk(14.0, 400, face), mk(22.0, 600, face), mk(15.0, 400, icons), mk(11.5, 400, face), mk(12.0, 600, face), mk(12.5, 600, face)];
++        let new = [mk(14.0, 450, face), mk(23.0, 600, "Segoe UI Variable Display"), mk(16.0, 400, icons), mk(12.0, 400, face), mk(13.0, 600, face), mk(13.0, 600, face)];
+         for f in a.fonts.into_iter().filter(|&f| f != 0) {
+             unsafe { DeleteObject(f as _) };
+         }
+@@ -138,8 +139,9 @@
+ 
+ 
+ mod sections;
++mod sheet;
+ 
+-pub(crate) unsafe fn paint(hwnd: HWND) {
++pub(crate) unsafe fn paint(hwnd: HWND, output:HDC) {
+     refresh_fonts();
+     let mut rc: RECT = zeroed();
+     GetClientRect(hwnd, &mut rc);
+@@ -151,33 +153,29 @@
+             nMax: limit + page - 1, nPage: page as u32, nPos: a.scroll, ..Default::default() })
+     });
+     // Changing scrollbar visibility changes the client width and can re-enter the window proc.
+-    SetScrollInfo(hwnd, SB_VERT, &info, 1);
++    if output.is_null(){SetScrollInfo(hwnd, SB_VERT, &info, 1);}
+     let mut ps: PAINTSTRUCT = zeroed();
+-    let hdc = BeginPaint(hwnd, &mut ps);
++    let hdc = if output.is_null(){BeginPaint(hwnd, &mut ps)}else{output};
+     GetClientRect(hwnd, &mut rc);
+     let (cw, ch) = (rc.right, rc.bottom);
+     let mem = CreateCompatibleDC(hdc);
+     let bmp = CreateCompatibleBitmap(hdc, cw, ch);
+     let ob = SelectObject(mem, bmp);
+     let t = theme();
+-    let on_accent = contrast_on(t.accent);
+-    let bgb = CreateSolidBrush(t.bg);
+-    FillRect(mem, &rc, bgb);
+-    DeleteObject(bgb);
+-
++    shape(mem,rc,t.bg,0);
+     APP.with_borrow(|a| {
+-        let cw_log = (cw as f64 * 96.0 / a.dpi as f64).round() as i32;
+-        let ch_log = (ch as f64 * 96.0 / a.dpi as f64).round() as i32;
+-
+-        sections::draw_sidebar(mem, a, &t, on_accent, ch, ch_log);
+-        sections::draw_header(mem, a, &t, &items, cw_log);
+-        sections::draw_list(mem, a, &t, on_accent, &items, cw, ch, cw_log);
+-        sections::draw_footer(mem, a, &t, cw, ch);
++        let u=sections::Canvas{dc:mem,a,t:&t,w:(cw*96+a.dpi/2)/a.dpi,h:(ch*96+a.dpi/2)/a.dpi};
++        u.background();
++        u.sidebar();
++        u.header(&items);
++        u.list(&items);
++        u.footer();
++        if let Some(act)=a.recording{u.editor(act);}
+     });
+ 
+     BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
+     SelectObject(mem, ob);
+     DeleteObject(bmp);
+     DeleteDC(mem);
+-    EndPaint(hwnd, &ps);
++    if output.is_null(){EndPaint(hwnd, &ps);}
+ }
+diff --git a/plugins/rust-shortcuts/src/paint/sections.rs b/plugins/rust-shortcuts/src/paint/sections.rs
+--- a/plugins/rust-shortcuts/src/paint/sections.rs
++++ b/plugins/rust-shortcuts/src/paint/sections.rs
+@@ -1,280 +1,202 @@
++//! The editor uses the same rounded tiles and accent treatment as the Wisp picker.
+ use super::{Theme, shape, text, text_w};
+-use crate::state::*;
+-use windows_sys::Win32::{
+-    Foundation::RECT,
+-    Graphics::Gdi::*,
+-};
+-use winrust_common::shortcuts as sc;
++use crate::{editor, state::*};
++use windows_sys::Win32::{Foundation::RECT, Graphics::{Gdi::*,GdiPlus::*}};
+ use winrust_common::style::mix;
+ 
+-fn scale_p(dpi: i32, v: i32) -> i32 {
+-    (v as f64 * dpi as f64 / 96.0).round() as i32
++pub(super) struct Canvas<'a>{
++    pub dc:HDC,pub a:&'a App,pub t:&'a Theme,pub w:i32,pub h:i32,
+ }
++pub(super) type Box4=[i32;4];
+ 
+-fn scale_pr(dpi: i32, r: [i32; 4]) -> RECT {
+-    RECT { left: scale_p(dpi, r[0]), top: scale_p(dpi, r[1]), right: scale_p(dpi, r[2]), bottom: scale_p(dpi, r[3]) }
+-}
+-
+-fn scale_rd(dpi: i32, square: bool, v: i32) -> i32 {
+-    if square { 0 } else { scale_p(dpi, v) }
+-}
+-
+-pub(super) unsafe fn draw_sidebar(mem: HDC, a: &App, t: &Theme, on_accent: u32, ch: i32, ch_log: i32) {
+-    let p = |v: i32| scale_p(a.dpi, v);
+-    let pr = |r: [i32; 4]| scale_pr(a.dpi, r);
+-    let rd = |v: i32| scale_rd(a.dpi, t.square, v);
+-    let (f_body, f_ico, f_sm, f_bold) = (a.fonts[0], a.fonts[2], a.fonts[3], a.fonts[4]);
+-        // sidebar
+-        shape(mem, RECT { left: 0, top: 0, right: p(SIDE_W), bottom: ch }, t.side, 0);
+-        shape(mem, RECT { left: p(SIDE_W) - 1, top: 0, right: p(SIDE_W), bottom: ch }, t.sep, 0);
+-
+-        // search box
+-        let sr = pr(search_rect());
+-        let anim = smoothstep(a.search_anim);
+-        let search_hot = a.hover == Some(Hit::Search);
+-        let base_border = if search_hot { mix(t.sep, t.fg, 0.18) } else { t.sep };
+-        let base_fill = if search_hot { t.hover } else { t.card };
+-        let base_ico = if search_hot { mix(t.dim, t.fg, 0.35) } else { t.dim };
+-        let border = mix(base_border, t.accent, anim);
+-        let fill = mix(base_fill, mix(t.card, t.accent, 0.08), anim);
+-        let ico_col = mix(base_ico, t.accent, anim);
+-        shape(mem, sr, border, rd(12));
+-        shape(mem, RECT { left: sr.left + 1, top: sr.top + 1, right: sr.right - 1, bottom: sr.bottom - 1 }, fill, rd(10));
+-        if anim > 0.01 {
+-            let inset = if t.square { p(2) } else { p(6) };
+-            let half_w = (((sr.right - sr.left) - inset * 2).max(0) as f32 * anim * 0.5).round() as i32;
+-            let cx = (sr.left + sr.right) / 2;
+-            let bar_h = p(2).max(2);
+-            shape(mem, RECT { left: cx - half_w, top: sr.bottom - bar_h, right: cx + half_w, bottom: sr.bottom }, t.accent, if t.square { 0 } else { bar_h });
+-        }
+-        text(mem, f_ico, "\u{E721}", RECT { left: sr.left + p(10), top: sr.top, right: sr.left + p(28), bottom: sr.bottom }, ico_col, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+-        let q_empty = a.query.is_empty();
+-        let q_str = if q_empty { t!("Поиск клавиш…", "Search shortcuts…", ar: "البحث في الاختصارات…", ja: "ショートカットを検索…", pt: "Pesquisar atalhos…", zh: "搜索快捷键…", es: "Buscar atajos…", tw: "搜尋快速鍵…", uk: "Пошук клавіш…", fr: "Rechercher un raccourci…", de: "Tastenkürzel suchen…", tr: "Kısayol ara…") } else { a.query.as_str() };
+-        let (tx_l, tx_r) = (sr.left + p(32), sr.right - p(10));
+-        text(mem, f_sm, q_str, RECT { left: tx_l, top: sr.top, right: tx_r, bottom: sr.bottom }, if q_empty { t.dim } else { t.fg }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+-        if a.search_focused && a.search_caret_on {
+-            let tw = if q_empty { 0 } else { text_w(mem, f_sm, &a.query) };
+-            let pad = if q_empty { 0 } else { p(1) };
+-            let cx = (tx_l + tw + pad).min(tx_r);
+-            let cw = p(1).max(1);
+-            shape(mem, RECT { left: cx, top: sr.top + p(7), right: cx + cw, bottom: sr.bottom - p(7) }, t.accent, 0);
+-        }
+-
+-        // nav items
+-        let tools = sidebar_tools(&a.installed, a.show_all);
+-        for idx in 0..=tools.len() {
+-            let r = pr(nav_rect(idx));
+-            let active = match idx {
+-                0 => a.nav.is_none(),
+-                i => a.nav == Some(tools[i - 1]),
+-            };
+-            let hot = a.hover == Some(Hit::Nav(idx));
+-            if active || hot {
+-                shape(mem, r, if active { t.sel } else { t.hover }, rd(12));
++impl Canvas<'_> {
++    pub fn p(&self,v:i32)->i32{(v as f32*self.a.dpi as f32/96.).round() as i32}
++    fn rect(&self,r:Box4)->RECT{
++        let [left,top,right,bottom]=r.map(|v|self.p(v));
++        RECT{left,top,right,bottom}
++    }
++    pub unsafe fn fill(&self,r:Box4,radius:i32,color:u32){
++        shape(self.dc,self.rect(r),color,if self.t.square{0}else{self.p(2*radius)});
++    }
++    pub unsafe fn label(&self,font:usize,s:&str,r:Box4,ink:u32,align:u32){
++        if r[2]>r[0] {
++            text(self.dc,self.a.fonts[font],s,self.rect(r),ink,align|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
++        }
++    }
++    pub unsafe fn width(&self,font:usize,s:&str)->i32{
++        let w=text_w(self.dc,self.a.fonts[font],s);
++        (w*96+self.a.dpi-1)/self.a.dpi
++    }
++    pub unsafe fn background(&self){
++        let mut g=std::ptr::null_mut();
++        if GdipCreateFromHDC(self.dc,&mut g)!=0{return;}
++        let argb=|color:u32|0xff000000|(color&255)<<16|(color&0xff00)|(color>>16&255);
++        let mut brush=std::ptr::null_mut();
++        let r=RectF{X:0.,Y:0.,Width:self.p(self.w)as f32,Height:self.p(self.h)as f32};
++        let a=argb(mix(self.t.bg,self.t.accent,0.108));
++        if GdipCreateLineBrushFromRect(&r,a,argb(self.t.bg),LinearGradientModeForwardDiagonal,WrapModeTileFlipXY,&mut brush)==0{
++            GdipFillRectangle(g,brush.cast(),0.,0.,r.Width,r.Height);
++            GdipDeleteBrush(brush.cast());
++        }
++        GdipDeleteGraphics(g);
++    }
++    pub unsafe fn pill(&self,id:Hit,b:Box4,label:&str,on:bool,enabled:bool){
++        let t=self.t;
++        let hot=self.a.hover==Some(id)&&enabled;
++        let (color,ink)=if on&&enabled{
++            let c=mix(t.accent,t.fg,if hot{0.09}else{0.});
++            (c,contrast_on(c))
++        }else if !enabled{(t.card,t.dim)}else{(if hot{t.hover}else{t.sep},t.fg)};
++        self.fill(b,20,color);
++        self.label(4,label,b,ink,DT_CENTER);
++    }
++    pub unsafe fn sidebar(&self){
++        let (a,t)=(self.a,self.t);
++        self.fill([12,12,SIDE_W,self.h-12],26,t.side);
++        let b=search_rect();
++        let blend=smoothstep(a.search_anim);
++        let base=if a.hover==Some(Hit::Search){t.hover}else{t.sep};
++        self.fill(b,20,mix(base,t.accent,blend*0.26));
++        self.label(2,"\u{E721}",[b[0]+8,b[1],b[0]+39,b[3]],t.fg,DT_CENTER);
++        let empty=a.query.is_empty();
++        let val=if empty&&!a.search_focused{t!("Найти сочетание","Find a shortcut",ja:"検索",de:"Tastenkürzel suchen",fr:"Rechercher",es:"Buscar",zh:"搜索快捷键",uk:"Пошук клавіш")}else{&a.query};
++        let tail=self.width(0,val)>b[2]-b[0]-56;
++        let area=[b[0]+40,b[1],b[2]-14,b[3]];
++        if tail{
++            let saved=SaveDC(self.dc);
++            let r=self.rect(area);
++            IntersectClipRect(self.dc,r.left,r.top,r.right,r.bottom);
++            self.label(0,val,[area[2]-self.width(0,val)-4,b[1],area[2]-2,b[3]],t.fg,DT_RIGHT);
++            RestoreDC(self.dc,saved);
++        }else{self.label(0,val,area,if empty{t.dim}else{t.fg},DT_LEFT);}
++        if a.search_focused&&a.search_caret_on{
++            let x=(area[0]+self.width(0,val)+1).min(area[2]-1);
++            self.fill([x,b[1]+11,x+1,b[3]-11],0,t.fg);
++        }
++        let groups=sidebar_tools(&a.installed,a.show_all);
++        for (i,tool) in std::iter::once(None).chain(groups.into_iter().map(Some)).enumerate(){
++            let b=nav_rect(i);
++            let on=a.nav==tool;
++            let hot=a.hover==Some(Hit::Nav(i));
++            let [l,y,r,d]=b;
++            let mid=(y+d)/2;
++            if on||hot{self.fill(b,17,if on{t.sel}else{t.hover});}
++            let circle=if on{t.accent}else{mix(t.side,t.fg,if hot{0.15}else{0.076})};
++            self.fill([l+7,mid-15,l+37,mid+15],15,circle);
++            self.label(2,tool.map_or("\u{E765}",|x|x.glyph()),[l+7,mid-15,l+37,mid+15],if on{contrast_on(circle)}else{t.fg},DT_CENTER);
++            let name=tool.map_or(t!("Все команды","All commands",ja:"すべて",fr:"Tout",de:"Alle Befehle",es:"Todo",zh:"全部",uk:"Усі команди"),editor::name);
++            let count=customized_count(&a.table,tool);
++            let edge=if count>0{r-32}else{r-7};
++            self.label(if on{4}else{0},name,[l+47,y,edge,d],t.fg,DT_LEFT);
++            if count>0{
++                self.fill([r-29,mid-11,r-7,mid+11],11,t.accent);
++                self.label(3,&count.to_string(),[r-29,y,r-7,d],contrast_on(t.accent),DT_CENTER);
+             }
+-            if active {
+-                shape(mem, RECT { left: r.left + p(2), top: r.top + p(7), right: r.left + p(5), bottom: r.bottom - p(7) }, t.accent, rd(4));
+-            }
+-            let (glyph, col, label, badge) = if idx == 0 {
+-                let n = customized_count(&a.table, None);
+-                ("\u{E765}", t.accent, t!("Все установленные", "All installed", ar: "الكل مثبّت", ja: "インストール済みすべて", pt: "Todos instalados", zh: "全部已安装", es: "Todos los instalados", tw: "全部已安裝", uk: "Усі встановлені", fr: "Tous les programmes", de: "Alle installierten", tr: "Tüm yüklü olanlar"), n)
+-            } else {
+-                let tl = tools[idx - 1];
+-                (tl.glyph(), tl.color(), tl.name(), customized_count(&a.table, Some(tl)))
+-            };
+-            let tile = RECT { left: r.left + p(10), top: r.top + p(6), right: r.left + p(32), bottom: r.top + p(28) };
+-            shape(mem, tile, col, rd(8));
+-            text(mem, f_ico, glyph, tile, contrast_on(col), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+-            let mut right_lim = r.right - p(8);
+-            if badge > 0 {
+-                let bs = badge.to_string();
+-                let bw = text_w(mem, f_sm, &bs) + p(12);
+-                let br = RECT { left: right_lim - bw, top: r.top + p(8), right: right_lim, bottom: r.bottom - p(8) };
+-                shape(mem, br, t.accent, rd(12));
+-                text(mem, f_bold, &bs, br, on_accent, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+-                right_lim = br.left - p(6);
+-            } else if idx > 0 && !a.installed[tool_idx(tools[idx - 1])] {
+-                let ns = t!("нет", "off", ar: "إيقاف", ja: "未導入", pt: "off", zh: "未装", es: "sin instalar", tw: "未安裝", uk: "вимкнено", fr: "absent", de: "fehlt", tr: "yok");
+-                let nw = text_w(mem, f_sm, ns);
+-                text(mem, f_sm, ns, RECT { left: right_lim - nw, top: r.top, right: right_lim, bottom: r.bottom }, t.dim, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+-                right_lim -= nw + p(6);
+-            }
+-            text(mem, f_body, label, RECT { left: tile.right + p(10), top: r.top, right: right_lim, bottom: r.bottom }, if active { t.fg } else { t.dim }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+-        }
+-
+-        // show uninstalled toggle at bottom of sidebar
+-        let sar = pr(show_all_rect(ch_log));
+-        if a.hover == Some(Hit::ShowAll) {
+-            shape(mem, sar, t.hover, rd(10));
+-        }
+-        let chk = RECT { left: sar.left + p(8), top: sar.top + p(7), right: sar.left + p(24), bottom: sar.top + p(23) };
+-        shape(mem, chk, if a.show_all { t.accent } else { t.sep }, rd(4));
+-        if !a.show_all {
+-            shape(mem, RECT { left: chk.left + 1, top: chk.top + 1, right: chk.right - 1, bottom: chk.bottom - 1 }, t.card, rd(3));
+-        } else {
+-            text(mem, f_ico, "\u{E73E}", chk, on_accent, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+-        }
+-        text(mem, f_sm, t!("Показать неустановленные", "Show uninstalled", ar: "إظهار غير المثبّتة", ja: "未インストールを表示", pt: "Mostrar não instalados", zh: "显示未安装工具", es: "Mostrar no instalados", tw: "顯示未安裝", uk: "Показати невстановлені", fr: "Afficher les non installés", de: "Nicht installierte anzeigen", tr: "Yüklü olmayanları göster"), RECT { left: chk.right + p(8), top: sar.top, right: sar.right - p(4), bottom: sar.bottom }, t.dim, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+-
+-}
+-
+-pub(super) unsafe fn draw_header(mem: HDC, a: &App, t: &Theme, items: &[Item], cw_log: i32) {
+-    let p = |v: i32| scale_p(a.dpi, v);
+-    let pr = |r: [i32; 4]| scale_pr(a.dpi, r);
+-    let rd = |v: i32| scale_rd(a.dpi, t.square, v);
+-    let (f_title, f_sm, f_bold) = (a.fonts[1], a.fonts[3], a.fonts[4]);
+-        // main header
+-        let head_l = p(SIDE_W + 24);
+-        let act_count = items.iter().filter(|i| matches!(i, Item::Action(_))).count();
+-        let htitle = match a.nav {
+-            None => t!("Горячие клавиши", "Keyboard shortcuts", ar: "اختصارات لوحة المفاتيح", ja: "キーボードショートカット", pt: "Atalhos de teclado", zh: "快捷键设置", es: "Atajos de teclado", tw: "鍵盤快速鍵", uk: "Сполучення клавіш", fr: "Raccourcis clavier", de: "Tastenkürzel", tr: "Klavye kısayolları"),
+-            Some(tl) => tl.name(),
+-        };
+-        let rr_btn = pr(reset_scope_rect(cw_log));
+-        text(mem, f_title, htitle, RECT { left: head_l, top: p(10), right: rr_btn.left - p(12), bottom: p(40) }, t.fg, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+-        let sub = tf!("{} действий · кликните строку, чтобы задать клавишу", "{} shortcuts · click a row to bind a key", ja: "{} 件のショートカット · 行をクリックして設定", pt: "{} atalhos · clique em uma linha para definir", zh: "{} 项快捷键 · 点击行即可录制按键", es: "{} atajos · haz clic en una fila para asignar una tecla", tw: "{} 個快速鍵 · 按一下項目即可錄製按鍵", uk: "{} дій · натисніть рядок, щоб призначити клавішу", ar: "{} اختصارًا · انقر صفًا لتعيين مفتاح", fr: "{} raccourcis · cliquez sur une ligne pour choisir une touche", de: "{} Tastenkürzel · zum Belegen auf eine Zeile klicken", tr: "{} kısayol · tuş atamak için bir satıra tıklayın", act_count);
+-        text(mem, f_sm, &sub, RECT { left: head_l, top: p(40), right: rr_btn.left - p(12), bottom: p(58) }, t.dim, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+-
+-        let rfill = if a.armed_reset { t.bad } else if a.hover == Some(Hit::ResetScope) { t.hover } else { t.card };
+-        shape(mem, rr_btn, if a.armed_reset { t.bad } else { t.sep }, rd(10));
+-        shape(mem, RECT { left: rr_btn.left + 1, top: rr_btn.top + 1, right: rr_btn.right - 1, bottom: rr_btn.bottom - 1 }, rfill, rd(9));
+-        let rlbl = if a.armed_reset { t!("Нажмите ещё раз", "Click again", ar: "انقر مرة أخرى", ja: "もう一度クリック", pt: "Clique novamente", zh: "再次点击确认", es: "Haz clic de nuevo", tw: "再按一下確認", uk: "Натисніть ще раз", fr: "Cliquez à nouveau", de: "Erneut klicken", tr: "Tekrar tıkla") } else { t!("Сбросить всё", "Reset defaults", ar: "إعادة تعيين الافتراضيات", ja: "既定に戻す", pt: "Restaurar padrão", zh: "恢复默认", es: "Restablecer", tw: "重設為預設值", uk: "Скинути все", fr: "Réinitialiser", de: "Zurücksetzen", tr: "Varsayılana dön") };
+-        text(mem, f_bold, rlbl, rr_btn, if a.armed_reset { 0x00FFFFFF } else { t.fg }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+-
+-}
+-
+-pub(super) unsafe fn draw_list(mem: HDC, a: &App, t: &Theme, on_accent: u32, items: &[Item], cw: i32, ch: i32, cw_log: i32) {
+-    let p = |v: i32| scale_p(a.dpi, v);
+-    let pr = |r: [i32; 4]| scale_pr(a.dpi, r);
+-    let rd = |v: i32| scale_rd(a.dpi, t.square, v);
+-    let (f_body, f_ico, f_sm, f_bold, f_cap) = (a.fonts[0], a.fonts[2], a.fonts[3], a.fonts[4], a.fonts[5]);
+-        // scrollable list
+-        let clip_r = RECT { left: p(SIDE_W + 12), top: p(HEAD_H), right: cw - p(12), bottom: ch - p(FOOT_H) };
+-        let saved = SaveDC(mem);
+-        IntersectClipRect(mem, clip_r.left, clip_r.top, clip_r.right, clip_r.bottom);
+-        let mut y_log = HEAD_H + 8 - a.scroll;
+-        let row_l = SIDE_W + 24;
+-        let row_r = cw_log - 24;
+-        if items.is_empty() {
+-            text(mem, f_body, t!("Ничего не найдено. Установите инструменты или очистите поиск.", "Nothing matches. Install tools or clear the search.", ar: "لا توجد نتائج مطابقة. ثبّت الأدوات أو امسح البحث.", ja: "一致する項目がありません。ツールを導入するか検索をクリアしてください。", pt: "Nada encontrado. Instale ferramentas ou limpe a pesquisa.", zh: "没有匹配项。请先安装工具或清空搜索词。", es: "No hay coincidencias. Instala herramientas o borra la búsqueda.", tw: "找不到相符項目。請安裝工具或清除搜尋條件。", uk: "Нічого не знайдено. Встановіть інструменти або очистьте пошук.", fr: "Aucun résultat. Installez des programmes ou effacez la recherche.", de: "Keine Treffer. Installieren Sie Programme oder leeren Sie die Suche.", tr: "Sonuç yok. Programları yükle veya aramayı temizle."), RECT { left: p(row_l), top: p(HEAD_H + 30), right: p(row_r), bottom: p(HEAD_H + 90) }, t.dim, DT_LEFT | DT_WORDBREAK);
+-        }
+-        for it in items {
+-            let h_log = item_height(it);
+-            let top = p(y_log);
+-            let bot = p(y_log + h_log);
+-            y_log += h_log;
+-            if bot < clip_r.top || top > clip_r.bottom {
+-                continue;
+-            }
+-            match *it {
+-                Item::Header(tl) => {
+-                    let dot = RECT { left: p(row_l), top: top + p(11), right: p(row_l + 12), bottom: top + p(23) };
+-                    shape(mem, dot, tl.color(), rd(6));
+-                    text(mem, f_bold, tl.name(), RECT { left: dot.right + p(8), top, right: p(row_r), bottom: bot }, t.dim, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
++        }
++        let show=show_all_rect(self.h);
++        let [l,y,r,d]=show;
++        if a.hover==Some(Hit::ShowAll){self.fill(show,19,t.hover);}
++        self.label(3,t!("Все приложения","All applications",fr:"Toutes les applis",de:"Alle Apps",zh:"所有应用",uk:"Усі програми"),[l+11,y,r-58,d],t.fg,DT_LEFT);
++        let bg=if a.show_all{t.accent}else{t.hover};
++        self.fill([r-52,y+7,r-10,d-7],12,bg);
++        let x=if a.show_all{r-22}else{r-40};
++        self.fill([x-8,y+11,x+8,d-11],8,if a.show_all{contrast_on(bg)}else{t.fg});
++    }
++    pub unsafe fn header(&self,items:&[Item]){
++        let (a,t)=(self.a,self.t);
++        let left=SIDE_W+24;
++        let title=a.nav.map_or(t!("Горячие клавиши Wisp","Wisp Shortcuts",ja:"ショートカット",pt:"Atalhos",zh:"快捷键",es:"Atajos",de:"Tastenkürzel",fr:"Raccourcis",uk:"Гарячі клавіші"),editor::name);
++        let b=reset_scope_rect(self.w);
++        self.label(1,title,[left,18,b[0]-10,63],t.fg,DT_LEFT);
++        let reset=if a.armed_reset{t!("Подтвердить","Confirm reset")}else{t!("Сбросить","Reset defaults",ja:"リセット",pt:"Restaurar",zh:"重置",es:"Restablecer",de:"Zurücksetzen",fr:"Réinitialiser",uk:"Скинути")};
++        self.pill(Hit::ResetScope,b,reset,a.armed_reset,true);
++        self.fill([left,73,left+344,113],20,t.side);
++        for (i,name) in [t!("Все","All",ja:"すべて",fr:"Tout",de:"Alle",es:"Todos",zh:"全部"),t!("Изменённые","Modified",fr:"Modifiés",de:"Geändert",es:"Modificados",zh:"已修改"),t!("Отключённые","Disabled",fr:"Désactivés",de:"Deaktiviert",es:"Inactivos",zh:"已禁用")].into_iter().enumerate(){
++            let b=editor::segment(i);
++            if i==a.filter || a.hover==Some(Hit::Filter(i)){
++                self.pill(Hit::Filter(i),b,name,i==a.filter,true);
++            }else{self.label(3,name,b,t.dim,DT_CENTER);}
++        }
++        let count=items.iter().filter(|it|matches!(it,Item::Action(_))).count();
++        let found=format!("{}  {}",t!("Найдено","Matches",de:"Treffer",fr:"Résultats",zh:"结果"),count);
++        self.label(3,&found,[left+352,74,self.w-29,112],t.dim,DT_RIGHT);
++    }
++    pub unsafe fn caps(&self,parts:&[String],right:i32,y:i32,accent:bool,large:bool)->i32{
++        let t=self.t;
++        let height=if large{40}else{30};
++        let mut x=right;
++        for part in parts.iter().rev(){
++            let w=(self.width(5,part)+if large{30}else{19}).max(height+1);
++            let b=[x-w,y-height/2,x,y+height/2];
++            let c=if accent{t.accent}else{mix(t.card,t.fg,0.114)};
++            self.fill(b,10,mix(c,t.bg,0.38));
++            self.fill([b[0],b[1],b[2],b[3]-2],10,c);
++            self.label(5,part,[b[0],b[1],b[2],b[3]-2],if accent{contrast_on(c)}else{t.fg},DT_CENTER);
++            x-=w+5;
++        }
++        x
++    }
++    pub unsafe fn list(&self,items:&[Item]){
++        let (a,t)=(self.a,self.t);
++        let (l,r)=(SIDE_W+24,self.w-24);
++        let saved=SaveDC(self.dc);
++        IntersectClipRect(self.dc,self.p(l),self.p(HEAD_H+8),self.p(r+1),self.p(self.h-FOOT_H-8));
++        let mut pos=HEAD_H+8-a.scroll;
++        if items.is_empty(){
++            let mid=(HEAD_H+self.h-FOOT_H)/2;
++            let label=if !a.query.is_empty(){t!("Ничего не найдено","No matching shortcuts")}
++                else if a.filter==1{t!("Нет изменений","No modified shortcuts")}
++                else{t!("Все сочетания включены","No disabled shortcuts")};
++            self.fill([l,mid-54,r,mid+54],24,t.card);
++            self.label(0,label,[l,mid-25,r,mid+25],t.fg,DT_CENTER);
++        }
++        for item in items{
++            let top=pos;
++            pos+=item_height(item);
++            if pos<HEAD_H || top>self.h-FOOT_H{continue;}
++            let mid=(top+pos)/2;
++            match *item{
++                Item::Header(tool)=>{
++                    self.label(4,editor::name(tool),[l+6,top,r,pos],t.dim,DT_LEFT);
+                 }
+-                Item::Action(act) => {
+-                    let rr = RECT { left: p(row_l), top: top + p(3), right: p(row_r), bottom: bot - p(3) };
+-                    let is_rec = a.recording == Some(act);
+-                    let hot = a.hover == Some(Hit::Row(act)) || a.hover == Some(Hit::RowReset(act));
+-                    let fill = if is_rec { mix(t.card, t.accent, 0.14) } else if hot { t.hover } else { t.card };
+-                    shape(mem, rr, if is_rec { t.accent } else if a.row == Some(act) { t.fg } else { t.sep }, rd(12));
+-                    shape(mem, RECT { left: rr.left + 1, top: rr.top + 1, right: rr.right - 1, bottom: rr.bottom - 1 }, fill, rd(10));
+-
+-                    let cur = a.table[act as usize];
+-                    let conflict = sc::conflict_for(act, cur, &a.table, true);
+-                    let scope = if act.global() { t!("Глобальная", "Global", ar: "عام", ja: "グローバル", pt: "Global", zh: "全局", es: "Global", tw: "全域", uk: "Глобальна", fr: "Partout", de: "Überall", tr: "Her yerde") } else { t!("В окне", "In window", ar: "داخل النافذة", ja: "ウィンドウ内", pt: "Na janela", zh: "窗口内", es: "En la ventana", tw: "視窗內", uk: "У вікні", fr: "Dans la fenêtre", de: "Im Fenster", tr: "Pencerede") };
+-                    let left_end;
+-
+-                    if is_rec {
+-                        let cb = pr(rec_cancel_rect(row_r, y_log - h_log, y_log));
+-                        let db = pr(rec_disable_rect(row_r, y_log - h_log, y_log));
+-                        let wb = pr(rec_win_rect(row_r, y_log - h_log, y_log));
+-
+-                        shape(mem, wb, if a.rec_win || a.hover == Some(Hit::RecWin) { t.accent } else { t.sep }, rd(8));
+-                        shape(mem, RECT { left: wb.left + 1, top: wb.top + 1, right: wb.right - 1, bottom: wb.bottom - 1 }, if a.rec_win { t.accent } else { t.card }, rd(7));
+-                        text(mem, f_sm, "+Win", wb, if a.rec_win { on_accent } else { t.fg }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+-
+-                        shape(mem, db, if a.hover == Some(Hit::RecDisable) { t.bad } else { t.sep }, rd(8));
+-                        shape(mem, RECT { left: db.left + 1, top: db.top + 1, right: db.right - 1, bottom: db.bottom - 1 }, t.card, rd(7));
+-                        text(mem, f_sm, t!("Откл.", "Disable", ar: "تعطيل", ja: "無効", pt: "Desativar", zh: "禁用", es: "Desactivar", tw: "停用", uk: "Вимк.", fr: "Désactiver", de: "Aus", tr: "Kapat"), db, t.fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+-
+-                        shape(mem, cb, if a.hover == Some(Hit::RecCancel) { t.accent } else { t.sep }, rd(8));
+-                        shape(mem, RECT { left: cb.left + 1, top: cb.top + 1, right: cb.right - 1, bottom: cb.bottom - 1 }, t.card, rd(7));
+-                        text(mem, f_sm, t!("Отмена", "Cancel", ar: "إلغاء الأمر", ja: "中止", pt: "Cancelar", zh: "取消", es: "Cancelar", tw: "取消", uk: "Скасувати", fr: "Annuler", de: "Abbrechen", tr: "İptal"), cb, t.dim, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+-
+-                        let mods = a.rec_mods | if a.rec_win { sc::MOD_WIN } else { 0 };
+-                        let preview = if mods == 0 {
+-                            t!("Нажмите клавишу…", "Press shortcut…", ar: "اضغط الاختصار…", ja: "キーを押す…", pt: "Pressione a tecla…", zh: "按下快捷键…", es: "Pulsa el atajo…", tw: "請按下按鍵…", uk: "Натисніть клавішу…", fr: "Appuyez sur les touches…", de: "Tasten drücken…", tr: "Tuşlara basın…").to_string()
+-                        } else {
+-                            let mut parts = vec![];
+-                            for (m, n) in [(sc::MOD_WIN, "Win"), (sc::MOD_CONTROL, "Ctrl"), (sc::MOD_ALT, "Alt"), (sc::MOD_SHIFT, "Shift")] {
+-                                if mods & m != 0 { parts.push(n); }
+-                            }
+-                            format!("{} + …", parts.join(" + "))
+-                        };
+-                        left_end = wb.left - p(10) - (text_w(mem, f_bold, &preview) + p(12)).max(p(140));
+-                        text(mem, f_bold, &preview, RECT { left: left_end, top: rr.top, right: wb.left - p(10), bottom: rr.bottom }, t.accent, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+-                    } else {
+-                        let mut rx = rr.right - p(10);
+-                        if cur != act.default() {
+-                            let rb = pr(row_reset_rect(row_r, y_log - h_log, y_log));
+-                            if a.hover == Some(Hit::RowReset(act)) {
+-                                shape(mem, rb, t.sep, rd(8));
+-                            }
+-                            text(mem, f_ico, "\u{E777}", rb, t.dim, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+-                            rx = rb.left - p(6);
+-                        }
+-                        if cur.is_none() {
+-                            let ds = t!("Отключено", "Disabled", ar: "معطّل", ja: "無効", pt: "Desativado", zh: "已禁用", es: "Desactivado", tw: "已停用", uk: "Вимкнено", fr: "Désactivé", de: "Deaktiviert", tr: "Devre dışı");
+-                            let dw = text_w(mem, f_sm, ds) + p(16);
+-                            let pill = RECT { left: rx - dw, top: rr.top + p(11), right: rx, bottom: rr.bottom - p(11) };
+-                            shape(mem, pill, t.sep, rd(8));
+-                            shape(mem, RECT { left: pill.left + 1, top: pill.top + 1, right: pill.right - 1, bottom: pill.bottom - 1 }, t.side, rd(7));
+-                            text(mem, f_sm, ds, pill, t.dim, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+-                            left_end = pill.left - p(12);
+-                        } else {
+-                            let parts = cur.parts();
+-                            let border = if conflict.is_some() { t.warn } else if cur != act.default() { t.accent } else { t.sep };
+-                            let mut x = rx;
+-                            for (pi, part) in parts.iter().rev().enumerate() {
+-                                let pw = text_w(mem, f_cap, part).max(p(18)) + p(14);
+-                                let cap = RECT { left: x - pw, top: rr.top + p(11), right: x, bottom: rr.bottom - p(11) };
+-                                shape(mem, cap, border, rd(8));
+-                                shape(mem, RECT { left: cap.left + 1, top: cap.top + 1, right: cap.right - 1, bottom: cap.bottom - 1 }, t.side, rd(7));
+-                                text(mem, f_cap, part, cap, t.fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+-                                x = cap.left - p(4);
+-                                if pi + 1 < parts.len() {
+-                                    let plus_w = p(10);
+-                                    text(mem, f_sm, "+", RECT { left: x - plus_w, top: rr.top, right: x, bottom: rr.bottom }, t.dim, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+-                                    x -= plus_w + p(2);
+-                                }
+-                            }
+-                            left_end = x - p(10);
+-                        }
++                Item::Action(act)=>{
++                    let k=a.table[act as usize];
++                    let changed=k!=act.default();
++                    let hot=matches!(a.hover,Some(Hit::Row(id)|Hit::RowReset(id)) if id==act);
++                    let picked=a.row==Some(act)||a.recording==Some(act);
++                    self.fill([l,top+3,r,pos-3],17,if picked{t.sel}else if hot{t.hover}else{t.card});
++                    let mut edge=r-14;
++                    if changed{
++                        let b=row_reset_rect(r,top,pos);
++                        if a.hover==Some(Hit::RowReset(act)){self.fill(b,14,t.sep);}
++                        self.label(2,"\u{E777}",b,t.dim,DT_CENTER);
++                        edge=b[0]-7;
+                     }
+-
+-                    text(mem, f_body, act.label(), RECT { left: rr.left + p(14), top: rr.top + p(6), right: left_end, bottom: rr.top + p(27) }, t.fg, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+-                    let sub_line = match conflict {
+-                        Some(o) => tf!("{} · ⚠ конфликт: {} ({})", "{} · ⚠ conflicts with {} ({})", ar: "{} · ⚠ يتعارض مع {} ({})", ja: "{} · ⚠ 競合: {} ({})", pt: "{} · ⚠ conflito com {} ({})", zh: "{} · ⚠ 冲突：{} ({})", es: "{} · ⚠ conflicto con {} ({})", tw: "{} · ⚠ 衝突：{} ({})", uk: "{} · ⚠ конфлікт із {} ({})", fr: "{} · ⚠ déjà pris par {} ({})", de: "{} · ⚠ Konflikt mit {} ({})", tr: "{} · ⚠ {} ({}) ile çakışıyor", scope, o.tool().name(), o.label()),
+-                        None => scope.to_string(),
+-                    };
+-                    text(mem, f_sm, &sub_line, RECT { left: rr.left + p(14), top: rr.top + p(26), right: left_end, bottom: rr.bottom - p(4) }, if conflict.is_some() { t.warn } else { t.dim }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
++                    let end=if k.is_none(){
++                        let val=k.display();
++                        let width=self.width(4,&val)+24;
++                        self.fill([edge-width,mid-15,edge,mid+15],15,t.sep);
++                        self.label(4,&val,[edge-width,mid-15,edge,mid+15],t.dim,DT_CENTER);
++                        edge-width-12
++                    }else{self.caps(&k.parts(),edge,mid,changed||picked,false)-8};
++                    let clash=editor::conflict(a,act,k,&a.table);
++                    let sub=if let Some(o)=clash{format!("{}  {}",t!("Занято","In use"),o.label())}
++                        else if act.global(){t!("Во всех окнах","System wide",fr:"Global",es:"Global",de:"Systemweit",zh:"全局").to_owned()}
++                        else{editor::name(act.tool()).to_owned()};
++                    self.label(0,act.label(),[l+17,mid-21,end,mid+2],t.fg,DT_LEFT);
++                    self.label(3,&sub,[l+17,mid+1,end,mid+21],if clash.is_some(){t.warn}else{t.dim},DT_LEFT);
+                 }
+             }
+         }
+-        RestoreDC(mem, saved);
+-
++        RestoreDC(self.dc,saved);
++    }
++    pub unsafe fn footer(&self){
++        let (a,t)=(self.a,self.t);
++        let (label,color)=if a.armed_reset{
++            (if a.nav.is_some(){t!("Сбросить все сочетания этого приложения?","Reset all shortcuts for this application?")}else{t!("Сбросить сочетания всех приложений?","Reset shortcuts for every application?")},t.fg)
++        }else if let Some((s,bad))=&a.status{(s.as_str(),if *bad{t.bad}else{t.fg})}
++        else if a.preview{(t!("Предпросмотр    Изменения останутся только в этом окне","Preview    Changes stay in this window"),t.dim)}
++        else{(t!("Выберите команду, чтобы изменить сочетание","Choose a command to edit its shortcut"),t.dim)};
++        self.label(3,label,[SIDE_W+30,self.h-FOOT_H,self.w-22,self.h-6],color,DT_LEFT);
++    }
+ }
+-
+-pub(super) unsafe fn draw_footer(mem: HDC, a: &App, t: &Theme, cw: i32, ch: i32) {
+-    let p = |v: i32| scale_p(a.dpi, v);
+-    let f_sm = a.fonts[3];
+-        // footer status bar
+-        shape(mem, RECT { left: p(SIDE_W), top: ch - p(FOOT_H), right: cw, bottom: ch - p(FOOT_H) + 1 }, t.sep, 0);
+-        let (fmsg, fcol) = match &a.status {
+-            Some((m, true)) => (m.as_str(), t.bad),
+-            Some((m, false)) => (m.as_str(), t.fg),
+-            None => (t!("Изменения применяются сразу · ПКМ для меню · Esc сбрасывает поиск", "Changes apply immediately · Right-click for menu · Esc clears search", ja: "変更は即座に反映 · 右クリックでメニュー · Esc で検索をクリア", pt: "Alterações valem na hora · Botão direito para menu · Esc limpa a pesquisa", zh: "修改立即生效（无需重启）· 右键打开菜单 · Esc 清空搜索", es: "Los cambios se aplican al instante · Clic derecho para el menú · Esc borra la búsqueda", tw: "變更立即生效 · 按右鍵開啟選單 · 按 Esc 清除搜尋", uk: "Зміни застосовуються одразу · ПКМ для меню · Esc скидає пошук", ar: "تُطبّق التغييرات فورًا · انقر بزر الفأرة الأيمن للقائمة · Esc يمسح البحث", fr: "Les changements sont immédiats · Clic droit : menu · Échap : effacer la recherche", de: "Änderungen gelten sofort · Rechtsklick: Menü · Esc leert die Suche", tr: "Değişiklikler hemen geçerli olur · Menü için sağ tıklayın · Esc aramayı temizler"), t.dim),
+-        };
+-        text(mem, f_sm, fmsg, RECT { left: p(SIDE_W + 24), top: ch - p(FOOT_H), right: cw - p(24), bottom: ch }, fcol, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+-}
+diff --git a/plugins/rust-shortcuts/src/paint/sheet.rs b/plugins/rust-shortcuts/src/paint/sheet.rs
+new file mode 100644
+--- /dev/null
++++ b/plugins/rust-shortcuts/src/paint/sheet.rs
+@@ -0,0 +1,66 @@
++//! Key capture is scoped to the focused window. Clickable modifiers allow
++//! entering e.g. Win combinations without triggering the shell.
++use super::{sections::Canvas,text};
++use crate::{editor::{self, MODIFIERS, Sheet}, state::*};
++use windows_sys::Win32::Graphics::{Gdi::*,GdiPlus::*};
++use winrust_common::{shortcuts as sc,style::mix};
++
++impl Canvas<'_> {
++    unsafe fn shade(&self){
++        let mut g=std::ptr::null_mut();
++        if GdipCreateFromHDC(self.dc,&mut g)!=0{return;}
++        let mut brush=std::ptr::null_mut();
++        if GdipCreateSolidFill(0x9205050e,&mut brush)==0{
++            GdipFillRectangle(g,brush.cast(),0.,0.,self.p(self.w)as f32,self.p(self.h)as f32);
++            GdipDeleteBrush(brush.cast());
++        }
++        GdipDeleteGraphics(g);
++    }
++    pub unsafe fn editor(&self,act:sc::Action){
++        self.shade();
++        let (a,t)=(self.a,self.t);
++        let sheet=Sheet::new(self.w,self.h);
++        let [l,y,r,b]=sheet.bounds;
++        let mid=(l+r)/2;
++        self.fill([l-2,y+3,r+2,b+7],29,mix(t.bg,0,0.44));
++        self.fill([l,y,r,b],28,mix(t.side,t.fg,0.085));
++        self.fill([l+1,y+1,r-1,b-1],27,t.side);
++        self.label(3,editor::name(act.tool()),[l+20,y+15,r-20,y+36],t.dim,DT_CENTER);
++        self.label(1,act.label(),[l+20,y+34,r-20,y+68],t.fg,DT_CENTER);
++        self.fill([l+24,y+79,r-24,y+145],20,t.bg);
++        let mods=a.pending.map_or(a.toggles|a.rec_mods,|s|s.mods);
++        let parts=if let Some(k)=a.pending{k.parts()}else{
++            MODIFIERS.iter().filter(|(bit,_)|mods&bit!=0).map(|(_,name)|name.to_string()).collect()
++        };
++        if parts.is_empty(){
++            let label=if a.pending==Some(sc::NONE){sc::NONE.display()}else{
++                t!("Нажмите сочетание клавиш","Press a key combination",fr:"Appuyez sur les touches",de:"Tasten drücken",es:"Pulsa las teclas",zh:"按下快捷键").into()
++            };
++            self.label(0,&label,[l+31,y+80,r-31,y+144],t.fg,DT_CENTER);
++        }else{
++            let mut total= -5;
++            for name in &parts{total+=(self.width(5,name)+30).max(41)+5;}
++            self.caps(&parts,mid+total/2,y+112,true,true);
++        }
++        let issue=a.pending.and_then(|k|editor::issue(a,act,k,&a.table));
++        let mut hint=if a.pending.is_some(){t!("Enter для подтверждения    Esc для отмены","Enter to confirm    Esc to cancel").into()}
++            else{format!("{}    {}",t!("Сейчас","Current"),a.table[act as usize].parts().join("  "))};
++        let mut color=t.dim;
++        if a.pending.is_none() && a.table[act as usize].is_none(){hint=sc::NONE.display();}
++        if let Some(error)=&issue{hint=error.clone();color=t.bad;}
++        if let Some((error,true))=&a.status{hint=error.clone();color=t.bad;}
++        let msg=windows_sys::Win32::Foundation::RECT{left:self.p(l+26),top:self.p(y+213),right:self.p(r-26),bottom:self.p(y+258)};
++        text(self.dc,a.fonts[0],&hint,msg,color,DT_CENTER|DT_WORDBREAK|DT_END_ELLIPSIS);
++        for (i,(hit,area)) in sheet.controls().into_iter().enumerate(){
++            let (name,on,enabled)=match hit{
++                Hit::Modifier(mask)=>(MODIFIERS[i].1,mods&mask!=0,true),
++                Hit::RecDisable=>(t!("Отключить","Disable",fr:"Désactiver",es:"Desactivar",de:"Deaktivieren",zh:"禁用"),a.pending==Some(sc::NONE),true),
++                Hit::RecDefault=>(t!("Сбросить","Reset",fr:"Rétablir",es:"Restaurar",de:"Standard",zh:"重置"),false,true),
++                Hit::RecCancel=>(t!("Отмена","Cancel",fr:"Annuler",es:"Cancelar",de:"Abbrechen",zh:"取消"),false,true),
++                Hit::RecSave=>(t!("Сохранить","Save",fr:"Enregistrer",es:"Guardar",de:"Speichern",zh:"保存"),true,a.pending.is_some()&&issue.is_none()),
++                _=>continue,
++            };
++            self.pill(hit,area,name,on,enabled);
++        }
++    }
++}
+diff --git a/plugins/rust-shortcuts/src/state.rs b/plugins/rust-shortcuts/src/state.rs
+--- a/plugins/rust-shortcuts/src/state.rs
++++ b/plugins/rust-shortcuts/src/state.rs
+@@ -1,10 +1,10 @@
+ use winrust_common::shortcuts::{self as sc, Action, Shortcut, Table, Tool, TOOLS};
+ 
+ pub(crate) const SIDE_W: i32 = 250;
+-pub(crate) const HEAD_H: i32 = 64;
+-pub(crate) const ROW_H: i32 = 54;
+-pub(crate) const GROUP_H: i32 = 34;
+-pub(crate) const FOOT_H: i32 = 42;
++pub(crate) const HEAD_H: i32 = 118;
++pub(crate) const ROW_H: i32 = 62;
++pub(crate) const GROUP_H: i32 = 36;
++pub(crate) const FOOT_H: i32 = 48;
+ 
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ pub(crate) enum Hit {
+@@ -14,7 +14,11 @@
+     ResetScope,
+     Row(Action),
+     RowReset(Action),
+-    RecWin,
++    Filter(usize),
++    Modifier(u32),
++    RecSave,
++    RecDefault,
++    Sheet,
+     RecDisable,
+     RecCancel,
+ }
+@@ -42,7 +46,10 @@
+     pub row: Option<Action>, // picked with the keyboard
+     pub recording: Option<Action>,
+     pub rec_mods: u32,
+-    pub rec_win: bool,
++    pub toggles: u32,
++    pub pending: Option<Shortcut>,
++    pub preview: bool,
++    pub filter: usize,
+     pub armed_reset: bool,
+     pub status: Option<(String, bool)>, // (message, is_error)
+ }
+@@ -67,7 +74,10 @@
+             row: None,
+             recording: None,
+             rec_mods: 0,
+-            rec_win: false,
++            toggles: 0,
++            pending: None,
++            preview: false,
++            filter: 0,
+             armed_reset: false,
+             status: None,
+         }
+@@ -139,6 +149,7 @@
+     label.to_lowercase().contains(&q)
+         || tool_name.to_lowercase().contains(&q)
+         || tool_id.to_lowercase().contains(&q)
++        || sc.parts().join(" ").to_lowercase().contains(&q)
+         || sc.display().to_lowercase().contains(&q)
+         || sc.format().to_lowercase().contains(&q)
+ }
+@@ -154,7 +165,7 @@
+         None => sidebar_tools(&a.installed, a.show_all),
+     };
+     for t in tools {
+-        let acts: Vec<Action> = sc::ALL.iter().copied().filter(|&act| act.tool() == t && matches_query(act, a.table[act as usize], &a.query)).collect();
++        let acts: Vec<Action> = sc::ALL.iter().copied().filter(|&act| act.tool() == t && crate::editor::included(a,act) && matches_query(act, a.table[act as usize], &a.query)).collect();
+         if acts.is_empty() {
+             continue;
+         }
+@@ -188,11 +199,7 @@
+     sc::ALL.iter().filter(|&&a| tool.is_none_or(|x| a.tool() == x) && t[a as usize] != a.default()).count()
+ }
+ 
+-/// Picks dark or light text depending on the perceived luminance of `bg` (Win32 COLORREF `0x00BBGGRR`).
+-pub(crate) fn contrast_on(bg: u32) -> u32 {
+-    let (r, g, b) = ((bg & 0xFF) as f32, ((bg >> 8) & 0xFF) as f32, ((bg >> 16) & 0xFF) as f32);
+-    if 0.299 * r + 0.587 * g + 0.114 * b > 140.0 { 0x00101010 } else { 0x00FFFFFF }
+-}
++pub(crate) use winrust_common::style::accent_ink as contrast_on;
+ 
+ /// Rejects an assignment if it collides with another active shortcut.
+ pub(crate) fn check_assignment(act: Action, s: Shortcut, table: &Table, only_installed: bool) -> Result<(), Action> {
+@@ -205,11 +212,11 @@
+ // ---------- layout rects (logical px) ----------
+ 
+ pub(crate) fn search_rect() -> [i32; 4] {
+-    [14, 16, SIDE_W - 14, 48]
++    [24, 24, SIDE_W - 12, 64]
+ }
+ 
+ pub(crate) fn show_all_rect(ch_log: i32) -> [i32; 4] {
+-    [14, ch_log - 42, SIDE_W - 14, ch_log - 12]
++    [24, ch_log - 58, SIDE_W - 12, ch_log - 20]
+ }
+ 
+ /// The page after or before `now` of the `n` in the sidebar, round from the last to the first.
+@@ -218,27 +225,12 @@
+ }
+ 
+ pub(crate) fn nav_rect(idx: usize) -> [i32; 4] {
+-    let y = 62 + idx as i32 * 40;
+-    [10, y, SIDE_W - 10, y + 34]
++    let y = 86 + idx as i32 * 49;
++    [24, y, SIDE_W - 12, y + 43]
+ }
+ 
+ pub(crate) fn reset_scope_rect(cw_log: i32) -> [i32; 4] {
+-    [cw_log - 184, 16, cw_log - 24, 46]
+-}
+-
+-pub(crate) fn rec_cancel_rect(right_x: i32, top: i32, bot: i32) -> [i32; 4] {
+-    let mid = (top + bot) / 2;
+-    [right_x - 72, mid - 14, right_x - 8, mid + 14]
+-}
+-
+-pub(crate) fn rec_disable_rect(right_x: i32, top: i32, bot: i32) -> [i32; 4] {
+-    let c = rec_cancel_rect(right_x, top, bot);
+-    [c[0] - 72, c[1], c[0] - 8, c[3]]
+-}
+-
+-pub(crate) fn rec_win_rect(right_x: i32, top: i32, bot: i32) -> [i32; 4] {
+-    let d = rec_disable_rect(right_x, top, bot);
+-    [d[0] - 58, d[1], d[0] - 8, d[3]]
++    [cw_log - 179, 22, cw_log - 24, 60]
+ }
+ 
+ pub(crate) fn row_reset_rect(right_x: i32, top: i32, bot: i32) -> [i32; 4] {
+@@ -248,6 +240,14 @@
+ 
+ pub(crate) fn hit_test(a: &App, cw_log: i32, ch_log: i32, lx: i32, ly: i32) -> Option<Hit> {
+     let inside = |r: [i32; 4]| lx >= r[0] && lx <= r[2] && ly >= r[1] && ly <= r[3];
++    if a.recording.is_some() {
++        let edit=crate::editor::Sheet::new(cw_log,ch_log);
++        return Some(edit.controls().into_iter().find(|(_,r)|inside(*r)).map_or(
++            if inside(edit.bounds){Hit::Sheet}else{Hit::RecCancel},|it|it.0));
++    }
++    for i in 0..3 {
++        if inside(crate::editor::segment(i)){return Some(Hit::Filter(i));}
++    }
+     if inside(search_rect()) { return Some(Hit::Search); }
+     if inside(show_all_rect(ch_log)) { return Some(Hit::ShowAll); }
+     let tools = sidebar_tools(&a.installed, a.show_all);
+@@ -269,17 +269,8 @@
+         let h = item_height(it);
+         if ly >= y && ly < y + h {
+             if let Item::Action(act) = *it {
+-                if a.recording == Some(act) {
+-                    if inside(rec_cancel_rect(right_x, y, y + h)) {
+-                        return Some(Hit::RecCancel);
+-                    }
+-                    if inside(rec_disable_rect(right_x, y, y + h)) {
+-                        return Some(Hit::RecDisable);
+-                    }
+-                    if inside(rec_win_rect(right_x, y, y + h)) {
+-                        return Some(Hit::RecWin);
+-                    }
+-                } else if a.table[act as usize] != act.default() && inside(row_reset_rect(right_x, y, y + h)) {
++                if ly<y+3 || ly>=y+h-3{return None;}
++                if a.table[act as usize] != act.default() && inside(row_reset_rect(right_x, y, y + h)) {
+                     return Some(Hit::RowReset(act));
+                 }
+                 return Some(Hit::Row(act));
+@@ -306,6 +297,7 @@
+     fn query_filters_by_action_tool_or_key_including_unicode() {
+         let sc = Shortcut::parse("Win+Alt+T", true).unwrap();
+         assert!(matches_query(Action::BarTile, sc, "win+alt"));
++        assert!(matches_query(Action::BarTile, sc, "win alt t"));
+         assert!(matches_query(Action::BarTile, sc, "topbar"));
+         assert!(!matches_query(Action::BarTile, sc, "photoview"));
+         let search_sc = Shortcut::parse("Alt+Space", true).unwrap();
+@@ -326,14 +318,13 @@
+         assert_eq!(scroll_bounds(&items, 640).1, 0);
+         assert_eq!(scroll_bounds(&items, HEAD_H + FOOT_H + 16 + ROW_H), (ROW_H, 2 * ROW_H));
+         assert!(matches!(hit_test(&a, 960, 640, SIDE_W + 40, HEAD_H + 20), Some(Hit::Row(Action::DiskUp))));
+-        assert!(matches!(hit_test(&a, 960, 640, 40, 24), Some(Hit::Search)));
++        assert!(matches!(hit_test(&a, 960, 640, 40, 36), Some(Hit::Search)));
+ 
+         a.recording = Some(Action::DiskUp);
+-        let right_x = 960 - 24;
+-        let top = HEAD_H + 8;
+-        let bot = top + ROW_H;
+-        let wr = rec_win_rect(right_x, top, bot);
+-        assert!(matches!(hit_test(&a, 960, 640, (wr[0] + wr[2]) / 2, (wr[1] + wr[3]) / 2), Some(Hit::RecWin)));
++        let sheet = crate::editor::Sheet::new(960,640);
++        for (id,b) in sheet.controls(){
++            assert!(hit_test(&a,960,640,(b[0]+b[2])/2,(b[1]+b[3])/2)==Some(id));
++        }
+     }
+ 
+     #[test]
+@@ -348,9 +339,9 @@
+         // Dark blue (COLORREF: R=0, G=60, B=180) -> white text
+         assert_eq!(contrast_on(0x00B4_3C00), 0x00FFFFFF);
+         // Bright yellow (COLORREF: R=255, G=220, B=40) -> dark text
+-        assert_eq!(contrast_on(0x0028_DCFF), 0x00101010);
++        assert_ne!(contrast_on(0x0028_DCFF), 0x00FFFFFF);
+         assert_eq!(contrast_on(0x0000_0000), 0x00FFFFFF);
+-        assert_eq!(contrast_on(0x00FF_FFFF), 0x00101010);
++        assert_ne!(contrast_on(0x00FF_FFFF), 0x00FFFFFF);
+     }
+ 
+     #[test]
+diff --git a/plugins/rust-shortcuts/src/wndproc/actions.rs b/plugins/rust-shortcuts/src/wndproc/actions.rs
+--- a/plugins/rust-shortcuts/src/wndproc/actions.rs
++++ b/plugins/rust-shortcuts/src/wndproc/actions.rs
+@@ -7,7 +7,7 @@
+     Graphics::Gdi::{ClientToScreen, InvalidateRect},
+     UI::{Input::KeyboardAndMouse::VK_ESCAPE, WindowsAndMessaging::*},
+ };
+-use winrust_common::shortcuts::{self as sc, Action, Shortcut, Tool, TOOLS};
++use winrust_common::shortcuts::{self as sc, Action, Shortcut, TOOLS};
+ 
+ pub(super) const TIMER_SEARCH_ANIM: usize = 1;
+ pub(super) const TIMER_SEARCH_CARET: usize = 2;
+@@ -37,9 +37,10 @@
+ 
+ pub(super) fn stop_recording() {
+     APP.with_borrow_mut(|a| {
+-        a.recording = None;
++        if a.recording.take().is_some(){a.status=None;}
+         a.rec_mods = 0;
+-        a.rec_win = false;
++        a.toggles=0;
++        a.pending=None;
+     });
+ }
+ 
+@@ -49,7 +50,8 @@
+     APP.with_borrow_mut(|a| {
+         a.recording = Some(act);
+         a.rec_mods = sc::current_mods();
+-        a.rec_win = false;
++        a.toggles=0;
++        a.pending=None;
+         a.armed_reset = false;
+         a.status = None;
+     });
+@@ -57,49 +59,24 @@
+ }
+ 
+ pub(super) fn apply_shortcut(hwnd: HWND, act: Action, s: Shortcut) {
+-    APP.with_borrow_mut(|a| a.armed_reset = false); // the next click on "Reset defaults" asks again
+-    let current = sc::snapshot();
+-    if let Err(other) = check_assignment(act, s, &current, act.tool().is_installed()) {
+-        APP.with_borrow_mut(|a| {
+-            a.status = Some((
+-                tf!(
+-                    "Конфликт: уже занято действием «{}» ({})",
+-                    "Conflict: already used by \"{}\" ({})", ar: "تعارض: مستخدم بالفعل بواسطة \"{}\" ({})",
+-                    ja: "競合: 「{}」({}) で使用中",
+-                    pt: "Conflito: já usado por \"{}\" ({})",
+-                    zh: "冲突：已被「{}」({}) 占用", es: "Conflicto: ya lo usa «{}» ({})",
+-                    tw: "衝突：已被「{}」({}) 使用", uk: "Конфлікт: уже зайнято дією «{}» ({})", fr: "Conflit : déjà utilisé par « {} » ({})", de: "Konflikt: bereits von „{}“ ({}) verwendet", tr: "Çakışma: \"{}\" ({}) zaten kullanıyor",
+-                    other.label(),
+-                    other.tool().name()
+-                ),
+-                true,
+-            ));
++    let result=APP.with_borrow_mut(|a|{
++        a.armed_reset=false;
++        crate::editor::assign(a,act,s)
++    });
++    if result.is_ok(){stop_recording();}
++    APP.with_borrow_mut(|a|{
++        a.status=Some(match result{
++            Ok(())=>(format!("{}    {}",if a.preview{t!("Предпросмотр","Preview")}else{t!("Сохранено","Saved")},act.label()),false),
++            Err(e)=>(e,true),
+         });
+-        unsafe { InvalidateRect(hwnd, null(), 0) };
+-        return;
++    });
++    unsafe { InvalidateRect(hwnd, null(), 0) };
++}
++
++pub(super) fn confirm(hwnd:HWND){
++    if let Some((act,key))=APP.with_borrow(|a|a.recording.zip(a.pending)){
++        apply_shortcut(hwnd,act,key);
+     }
+-    let msg = match sc::set(act, s) {
+-        Ok(()) => {
+-            let t = sc::snapshot();
+-            APP.with_borrow_mut(|a| a.table = t);
+-            Some((
+-                tf!(
+-                    "Сохранено: {} -> {}",
+-                    "Saved: {} -> {}", ar: "تم الحفظ: {} -> {}",
+-                    ja: "保存しました: {} -> {}",
+-                    pt: "Salvo: {} -> {}",
+-                    zh: "已保存：{} -> {}", es: "Guardado: {} -> {}",
+-                    tw: "已儲存：{} -> {}", uk: "Збережено: {} -> {}", fr: "Enregistré : {} -> {}", de: "Gespeichert: {} -> {}", tr: "Kaydedildi: {} -> {}",
+-                    act.label(),
+-                    s.display()
+-                ),
+-                false,
+-            ))
+-        }
+-        Err(e) => Some((e, true)),
+-    };
+-    APP.with_borrow_mut(|a| a.status = msg);
+-    unsafe { InvalidateRect(hwnd, null(), 0) };
+ }
+ 
+ pub(super) unsafe fn show_row_menu(hwnd: HWND, act: Action, x: i32, y: i32) {
+@@ -122,34 +99,26 @@
+     }
+ }
+ 
+-pub(super) unsafe fn record_key(hwnd: HWND, act: Action, vk: u32) {
+-    let mods = APP.with_borrow_mut(|a| {
+-        let m = sc::current_mods() | if a.rec_win { sc::MOD_WIN } else { 0 };
+-        a.rec_mods = m;
+-        m
+-    });
+-    if sc::is_modifier_vk(vk) {
+-        InvalidateRect(hwnd, null(), 0);
+-        return;
++pub(super) unsafe fn record_key(hwnd: HWND, _act: Action, vk: u32) {
++    let mods=sc::current_mods();
++    if vk==VK_ESCAPE as u32 && mods==0 {
++        stop_recording();
++    }else if vk==0x0d && mods==0 && APP.with_borrow(|a|a.pending.is_some()) {
++        confirm(hwnd);
++    }else{
++        APP.with_borrow_mut(|a|{
++            a.status=None;
++            a.rec_mods=mods;
++            if !sc::is_modifier_vk(vk)&& (1..=254).contains(&vk){
++                a.pending=Some(Shortcut::new(mods|a.toggles,vk));
++            }
++        });
+     }
+-    if vk == VK_ESCAPE as u32 && mods == 0 {
+-        stop_recording();
+-        InvalidateRect(hwnd, null(), 0);
+-        return;
+-    }
+-    let s = Shortcut::new(mods, vk);
+-    if act.global() && !s.valid_global() {
+-        APP.with_borrow_mut(|a| {
+-            a.status = Some((t!("Глобальной клавише нужен модификатор (Win / Ctrl / Alt / Shift)", "A global shortcut needs Win, Ctrl, Alt or Shift", ar: "يحتاج الاختصار العام إلى Win أو Ctrl أو Alt أو Shift", ja: "グローバルショートカットには Win / Ctrl / Alt / Shift が必要です", pt: "Um atalho global precisa de Win, Ctrl, Alt ou Shift", zh: "全局快捷键需要包含 Win / Ctrl / Alt / Shift 修饰键", es: "Un atajo global necesita Win, Ctrl, Alt o Shift", tw: "全域快速鍵必須包含修飾鍵（Win / Ctrl / Alt / Shift）", uk: "Глобальній клавіші потрібен модифікатор (Win / Ctrl / Alt / Shift)", fr: "Un raccourci global doit contenir Win, Ctrl, Alt ou Shift", de: "Ein globales Tastenkürzel braucht Win, Ctrl, Alt oder Shift", tr: "Genel bir kısayolda Win, Ctrl, Alt veya Shift olmalı").into(), true));
+-        });
+-        InvalidateRect(hwnd, null(), 0);
+-        return;
+-    }
+-    stop_recording();
+-    apply_shortcut(hwnd, act, s);
++    InvalidateRect(hwnd,null(),0);
+ }
+ 
+ pub(super) unsafe fn scroll_list(hwnd: HWND, position: impl FnOnce(i32, i32) -> i32) {
++    if APP.with_borrow(|a|a.recording.is_some()){return;}
+     let mut rc: RECT = zeroed();
+     GetClientRect(hwnd, &mut rc);
+     APP.with_borrow_mut(|a| {
+@@ -161,6 +130,7 @@
+ 
+ /// Moves the picked row by what `by` makes of the list's height, see `pick_row`.
+ pub(super) unsafe fn pick_list(hwnd: HWND, by: impl FnOnce(i32) -> i32) {
++    if APP.with_borrow(|a|a.recording.is_some()){return;}
+     let mut rc: RECT = zeroed();
+     GetClientRect(hwnd, &mut rc);
+     APP.with_borrow_mut(|a| {
+@@ -176,9 +146,10 @@
+ }
+ 
+ pub(super) unsafe fn reload_state(hwnd: HWND) {
++    if APP.with_borrow(|a|a.preview){return;}
+     sc::reload();
+     let t = sc::snapshot();
+-    let inst = TOOLS.map(Tool::is_installed);
++    let inst = TOOLS.map(crate::editor::installed);
+     APP.with_borrow_mut(|a| {
+         a.table = t;
+         a.installed = inst;
+diff --git a/plugins/rust-shortcuts/src/wndproc/input.rs b/plugins/rust-shortcuts/src/wndproc/input.rs
+--- a/plugins/rust-shortcuts/src/wndproc/input.rs
++++ b/plugins/rust-shortcuts/src/wndproc/input.rs
+@@ -29,17 +29,26 @@
+                     APP.with_borrow_mut(|a| a.armed_reset = false);
+                     set_search_focus(hwnd, true);
+                 }
+-                Some(Hit::RecWin) => {
+-                    set_search_focus(hwnd, false);
+-                    APP.with_borrow_mut(|a| a.rec_win = !a.rec_win);
+-                    InvalidateRect(hwnd, null(), 0);
+-                }
+-                Some(Hit::RecDisable) => {
+-                    set_search_focus(hwnd, false);
+-                    if let Some(act) = APP.with_borrow(|a| a.recording) {
+-                        stop_recording();
+-                        apply_shortcut(hwnd, act, sc::NONE);
+-                    }
++                Some(Hit::Filter(index))=>{
++                    set_search_focus(hwnd,false);
++                    APP.with_borrow_mut(|a|{
++                        a.filter=index;a.scroll=0;a.armed_reset=false;a.status=None;
++                    });
++                    InvalidateRect(hwnd,null(),0);
++                }
++                Some(Hit::Sheet)=>{}
++                Some(Hit::RecSave)=>super::actions::confirm(hwnd),
++                Some(Hit::Modifier(bit))=>{
++                    APP.with_borrow_mut(|a|crate::editor::toggle(a,bit));
++                    InvalidateRect(hwnd,null(),0);
++                }
++                Some(Hit::RecDefault|Hit::RecDisable)=>{
++                    APP.with_borrow_mut(|a|{
++                        a.pending=a.recording.map(|act|if h==Some(Hit::RecDefault){act.default()}else{sc::NONE});
++                        a.toggles=0;
++                        a.status=None;
++                    });
++                    InvalidateRect(hwnd,null(),0);
+                 }
+                 Some(Hit::RecCancel) => {
+                     set_search_focus(hwnd, false);
+@@ -81,14 +90,8 @@
+                         was
+                     });
+                     if armed {
+-                        let nav = APP.with_borrow(|a| a.nav);
+-                        let res = match nav {
+-                            Some(tl) => sc::reset_tool(tl),
+-                            None => sc::reset_all(),
+-                        };
+-                        let t = sc::snapshot();
+                         APP.with_borrow_mut(|a| {
+-                            a.table = t;
++                            let res=crate::editor::reset(a);
+                             a.status = Some(match res {
+                                 Ok(()) => (t!("Горячие клавиши сброшены", "Shortcuts reset to defaults", ar: "أُعيد تعيين الاختصارات إلى الافتراضيات", ja: "ショートカットを既定に戻しました", pt: "Atalhos restaurados para o padrão", zh: "已恢复默认快捷键", es: "Atajos restablecidos a los valores predeterminados", tw: "已將快速鍵重設為預設值", uk: "Гарячі клавіші скинуто", fr: "Raccourcis par défaut rétablis", de: "Tastenkürzel zurückgesetzt", tr: "Kısayollar varsayılana döndürüldü").into(), false),
+                                 Err(e) => (e, true),
+@@ -110,6 +113,7 @@
+ /// Opens the page `to` picks from the sidebar, given the open one and how many there are.
+ unsafe fn open_page(hwnd: HWND, to: impl FnOnce(usize, usize) -> usize) {
+             APP.with_borrow_mut(|a| {
++                a.status=None;
+                 let tools = sidebar_tools(&a.installed, a.show_all);
+                 let now = a.nav.and_then(|t| tools.iter().position(|&x| x == t)).map_or(0, |i| i + 1);
+                 a.nav = to(now, tools.len() + 1).checked_sub(1).and_then(|i| tools.get(i).copied());
+@@ -120,8 +124,8 @@
+ }
+ 
+ pub(super) unsafe fn on_rbutton_up(hwnd: HWND, lp: LPARAM) -> LRESULT {
++            if APP.with_borrow(|a|a.recording.is_some()){return 0;}
+             set_search_focus(hwnd, false);
+-            stop_recording();
+             let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
+             let mut rc: RECT = zeroed();
+             GetClientRect(hwnd, &mut rc);
+@@ -199,6 +203,10 @@
+                     0
+                 }
+                 VK_ESCAPE => {
++                    if APP.with_borrow_mut(|a|std::mem::take(&mut a.armed_reset)){
++                        InvalidateRect(hwnd,null(),0);
++                        return 0;
++                    }
+                     let (focused, had_query) = APP.with_borrow_mut(|a| {
+                         let focused = a.search_focused;
+                         let had = !a.query.is_empty();
+diff --git a/plugins/rust-shortcuts/src/wndproc/mod.rs b/plugins/rust-shortcuts/src/wndproc/mod.rs
+--- a/plugins/rust-shortcuts/src/wndproc/mod.rs
++++ b/plugins/rust-shortcuts/src/wndproc/mod.rs
+@@ -32,7 +32,11 @@
+     }
+     match msg {
+         WM_PAINT => {
+-            paint(hwnd);
++            paint(hwnd,std::ptr::null_mut());
++            0
++        }
++        WM_PRINTCLIENT if wp!=0=>{
++            paint(hwnd,wp as _);
+             0
+         }
+         WM_SIZE => {
+@@ -62,7 +66,7 @@
+             0
+         }
+         WM_COPYDATA => {
+-            if lp == 0 {
++            if lp == 0 || APP.with_borrow(|a|a.preview) {
+                 return 0;
+             }
+             let cds = &*(lp as *const COPYDATASTRUCT);
+@@ -70,6 +74,7 @@
+                 let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+                 if let Ok(arg) = std::str::from_utf8(bytes) {
+                     let (tool, all) = parse_cli_arg(arg);
++                    stop_recording();
+                     APP.with_borrow_mut(|a| {
+                         if let Some(tl) = tool {
+                             a.nav = Some(tl);
+@@ -80,6 +85,9 @@
+                             a.show_all = true;
+                         }
+                         a.scroll = 0;
++                        a.filter=0;
++                        a.row=None;
++                        a.status=None;
+                         a.query.clear(); // what was typed before would filter the page that was asked for
+                         a.armed_reset = false; // it was armed for the page shown before
+                     });
+@@ -95,6 +103,10 @@
+             let changed = APP.with_borrow_mut(|a| {
+                 let s = a.dpi as f64 / 96.0;
+                 let h = hit_test(a, (rc.right as f64 / s).round() as i32, (rc.bottom as f64 / s).round() as i32, (x as f64 / s).round() as i32, (y as f64 / s).round() as i32);
++                let h=if a.recording.is_some() && h==Some(Hit::RecCancel) {
++                    let [l,t,r,b]=crate::editor::Sheet::new((rc.right as f64/s).round()as i32,(rc.bottom as f64/s).round()as i32).bounds;
++                    if (l..=r).contains(&((x as f64/s)as i32)) && (t..=b).contains(&((y as f64/s)as i32)){h}else{None}
++                }else{h};
+                 let c = a.hover != h;
+                 a.hover = h;
+                 c
+@@ -109,6 +121,7 @@
+         WM_SETCURSOR if (lp & 0xFFFF) as u32 == HTCLIENT => {
+             let cur = APP.with_borrow(|a| match a.hover {
+                 Some(Hit::Search) => IDC_IBEAM,
++                Some(Hit::Sheet) => IDC_ARROW,
+                 Some(_) => IDC_HAND,
+                 None => IDC_ARROW,
+             });
 diff --git a/plugins/wintools/build.rs b/plugins/wintools/build.rs
 --- a/plugins/wintools/build.rs
 +++ b/plugins/wintools/build.rs
@@ -5325,7 +6550,7 @@ new file mode 100644
 +    Ok(())
 +}
 +pub fn save_sources(hwnd:HWND){
-+    let p=env::current_exe().unwrap().with_file_name("Wisp-0.15.zip");
++    let p=env::current_exe().unwrap().with_file_name("Wisp-0.16.zip");
 +    let msg=if p.exists() && !matches_file(&p,bytes("Sources.zip")) {"Файл с таким именем уже существует.".into()}
 +        else {put(&p,bytes("Sources.zip")).map(|_|p.display().to_string()).unwrap_or_else(|e|e)};
 +    unsafe{MessageBoxW(hwnd,wide(&msg).as_ptr(),wide("Wisp").as_ptr(),MB_OK);}
@@ -5456,7 +6681,7 @@ new file mode 100644
 diff --git a/src/main.rs b/src/main.rs
 --- a/src/main.rs
 +++ b/src/main.rs
-@@ -1,22 +1,17 @@
+@@ -1,22 +1,18 @@
 -// WinRust installer (plugin-launcher.exe): a small dark Win32 window and a command line that install / remove the plugins.
 -// The plugin exes are embedded (payload.txt, build.rs); a cargo target\release build reads payload\ two levels up in the repository. Needs admin (see app.manifest).
 -//   main.rs     the plugin table (PLUGINS) and shared state
@@ -5481,12 +6706,13 @@ diff --git a/src/main.rs b/src/main.rs
 +mod session_update;
 +mod upstream;
 +mod cursor;
++mod preferences;
 +mod index_session;
 +use {hybrid::*, selection::*, ui::*};
  use std::{
      cell::Cell,
      env, fs,
-@@ -42,16 +37,16 @@
+@@ -42,16 +38,16 @@
              GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput, GpBrush, GpGraphics, GpLineGradient, GpPath, GpPen, GpSolidFill, LinearGradientModeForwardDiagonal, PointF, RectF, SmoothingModeAntiAlias, UnitPixel, WrapModeTileFlipXY,
          },
      },
@@ -5508,7 +6734,7 @@ diff --git a/src/main.rs b/src/main.rs
  const GOOD: u32 = winrust_common::style::GOOD;
  const BAD: u32 = winrust_common::style::BAD;
  const WM_DONE: u32 = WM_APP + 1;
-@@ -89,162 +84,132 @@
+@@ -89,162 +85,132 @@
  const CLEANUP: u8 = 3; // turn off or remove parts of Windows
  const PLUGINS: &[Plugin] = &[
      Plugin {
@@ -5613,8 +6839,8 @@ diff --git a/src/main.rs b/src/main.rs
 +    },
 +    Plugin {
 +        name: "rust-shortcuts",
-+        title: Tr("Горячие клавиши", "Shortcuts", "Shortcuts", "Shortcuts", "Shortcuts"), desc: Tr("Редактор сочетаний клавиш WinRust.", "WinRust shortcut editor.", "WinRust shortcut editor.", "WinRust shortcut editor.", "WinRust shortcut editor."),
-+        warn: Tr("Редактор сочетаний клавиш WinRust.", "WinRust shortcut editor.", "WinRust shortcut editor.", "WinRust shortcut editor.", "WinRust shortcut editor."), group: APPS,
++        title: Tr("Горячие клавиши", "Shortcuts", "Shortcuts", "Shortcuts", "Shortcuts"), desc: Tr("Редактор сочетаний клавиш Wisp.", "Wisp shortcut editor.", "Wisp shortcut editor.", "Wisp shortcut editor.", "Wisp shortcut editor."),
++        warn: Tr("Редактор сочетаний клавиш Wisp.", "Wisp shortcut editor.", "Wisp shortcut editor.", "Wisp shortcut editor.", "Wisp shortcut editor."), group: APPS,
 +        installed: || installed("rust-shortcuts"),
 +        actions: Some((|| add_files("rust-shortcuts"), || remove_files("rust-shortcuts"))),
 +        bulk: true, settings: false, glyph: "\u{E765}",
@@ -5776,7 +7002,7 @@ diff --git a/src/main.rs b/src/main.rs
      }
  }
  // Initialized when the window opens. Refreshing installed state preserves the user's checkbox choices.
-@@ -255,28 +220,8 @@
+@@ -255,28 +221,8 @@
  
  fn main() {
      let args: Vec<String> = winrust_common::launch::args().skip(1).collect();
@@ -5807,7 +7033,7 @@ diff --git a/src/main.rs b/src/main.rs
      refresh();
      reset_selection();
      unsafe {
-@@ -288,18 +233,16 @@
+@@ -288,18 +234,16 @@
          let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: cls.as_ptr(), ..zeroed() };
          RegisterClassW(&wc);
          let s = ui::scale();
@@ -5834,6 +7060,315 @@ diff --git a/src/main.rs b/src/main.rs
          DwmSetWindowAttribute(hwnd, 20, &1i32 as *const i32 as *const _, 4); // dark title bar
          DwmSetWindowAttribute(hwnd, 35, &ui::HEAD as *const u32 as *const _, 4); // caption colour = the header's (Win11; ignored on Win10)
          let mut m: MSG = zeroed();
+diff --git a/src/preferences.rs b/src/preferences.rs
+new file mode 100644
+--- /dev/null
++++ b/src/preferences.rs
+@@ -0,0 +1,304 @@
++//! Wisp Windows Preferences. Windows remains the only source of truth. A
++//! profile describes the current switches; it is never saved or re-applied.
++use crate::wide;
++use std::ptr::null_mut;
++use windows_sys::Win32::{
++    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HWND},
++    System::Registry::{HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD, RegGetValueW, RegSetKeyValueW},
++    UI::{Shell::{SHELLSTATEA, SHGetSetSettings, SSF_ICONSONLY}, WindowsAndMessaging::*},
++};
++
++const ADVANCED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
++const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
++const DWM: &str = r"Software\Microsoft\Windows\DWM";
++
++#[derive(Clone, Copy)]
++enum Effect {
++    Flag(u32, u32),  // the setter takes its Boolean in pvParam
++    Param(u32, u32), // the setter takes its Boolean in uiParam
++    Animation,
++    Shell(&'static str, &'static str),
++}
++
++pub const COUNT: usize = 17;
++const EFFECTS: [Effect; COUNT] = [
++    Effect::Flag(SPI_GETCLIENTAREAANIMATION, SPI_SETCLIENTAREAANIMATION),
++    Effect::Animation,
++    Effect::Shell(ADVANCED, "TaskbarAnimations"),
++    Effect::Flag(SPI_GETMENUANIMATION, SPI_SETMENUANIMATION),
++    Effect::Flag(SPI_GETTOOLTIPANIMATION, SPI_SETTOOLTIPANIMATION),
++    Effect::Flag(SPI_GETSELECTIONFADE, SPI_SETSELECTIONFADE),
++    Effect::Flag(SPI_GETCOMBOBOXANIMATION, SPI_SETCOMBOBOXANIMATION),
++    Effect::Flag(SPI_GETLISTBOXSMOOTHSCROLLING, SPI_SETLISTBOXSMOOTHSCROLLING),
++    Effect::Param(SPI_GETFONTSMOOTHING, SPI_SETFONTSMOOTHING),
++    Effect::Param(SPI_GETDRAGFULLWINDOWS, SPI_SETDRAGFULLWINDOWS),
++    Effect::Flag(SPI_GETDROPSHADOW, SPI_SETDROPSHADOW),
++    Effect::Flag(SPI_GETCURSORSHADOW, SPI_SETCURSORSHADOW),
++    Effect::Shell(PERSONALIZE, "EnableTransparency"),
++    Effect::Shell(ADVANCED, "IconsOnly"),
++    Effect::Shell(ADVANCED, "ListviewAlphaSelect"),
++    Effect::Shell(ADVANCED, "ListviewShadow"),
++    Effect::Shell(DWM, "EnableAeroPeek"),
++];
++
++pub type Values = [bool; COUNT];
++pub type Snapshot = [Option<bool>; COUNT];
++// Same ordering and choices as Wisp's StylePresets.Values. The optimized
++// preset retains the three main animations, text, dragging and desktop features.
++const OPTIMIZED: Values = [
++    true, true, true, false, false, false, false, false,
++    true, true, false, false, true,
++    true, true, true, true,
++];
++pub const PROFILES: [Values; 3] = [[true; COUNT], OPTIMIZED, [false; COUNT]];
++
++pub fn names() -> [&'static str; 3] {
++    [t!("Максимальное качество", "Full quality"), t!("Оптимизированный", "Optimized"),
++     t!("Максимальное быстродействие", "Full performance")]
++}
++
++pub fn detect(current: Snapshot) -> Option<usize> {
++    PROFILES.iter().position(|p| p.map(Some) == current)
++}
++
++pub fn labels() -> [&'static str; COUNT] {
++    [
++        t!("Анимации элементов управления", "Animate controls inside windows"),
++        t!("Сворачивание и разворачивание окон", "Animate minimizing and maximizing"),
++        t!("Анимации панели задач Windows", "Windows taskbar animations"),
++        t!("Анимация меню", "Animate menus"),
++        t!("Анимация подсказок", "Animate tooltips"),
++        t!("Затухание пунктов меню", "Fade out selected menu items"),
++        t!("Раскрытие списков", "Slide open combo boxes"),
++        t!("Плавная прокрутка списков", "Smooth scrolling in list boxes"),
++        t!("Сглаживание шрифтов", "Smooth screen fonts"),
++        t!("Содержимое окон при перетаскивании", "Show window contents while dragging"),
++        t!("Тени окон Windows", "Windows drop shadows"),
++        t!("Тень указателя мыши", "Mouse pointer shadow"),
++        t!("Эффекты прозрачности", "Transparency effects"),
++        t!("Эскизы вместо значков", "Show thumbnails instead of icons"),
++        t!("Полупрозрачная область выделения", "Translucent selection rectangle"),
++        t!("Тени подписей значков", "Icon label shadows"),
++        t!("Предпросмотр Peek", "Enable Peek"),
++    ]
++}
++
++pub fn hints() -> [&'static str; COUNT] {
++    [
++        t!("Переходы в интерфейсе Windows и приложений", "Transitions in Windows and apps"),
++        t!("Включая восстановление окна", "Includes restoring a window"),
++        t!("Включая индикаторы активности", "Includes activity indicators"),
++        t!("Сохраняет выбранный в Windows способ появления", "Keeps the current fade or slide style"),
++        t!("Плавное появление при наведении", "Fade or slide into view on hover"),
++        t!("После выбора команды", "After clicking a command"),
++        t!("Плавное открытие выпадающих списков", "Animate the dropdown opening"),
++        t!("Для стандартных списков Windows", "For native Windows list controls"),
++        t!("Сохраняет выбранный способ сглаживания", "Keeps the current font smoothing method"),
++        t!("Перемещает всё окно вместе с рамкой", "Moves the window with its frame"),
++        t!("Для стандартных всплывающих окон", "For supported native popups"),
++        t!("Зависит от выбранного курсора", "Depends on the active cursor"),
++        t!("Полупрозрачный фон областей Windows", "Translucent Windows surfaces"),
++        t!("Предпросмотр файлов в Проводнике Windows", "File previews in Windows Explorer"),
++        t!("Заливка внутри рамки выделения", "Fill the selection outline"),
++        t!("Повышает контраст текста на фоне обоев", "Improves contrast against the wallpaper"),
++        t!("При наведении на эскиз на панели задач Windows", "Hover over a Windows taskbar thumbnail"),
++    ]
++}
++
++fn shell_value(name: &str, status: u32, raw: u32) -> Option<bool> {
++    match status {
++        ERROR_SUCCESS => Some((raw != 0) ^ (name == "IconsOnly")),
++        // All six options default to enabled. The stored default of IconsOnly is zero.
++        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Some(true),
++        _ => None,
++    }
++}
++
++/// Read the current user's settings without creating registry entries or applying a preset.
++pub fn read() -> Snapshot {
++    std::array::from_fn(read_one)
++}
++
++pub fn read_one(index: usize) -> Option<bool> {
++    read_effect(*EFFECTS.get(index)?)
++}
++
++fn read_effect(effect: Effect) -> Option<bool> {
++    unsafe {
++        match effect {
++            Effect::Shell(key, name) => {
++                let (mut raw, mut n) = (0u32, 4u32);
++                let rc = RegGetValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr(),
++                    RRF_RT_REG_DWORD, null_mut(), (&mut raw as *mut u32).cast(), &mut n);
++                shell_value(name, rc, raw)
++            }
++            Effect::Animation => {
++                let mut info = ANIMATIONINFO { cbSize: size_of::<ANIMATIONINFO>() as u32, iMinAnimate: 0 };
++                let ok = SystemParametersInfoW(SPI_GETANIMATION, info.cbSize, (&mut info as *mut ANIMATIONINFO).cast(), 0);
++                (ok != 0).then_some(info.iMinAnimate != 0)
++            }
++            Effect::Flag(get, _) | Effect::Param(get, _) => {
++                let mut on = 0i32;
++                let ok = SystemParametersInfoW(get, 0, (&mut on as *mut i32).cast(), 0);
++                (ok != 0).then_some(on != 0)
++            }
++        }
++    }
++}
++
++fn icons_only(flags: i32, thumbnails: bool) -> i32 {
++    // SHELLSTATE.fIconsOnly is the fifth bit in its second group of flags.
++    if thumbnails { flags & !16 } else { flags | 16 }
++}
++
++fn write(effect: Effect, on: bool) -> bool {
++    let flags = SPIF_UPDATEINIFILE | SPIF_SENDCHANGE;
++    unsafe {
++        match effect {
++            Effect::Animation => {
++                let mut info = ANIMATIONINFO { cbSize: size_of::<ANIMATIONINFO>() as u32, iMinAnimate: i32::from(on) };
++                SystemParametersInfoW(SPI_SETANIMATION, info.cbSize, (&mut info as *mut ANIMATIONINFO).cast(), flags) != 0
++            }
++            Effect::Flag(_, set) => SystemParametersInfoW(set, 0, usize::from(on) as *mut _, flags) != 0,
++            Effect::Param(_, set) => SystemParametersInfoW(set, u32::from(on), null_mut(), flags) != 0,
++            Effect::Shell(key, name) => {
++                let value = u32::from(on ^ (name == "IconsOnly"));
++                if RegSetKeyValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr(),
++                    REG_DWORD, (&value as *const u32).cast(), 4) != ERROR_SUCCESS { return false; }
++                if name == "IconsOnly" {
++                    let mut shell = SHELLSTATEA::default();
++                    SHGetSetSettings(&mut shell, SSF_ICONSONLY, 0);
++                    shell._bitfield2 = icons_only(shell._bitfield2, on);
++                    SHGetSetSettings(&mut shell, SSF_ICONSONLY, 1);
++                }
++                true
++            }
++        }
++    }
++}
++
++fn areas(name: &str) -> &'static [&'static str] {
++    match name {
++        "EnableTransparency" => &["Personalize", "ImmersiveColorSet"],
++        "TaskbarAnimations" => &["TraySettings", "Advanced", "VisualEffects", "WindowMetrics"],
++        "EnableAeroPeek" => &["DWM", "VisualEffects"],
++        _ => &["Advanced", "ShellState"],
++    }
++}
++
++// Broadcast only after a user action. Deduplicate areas for a whole preset and
++// keep a slow or suspended application from blocking the settings window.
++fn notify(hwnd: HWND, changed: &[&'static str]) {
++    if changed.is_empty() { return; }
++    if changed.contains(&"ListviewShadow") {
++        unsafe {
++            let msg = RegisterWindowMessageW(wide("WinRustDeskShadowChanged").as_ptr());
++            if msg != 0 { PostMessageW(HWND_BROADCAST, msg, hwnd as usize, 0); }
++        }
++    }
++    let mut batch = Vec::new();
++    for name in changed {
++        for &section in areas(name) {
++            if !batch.contains(&section) { batch.push(section); }
++        }
++    }
++    let _ = std::thread::Builder::new().name("visual-effects".into()).spawn(move || {
++        for section in batch {
++            let section = wide(section);
++            unsafe {
++                SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, section.as_ptr() as isize,
++                    SMTO_ABORTIFHUNG, 200, null_mut());
++            }
++        }
++    });
++}
++
++// A missing target is an untouched row. An unreadable current value must
++// never be overwritten, even if the user selected an entire profile.
++fn pending(current: Snapshot, changes: Snapshot) -> impl Iterator<Item = (usize, bool)> {
++    (0..COUNT).filter_map(move |i| {
++        let on = changes[i]?;
++        (current[i]? != on).then_some((i, on))
++    })
++}
++
++fn retained(current: Snapshot, changes: Snapshot) -> bool {
++    changes.iter().zip(current).all(|(&want, got)| want.is_none() || want == got)
++}
++
++/// Only explicit changes are written. Call read() after applying, including
++/// on a partial failure, so the UI shows the values Windows actually kept.
++pub fn apply(hwnd: HWND, changes: Snapshot) -> Result<(), &'static str> {
++    let current = read();
++    if retained(current, changes) { return Ok(()); }
++    let mut changed = Vec::new();
++    let mut ok = true;
++    for (i, on) in pending(current, changes) {
++        if !write(EFFECTS[i], on) {
++            ok = false;
++        } else if let Effect::Shell(_, name) = EFFECTS[i] {
++            changed.push(name);
++        }
++    }
++    notify(hwnd, &changed);
++    if ok && retained(read(), changes) { Ok(()) } else {
++        Err(t!("Windows сохранила не все изменения", "Windows could not apply all selected changes"))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn profiles_match_wisp_and_custom_is_read_only() {
++        for (i, profile) in PROFILES.into_iter().enumerate() {
++            assert_eq!(detect(profile.map(Some)), Some(i));
++            assert_eq!(pending(profile.map(Some), profile.map(Some)).count(), 0);
++        }
++        let optimized: Vec<_> = OPTIMIZED.iter().enumerate().filter_map(|(i, &on)| on.then_some(i)).collect();
++        assert_eq!(optimized, [0, 1, 2, 8, 9, 12, 13, 14, 15, 16]);
++        let mut unknown = OPTIMIZED.map(Some);
++        unknown[3] = None;
++        assert_eq!(detect(unknown), None);
++        assert!(!pending(unknown, PROFILES[0].map(Some)).any(|(i, _)| i == 3));
++        unknown[3] = Some(true);
++        assert_eq!(detect(unknown), None);
++    }
++
++    #[test]
++    fn registry_defaults_inversion_and_shell_mask() {
++        assert_eq!(shell_value("IconsOnly", ERROR_FILE_NOT_FOUND, 0), Some(true));
++        assert_eq!(shell_value("IconsOnly", ERROR_SUCCESS, 1), Some(false));
++        assert_eq!(shell_value("ListviewShadow", ERROR_SUCCESS, 0), Some(false));
++        assert_eq!(shell_value("EnableTransparency", 5, 1), None);
++        for before in [0, -1, 0x7654_3210] {
++            for thumbnails in [false, true] {
++                let after = icons_only(before, thumbnails);
++                assert_eq!(after & !16, before & !16);
++                assert_eq!(after & 16 == 0, thumbnails);
++            }
++        }
++    }
++
++    #[test]
++    fn selective_apply_skips_unchanged_unreadable_and_unselected_rows() {
++        let mut current = [Some(false); COUNT];
++        current[3] = None;
++        current[5] = Some(true);
++        let mut changes = [None; COUNT];
++        changes[0] = Some(true);
++        changes[1] = Some(false);
++        changes[3] = Some(true);
++        changes[5] = Some(false);
++        assert_eq!(pending(current, changes).collect::<Vec<_>>(), [(0, true), (5, false)]);
++        assert!(!retained(current, changes));
++        current[0] = Some(true);
++        current[5] = Some(false);
++        assert!(!retained(current, changes));
++        changes[3] = None;
++        current[8] = Some(true);
++        assert!(retained(current, changes));
++        assert!(retained(current, [None; COUNT]));
++    }
++}
 diff --git a/src/selection.rs b/src/selection.rs
 --- a/src/selection.rs
 +++ b/src/selection.rs
@@ -6296,7 +7831,7 @@ diff --git a/src/ui/desk.rs b/src/ui/desk.rs
          (0, a) => (tf!("Установить ({a})", "Install ({a})", ar: "تثبيت ({a})", ja: "インストール ({a})", pt: "Instalar ({a})", zh: "安装（{a}）", es: "Instalar ({a})", de: "Installieren ({a})", fr: "Installer ({a})", tr: "Yükle ({a})", tw: "安裝（{a}）", uk: "Установити ({a})"), 0),
          (r, 0) => (tf!("Удалить ({r})", "Remove ({r})", ar: "إزالة ({r})", ja: "削除 ({r})", pt: "Remover ({r})", zh: "移除（{r}）", es: "Quitar ({r})", de: "Entfernen ({r})", fr: "Supprimer ({r})", tr: "Kaldır ({r})", tw: "移除（{r}）", uk: "Видалити ({r})"), 2),
          (r, a) => (tf!("Применить +{a} −{r}", "Apply +{a} −{r}", ar: "تطبيق +{a} −{r}", ja: "適用 +{a} −{r}", pt: "Aplicar +{a} −{r}", zh: "应用 +{a} −{r}", es: "Aplicar +{a} −{r}", de: "Anwenden +{a} −{r}", fr: "Appliquer +{a} −{r}", tr: "Uygula +{a} -{r}", tw: "套用 +{a} −{r}", uk: "Застосувати +{a} −{r}"), 0),
-@@ -118,165 +118,149 @@
+@@ -118,165 +118,151 @@
      }
  }
  
@@ -6420,9 +7955,10 @@ diff --git a/src/ui/desk.rs b/src/ui/desk.rs
 +    ui.brand_mark();
 +    let updating=s.upd&&s.page==0;
 +    let count=if updating{picked().len()}else if s.page==0{rows().filter(|&i|s.look(i).on).count()}else{rows().filter(|&i|INSTALLED[i].load(Relaxed)).count()};
-+    let label=if updating{t!("К обновлению","Updates")}else if s.page==0{t!("Выбрано","Selected")}else{t!("Установлено","Installed")};
++    let label=if updating{t!("Обновить","Updates")}else if s.page==0{t!("Выбрано","Selected")}else{t!("Установлено","Installed")};
 +    motion::header(ui,hover,count,if updating{updatable().filter(|&i|STALE[i].load(Relaxed)).count()}else{rows().count()},label);
 +
++    if effects::ACTIVE.get(){effects::paint(ui,hover);return;}
 +    if preview::ACTIVE.get()||motion::PALETTE.get(){
 +        preview::board(ui,hover);return;
 +    }
@@ -6470,7 +8006,8 @@ diff --git a/src/ui/desk.rs b/src/ui/desk.rs
 +            "photoview"=>(p.title.get(),t!("Просмотр снимков","Image viewer")),
 +            "rs-wallpaper"=>(p.title.get(),t!("Видео на рабочем столе","Video playback")),
 +            "wintools"=>(p.title.get(),t!("Утилиты Windows","Windows utilities")),
-+            _=>(p.title.get(),t!("Сочетания клавиш","Key bindings"))
++            "rust-shortcuts"=>("Wisp Shortcuts",t!("Сочетания клавиш","Key bindings")),
++            _=>(p.title.get(),p.desc.get())
 +        };
 +        let state=if p.name=="wisp" && !INSTALLED[i].load(Relaxed) && s.upd && l.on {Some((t!("Будет установлен","Will be installed"),false))}else if s.page==0 && !s.upd && STALE[i].load(Relaxed)&&!bad{Some((t!("Обновление","Update available"),false))}
 +            else if s.page!=0||s.upd||bad{l.word}else{None};
@@ -6592,7 +8129,7 @@ diff --git a/src/ui/draw.rs b/src/ui/draw.rs
      pub(crate) s: f32,
  }
  impl Ui {
-+    /// The small disc is a live shader. The shell icon stays static.
++    /// The mark follows the accent while its silhouette remains fixed.
 +    /// Draw the original wordmark as a winding path so counters remain open at any DPI.
 +    pub(crate) unsafe fn brand_mark(&self) {
 +        use windows_sys::Win32::{Graphics::GdiPlus::{GdipCreatePath2,FillModeWinding}, System::LibraryLoader::GetModuleHandleW};
@@ -6710,118 +8247,277 @@ diff --git a/src/ui/draw.rs b/src/ui/draw.rs
          _ => rgb(142, 142, 147),
      }
  }
+diff --git a/src/ui/effects.rs b/src/ui/effects.rs
+new file mode 100644
+--- /dev/null
++++ b/src/ui/effects.rs
+@@ -0,0 +1,234 @@
++//! Draft Windows Preferences. Only the explicit Apply button calls a Windows setter.
++use super::*;
++use crate::preferences::{self as prefs, COUNT, Snapshot};
++
++pub const TAB: usize = 18;
++const PROFILE: usize = 200;
++const FIRST: usize = PROFILE+3;
++const RESET: usize = FIRST+COUNT;
++const COMMIT: usize = RESET+1;
++
++#[derive(Clone, Copy)]
++struct Draft {
++    live: Snapshot,
++    changes: Snapshot,
++    message: Option<&'static str>,
++    focus: Option<usize>,
++}
++impl Draft {
++    const EMPTY: Self = Self {live:[None;COUNT],changes:[None;COUNT],message:None,focus:None};
++    fn values(self)->Snapshot{
++        std::array::from_fn(|i|self.changes[i].or(self.live[i]))
++    }
++    fn count(self)->usize{self.changes.iter().flatten().count()}
++    fn update(&mut self, live:Snapshot){
++        self.live=live;
++        for (value,change) in live.into_iter().zip(&mut self.changes){
++            if value.is_none() || value==*change {*change=None;}
++        }
++    }
++    fn choose(&mut self, i:usize, next:bool){
++        if let Some(old)=self.changes[i].or(self.live[i]){
++            if old!=next{motion::effect(i,old);}
++            self.changes[i]=(self.live[i]!=Some(next)).then_some(next);
++        }
++    }
++}
++thread_local!{
++    pub static ACTIVE: Cell<bool>=const{Cell::new(false)};
++    static STATE:Cell<Draft>=const{Cell::new(Draft::EMPTY)};
++    static WRITING:Cell<bool>=const{Cell::new(false)};
++}
++pub fn enter(){
++    refresh();
++    let mut s=STATE.get();
++    s.focus=None;
++    s.message=None;
++    STATE.set(s);
++}
++pub fn refresh(){
++    if WRITING.get(){return;}
++    let mut s=STATE.get();
++    s.update(prefs::read());
++    STATE.set(s);
++}
++pub fn handles(id:usize)->bool{(PROFILE..=COMMIT).contains(&id)}
++fn card(i:usize)->Box4{
++    let x=24.+314.*i as f32;
++    [x,96.,x+304.,165.]
++}
++fn row(i:usize)->Box4{
++    let x=24.+314.*(i/6) as f32;
++    let y=210.+62.*(i%6) as f32;
++    [x,y,x+304.,y+54.]
++}
++pub fn hit(inside:impl Fn(Box4)->bool)->Option<usize>{
++    if WRITING.get(){return None;}
++    let s=STATE.get();
++    for i in 0..3{if inside(card(i)){return Some(PROFILE+i);}}
++    for i in 0..COUNT{if inside(row(i)) && s.live[i].is_some(){return Some(FIRST+i);}}
++    if s.count()>0 && inside(row(COUNT)){return Some(RESET);}
++    if inside(primary_box()){return Some(if s.count()>0{COMMIT}else{motion::DONE});}
++    None
++}
++pub unsafe fn activate(h:HWND,id:usize){
++    if WRITING.get(){return;}
++    let mut s=STATE.get();
++    if HOVER.get().is_some(){s.focus=None;}
++    s.message=None;
++    if (PROFILE..FIRST).contains(&id){
++        for (i,v) in prefs::PROFILES[id-PROFILE].into_iter().enumerate(){s.choose(i,v);}
++    }else if (FIRST..RESET).contains(&id){
++        let i=id-FIRST;
++        if let Some(on)=s.values()[i]{s.choose(i,!on);}
++    }else if id==RESET{
++        let live=prefs::read();
++        for (i,v) in live.into_iter().enumerate(){if let Some(value)=v{s.choose(i,value);}}
++        s.changes=[None;COUNT];
++        s.live=live;
++        s.focus=None;
++    }else if id==COMMIT && s.count()>0 {
++        WRITING.set(true);
++        let result=prefs::apply(h,s.changes);
++        s.update(prefs::read());
++        s.message=Some(match result {
++            Ok(())=>t!("Параметры Windows сохранены","Windows preferences saved"),
++            Err(e)=>e,
++        });
++        s.focus=None;
++        WRITING.set(false);
++    }
++    STATE.set(s);
++    motion::kick(h);
++    InvalidateRect(h,null(),0);
++}
++// Tab traverses profiles, enabled effects and the two actions. Arrow keys
++// move spatially within the three columns. Focus never commits a draft.
++pub unsafe fn key(h:HWND,k:u16)->bool{
++    if WRITING.get(){return true;}
++    if k==VK_ESCAPE {preview::select(h,preview::COMPONENTS);return true;}
++    let mut s=STATE.get();
++    let mut ids:Vec<_>=(PROFILE..FIRST).collect();
++    ids.extend((0..COUNT).filter(|&i|s.live[i].is_some()).map(|i|FIRST+i));
++    if s.count()>0{ids.push(RESET);ids.push(COMMIT);}else{ids.push(motion::DONE);}
++    let from=s.focus.and_then(|v|ids.iter().position(|&id|id==v));
++    let next=match k{
++        VK_TAB|VK_DOWN|VK_UP=>{
++            let back=k==VK_UP || (k==VK_TAB && GetKeyState(VK_SHIFT as i32)<0);
++            if back{(from.unwrap_or(0)+ids.len()-1)%ids.len()}else{from.map_or(0,|i|(i+1)%ids.len())}
++        }
++        VK_LEFT|VK_RIGHT=>{
++            let dir=if k==VK_LEFT{2}else{1};
++            let id=s.focus.unwrap_or(PROFILE);
++            let aim=if id<FIRST || id>RESET{PROFILE+(id.saturating_sub(PROFILE)+dir)%3}
++                else{FIRST+(id-FIRST+dir*6)%18};
++            ids.iter().position(|&i|i==aim).unwrap_or(from.unwrap_or(0))
++        }
++        VK_SPACE|VK_RETURN=>{
++            if let Some(pos)=from{
++                HOVER.set(None);
++                let id=ids[pos];
++                if id==motion::DONE{preview::select(h,preview::COMPONENTS);}else{activate(h,id);}
++            }
++            return true;
++        }
++        _=>return false,
++    };
++    s.focus=Some(ids[next]);STATE.set(s);
++    HOVER.set(None);InvalidateRect(h,null(),0);true
++}
++
++fn short_names()->[&'static str;COUNT]{
++    [
++        t!("Элементы управления","Control animations"),
++        t!("Сворачивание и разворот","Minimize and restore"),
++        t!("Панель задач Windows","Windows taskbar"),
++        t!("Появление меню","Menu transitions"),
++        t!("Всплывающие подсказки","Tooltip transitions"),
++        t!("Затухание пунктов меню","Menu item fade"),
++        t!("Раскрытие списков","Dropdown animation"),
++        t!("Плавная прокрутка","Smooth scrolling"),
++        t!("Сглаживание шрифтов","Font smoothing"),
++        t!("Содержимое при переносе","Contents while dragging"),
++        t!("Тени окон","Window shadows"),
++        t!("Тень курсора","Pointer shadow"),
++        t!("Эффекты прозрачности","Transparency"),
++        t!("Эскизы файлов","File thumbnails"),
++        t!("Прозрачное выделение","Translucent selection"),
++        t!("Тени подписей значков","Icon label shadows"),
++        t!("Предпросмотр окон","Desktop Peek"),
++    ]
++}
++pub unsafe fn paint(u:&Ui,hover:Option<usize>){
++    let s=STATE.get();
++    let values=s.values();
++    let accent=cursor::accent();
++    let ink=motion::contrast(accent);
++    let active=prefs::detect(values);
++    let count=s.count();
++    let hot=hover.or(s.focus);
++    let left=DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS;
++    let mid=DT_CENTER|DT_SINGLELINE|DT_VCENTER;
++    let face=winrust_common::style::icon_face();
++    let gray=preview::GRAY;
++    let halo=|id,b:Box4|{
++        if hover.is_none() && s.focus==Some(id){
++            u.shape([b[0]-2.,b[1]-2.,b[2]+2.,b[3]+2.],18.,argb(accent,220));
++            u.shape(b,16.,argb(rgb(30,30,41),255));
++        }
++    };
++    let summary=[t!("Все эффекты Windows","All visual effects"),t!("Плавные окна и чёткий текст","Core motion and clear text"),t!("Отключить все эффекты","Turn all effects off")];
++    for (i,name) in prefs::names().into_iter().enumerate(){
++        let b=card(i);
++        let [x,y,r,d]=b;
++        let id=PROFILE+i;
++        let selected=active==Some(i);
++        halo(id,b);
++        let tone=if selected{ink}else{TEXT};
++        let glow=motion::warmth(id);
++        if selected{u.gel(b,17.,accent,glow);}
++        else{u.shape(b,17.,argb(TEXT,24+(18.*glow)as u8));}
++        let cy=(y+d)*0.5;
++        let circle=[x+14.,cy-18.,x+50.,cy+18.];
++        u.shape(circle,18.,if selected{argb(ink,32)}else{argb(accent,48)});
++        u.text_in(["\u{E771}","\u{E9E9}","\u{EC4A}"][i],circle,17.,400,
++            if selected{ink}else{lerp(accent,TEXT,0.47)},mid,face);
++        u.text(name,[x+62.,y+8.,r-10.,y+36.],if name.chars().count()>26{13.}else{14.},600,tone,left);
++        u.text(summary[i],[x+62.,y+34.,r-10.,d-8.],12.5,400,if selected{lerp(ink,accent,0.18)}else{gray},left);
++    }
++    for (i,name) in [t!("Анимации","Motion"),t!("Окна и элементы","Windows and controls"),t!("Рабочий стол","Desktop")].into_iter().enumerate(){
++        let x=card(i)[0];
++        u.text(name,[x+3.,170.,x+299.,207.],15.,600,TEXT,left);
++    }
++    for (i,name) in short_names().into_iter().enumerate(){
++        let id=FIRST+i;
++        let b=row(i);
++        let [x,y,r,d]=b;
++        let change=s.changes[i].is_some();
++        halo(id,b);
++        let fade=(motion::warmth(id)*21.)as u8;
++        u.shape(b,15.,argb(if change{accent}else{TEXT},(if change{49}else{19})+fade));
++        u.text(name,[x+16.,y,r-if values[i].is_some(){68.}else{103.},d],13.5,500,if values[i].is_some(){TEXT}else{gray},left);
++        let sw=[r-56.,y+15.,r-14.,d-15.];
++        if let Some(on)=values[i]{switch(u,sw,on,false,motion::EFFECT+i);}
++        else{u.text(t!("Недоступно","Unavailable"),[r-99.,y,r-10.,d],11.5,400,gray,mid);}
++    }
++    let reset=row(COUNT);
++    halo(RESET,reset);
++    u.shape(reset,15.,argb(TEXT,if count==0{9}else{25+(motion::warmth(RESET)*18.)as u8}));
++    u.text(t!("Отменить изменения","Discard changes"),reset,13.5,500,if count==0{lerp(gray,BG,0.44)}else{TEXT},mid);
++    let over=hot.filter(|i|(FIRST..RESET).contains(i)).map(|i|i-FIRST);
++    let title=if let Some(i)=over{prefs::labels()[i]}else if let Some(msg)=s.message{msg}
++        else if count>0{t!("Есть несохранённые изменения","Unsaved changes")}
++        else if active.is_none(){t!("Свои параметры Windows","Custom Windows preferences")}
++        else{t!("Параметры Windows","Windows preferences")};
++    let note=if let Some(i)=over{prefs::hints()[i]}
++        else if count>0{t!("Применятся только изменённые параметры этой учётной записи","Only changed preferences will be applied to this account")}
++        else{t!("Выберите профиль или настройте отдельные эффекты","Choose a preset or adjust individual effects")};
++    u.text(title,[26.,601.,736.,629.],14.,600,TEXT,left);
++    u.text(note,[26.,626.,736.,651.],13.,400,gray,left);
++    let id=if count>0{COMMIT}else{motion::DONE};
++    halo(id,primary_box());
++    button(u,primary_box(),if count>0{t!("Применить","Apply")}else{t!("Готово","Done")},0,hot==Some(id));
++}
++
 diff --git a/src/ui/emblem.rs b/src/ui/emblem.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/ui/emblem.rs
-@@ -0,0 +1,108 @@
-+//! Recompose just the emblem, always against a clean sample of the glass.
-+//! The wordmark, tabs and text layer do not participate in the frame clock.
+@@ -0,0 +1,28 @@
++//! Cache the transparent artwork by accent and physical size. GDI composites
++//! it with the current glass when the window is painted.
 +use super::*;
-+use std::{cell::RefCell, time::{Duration,Instant}};
-+use crate::ui::{pearl,prism};
-+const PERIOD:Duration=Duration::from_nanos(16_666_667);
-+struct Disc {
-+    x:i32,y:i32,n:i32,
-+    glass:Surface, layer:Surface,
-+    last:Option<(u32,f32)>,
-+    pixels:Vec<u8>,
-+}
++use crate::ui::pearl;
++
 +thread_local! {
-+    static DISC:RefCell<Option<Disc>>=const{RefCell::new(None)};
-+    static OWNER:Cell<HWND>=const{Cell::new(null_mut())};
-+    static TIMER:Cell<Option<(Instant,Instant)>>=const{Cell::new(None)};
-+    static PHASE:Cell<f64>=const{Cell::new(0.)};
++    static MARK:std::cell::RefCell<Option<(u32,Surface)>>=const{std::cell::RefCell::new(None)};
 +}
-+unsafe fn arm(h:HWND,now:Instant,due:Instant){
-+    let ms=due.saturating_duration_since(now).as_millis().clamp(10,17) as u32;
-+    TIMER.set((SetTimer(h,9,ms,None)!=0).then_some((now,due)));
-+}
-+// A modal sheet always opens and closes with a repaint. Stop the timer
-+// altogether while covered and resume from the last displayed pose.
-+unsafe fn sync(h:HWND){
-+    if h.is_null(){return;}
-+    if !motion::enabled() || IsIconic(h)!=0 || IsWindowVisible(h)==0 ||
-+        DIALOG.with_borrow(|d|d.is_some()) || SETTINGS.get().is_some(){
-+        if TIMER.take().is_some(){KillTimer(h,9);}
-+        if !motion::enabled(){PHASE.set(0.);}
-+    }else if TIMER.get().is_none(){
-+        let now=Instant::now();
-+        arm(h,now,now+PERIOD);
-+    }
-+}
-+pub(crate) unsafe fn schedule(h:HWND){
-+    OWNER.set(h);
-+    // WM_SIZE and WM_SHOWWINDOW may already have cancelled timer 9.
-+    KillTimer(h,9);TIMER.set(None);
-+    sync(h);
-+}
-+pub(crate) unsafe fn stop(h:HWND){
-+    KillTimer(h,9);TIMER.set(None);PHASE.set(0.);OWNER.set(null_mut());DISC.take();
-+}
-+impl Disc{
-+    unsafe fn compose(&mut self){
-+        let size=self.n as usize;
-+        let accent=cursor::accent();
-+        let time=PHASE.get() as f32;
-+        if self.last!=Some((accent,time)){
-+            self.pixels=prism::shade(size,accent,time).unwrap_or_else(||pearl::shade(size,accent,time));
-+            self.last=Some((accent,time));
-+        }
-+        // GDI batches BitBlt. Drain it before reading or reusing either DIB.
-+        GdiFlush();
-+        let bg=std::slice::from_raw_parts(self.glass.bits,size*size*4);
-+        let dst=std::slice::from_raw_parts_mut(self.layer.bits,size*size*4);
-+        for ((d,b),p) in dst.chunks_exact_mut(4).zip(bg.chunks_exact(4)).zip(self.pixels.chunks_exact(4)){
-+            let inv=255-p[3] as u16;
-+            for i in 0..3{d[i]=p[i].saturating_add(((b[i] as u16*inv+127)/255) as u8);}
-+            d[3]=255;
-+        }
-+    }
-+    unsafe fn copy(&self,dc:HDC){
-+        BitBlt(dc,self.x,self.y,self.n,self.n,self.layer.dc,0,0,SRCCOPY);
-+    }
-+}
++
++pub(crate) fn release(){MARK.take();}
++
 +pub(crate) unsafe fn draw(dc:HDC,x:i32,y:i32,n:i32)->bool{
 +    if !(1..=512).contains(&n){return false;}
-+    sync(OWNER.get());
-+    DISC.with_borrow_mut(|slot|{
-+        if slot.as_ref().is_none_or(|v|v.n!=n){
-+            let glass=Surface::new(dc,n,n);
++    let accent=cursor::accent();
++    MARK.with_borrow_mut(|slot|{
++        if slot.as_ref().is_none_or(|(color,layer)|*color!=accent || layer.w!=n){
 +            let layer=Surface::new(dc,n,n);
-+            if glass.bits.is_null()||layer.bits.is_null(){return false;}
-+            *slot=Some(Disc{x,y,n,glass,layer,last:None,pixels:Vec::new()});
++            if layer.bits.is_null() || layer.dc.is_null(){return false;}
++            let pixels=pearl::shade(n as usize,accent);
++            std::ptr::copy_nonoverlapping(pixels.as_ptr(),layer.bits,pixels.len());
++            *slot=Some((accent,layer));
 +        }
-+        let v=slot.as_mut().unwrap();
-+        v.x=x;v.y=y;
-+        if BitBlt(v.glass.dc,0,0,n,n,dc,x,y,SRCCOPY)==0{return false;}
-+        v.compose();
-+        v.copy(dc);
-+        true
++        let layer=&slot.as_ref().unwrap().1;
++        GdiAlphaBlend(dc,x,y,n,n,layer.dc,0,0,n,n,BLENDFUNCTION{
++            BlendOp:AC_SRC_OVER as u8,BlendFlags:0,SourceConstantAlpha:255,AlphaFormat:AC_SRC_ALPHA as u8,
++        })!=0
 +    })
-+}
-+pub(crate) unsafe fn frame(hwnd:HWND){
-+    if OWNER.get()!=hwnd{return;}
-+    sync(hwnd);
-+    let Some((last,due))=TIMER.get() else{return;};
-+    let now=Instant::now();
-+    if now+Duration::from_millis(1)<due{return;}
-+    // Correct millisecond timer drift without quantising shader time or
-+    // replaying missed frames after a busy UI thread.
-+    let next=if now>=due+PERIOD{now+PERIOD}else{due+PERIOD};
-+    arm(hwnd,now,next);
-+    PHASE.set((PHASE.get()+now.duration_since(last).as_secs_f64())%8.);
-+    DISC.with_borrow_mut(|slot|{
-+        if let Some(v)=slot{
-+            let dc=GetDC(hwnd);
-+            if !dc.is_null(){
-+                v.compose();
-+                v.copy(dc);
-+                animate(v.x,v.y,v.n,v.layer.dc);
-+                ReleaseDC(hwnd,dc);
-+            }
-+        }
-+    });
 +}
 diff --git a/src/ui/glass.rs b/src/ui/glass.rs
 new file mode 100644
@@ -6887,12 +8583,13 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
      if SETTINGS.get().is_some() {
          let (_, _, closeb) = settings_boxes(w);
          return if inside(switch_box(w)) { Some(ID_SWITCH) } else if inside(closeb) { Some(ID_CANCEL) } else { None };
-@@ -20,10 +24,15 @@
+@@ -20,10 +24,16 @@
      if BUSY.load(Relaxed) {
          return None;
      }
 +    if PAGE.get()==0{
 +        for (id,b) in preview::TABS{if inside(b){return Some(id);}}
++        if effects::ACTIVE.get(){return effects::hit(inside);}
 +        if preview::ACTIVE.get()||motion::PALETTE.get(){return preview::hit(inside);}
 +        if inside(preview::OPEN_WISP){return Some(preview::WISP);}
 +    }
@@ -6904,7 +8601,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
          return Some(ID_UPDATE);
      }
      let n_inst = rows().any(|i| INSTALLED[i].load(Relaxed));
-@@ -39,7 +48,7 @@
+@@ -39,7 +49,7 @@
              if !upd && n_inst && inside(rollback_box()) {
                  return Some(ID_ROLLBACK);
              }
@@ -6913,7 +8610,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
                  return Some(ID_SHORTCUTS);
              }
              if !upd && !n_inst && inside(wide_link_box()) {
-@@ -70,20 +79,6 @@
+@@ -70,20 +80,6 @@
  /// Runs `job` off the UI thread; its Ok/Err text becomes the status line and the done page follows. `which` = plugin
  /// index, n = rollback.
  pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
@@ -6934,13 +8631,14 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
      if id == ID_OK || id == ID_CANCEL {
          return close_dialog(hwnd, id == ID_OK);
      }
-@@ -91,17 +86,54 @@
+@@ -91,17 +87,55 @@
          return;
      }
      let repaint = || InvalidateRect(hwnd, null(), 0);
 +    if id==motion::MIN{ShowWindow(hwnd,SW_MINIMIZE);return;}
 +    if id==motion::CLOSE{PostMessageW(hwnd,WM_CLOSE,0,0);return;}
-+    if [preview::COMPONENTS,preview::WISP,motion::THEME,motion::DONE].contains(&id){
++    if effects::ACTIVE.get() && effects::handles(id){effects::activate(hwnd,id);return;}
++    if [preview::COMPONENTS,preview::WISP,motion::THEME,motion::DONE,effects::TAB].contains(&id){
 +        if (id==motion::DONE||id==preview::COMPONENTS)&&home().join("appearance.ini").is_file()&&cursor::pending(){
 +            if let Err(e)=cursor::persist().and_then(|_|cursor::recolor()){*MSG.lock().unwrap()=(e,false);}
 +        }
@@ -6991,7 +8689,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
          }
          (0, ID_UPD_PAGE) => {
              open_update_page();
-@@ -112,16 +144,11 @@
+@@ -112,16 +146,11 @@
              repaint();
          }
          (0, ID_TRY) => {
@@ -7011,7 +8709,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
              ok: t!("Удалить всё", "Remove all", ar: "إزالة الكل", ja: "すべて削除", pt: "Remover tudo", zh: "全部移除", es: "Quitar todo", de: "Alles entfernen", fr: "Tout supprimer", tr: "Hepsini kaldır", tw: "全部移除", uk: "Видалити все").into(),
              danger: true,
              act: Act::Rollback,
-@@ -146,7 +173,18 @@
+@@ -146,7 +175,18 @@
          (0, ID_MAIN) if UPD_ONLY.get() => {
              ask(hwnd, Dialog {
                  title: t!("Обновить выбранные?", "Update the selected?", ar: "هل تريد تحديث المحددة؟", ja: "選択したものを更新しますか?", pt: "Atualizar os selecionados?", zh: "更新所选项目？", es: "¿Actualizar lo seleccionado?", tw: "要更新所選項目嗎？", uk: "Оновити вибрані?").into(),
@@ -7031,7 +8729,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
                  ok: t!("Обновить", "Update", ar: "التحديث", ja: "更新", pt: "Atualizar", zh: "更新", es: "Actualizar", tw: "更新", uk: "Оновити").into(),
                  danger: false,
                  act: Act::UpdatePicked,
-@@ -163,15 +201,12 @@
+@@ -163,15 +203,12 @@
                      SELECTED[o].store(v, Relaxed);
                  }
                  DRAGGED.set(memory);
@@ -7048,7 +8746,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
              let mut text = String::new();
              if !add.is_empty() {
                  text.push_str(&tf!("Будет установлено: {}.", "To be installed: {}.", ar: "ستُثبّت: {}.", ja: "インストールされるもの: {}。", pt: "Serão instalados: {}.", zh: "将安装：{}。", es: "Se instalará: {}.", de: "Wird installiert: {}.", fr: "À installer : {}.", tr: "Yüklenecek: {}.", tw: "將安裝：{}。", uk: "Буде встановлено: {}.", names(&add)));
-@@ -180,24 +215,15 @@
+@@ -180,24 +217,15 @@
                  if !text.is_empty() {
                      text.push('\n');
                  }
@@ -7076,7 +8774,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
                  (t!("Удалить выбранное?", "Remove the selected?", ar: "هل تريد إزالة المحددة؟", ja: "選択したものを削除しますか?", pt: "Remover os selecionados?", zh: "移除所选项目？", es: "¿Quitar lo seleccionado?", de: "Auswahl entfernen?", fr: "Supprimer les éléments sélectionnés ?", tr: "Seçilenler kaldırılsın mı?", tw: "要移除選取的項目嗎？", uk: "Видалити вибране?"), t!("Удалить", "Remove", ar: "إزالة", ja: "削除", pt: "Remover", zh: "移除", es: "Quitar", de: "Entfernen", fr: "Supprimer", tr: "Kaldır", tw: "移除", uk: "Видалити"), true)
              } else if rm.is_empty() {
                  (t!("Установить выбранное?", "Install the selected?", ar: "هل تريد تثبيت المحددة؟", ja: "選択したものをインストールしますか?", pt: "Instalar os selecionados?", zh: "安装所选项目？", es: "¿Instalar lo seleccionado?", de: "Auswahl installieren?", fr: "Installer les éléments sélectionnés ?", tr: "Seçilenler yüklensin mi?", tw: "要安裝選取的項目嗎？", uk: "Установити вибране?"), t!("Установить", "Install", ar: "تثبيت", ja: "インストール", pt: "Instalar", zh: "安装", es: "Instalar", de: "Installieren", fr: "Installer", tr: "Yükle", tw: "安裝", ko: "설치", uk: "Установити"), false)
-@@ -206,12 +232,6 @@
+@@ -206,12 +234,6 @@
              };
              ask(hwnd, Dialog { title: title.into(), text, ok: ok.into(), danger, act: Act::InstallAll });
          }
@@ -7089,26 +8787,19 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
          (3, ID_BACK) => {
              reset_selection();
              MSG.lock().unwrap().0.clear();
-@@ -228,12 +248,34 @@
+@@ -228,12 +250,27 @@
  
  pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
      match msg {
++        WM_KEYDOWN if effects::ACTIVE.get() && effects::key(hwnd,wp as u16)=>return 0,
++        WM_SETFOCUS if effects::ACTIVE.get()=>{effects::refresh();InvalidateRect(hwnd,null(),0);}
 +        WM_KEYDOWN if (motion::PALETTE.get()||preview::ACTIVE.get())&&wp as u16==VK_ESCAPE=>{click(hwnd,motion::DONE);}
 +        WM_TIMER if wp==8=>preview::frame(hwnd),
-+        WM_TIMER if wp==9=>paint::emblem::frame(hwnd),
-+        WM_SIZE|WM_SHOWWINDOW=>{
-+            if (msg==WM_SIZE && wp==SIZE_MINIMIZED as usize)||(msg==WM_SHOWWINDOW && wp==0){
-+                KillTimer(hwnd,9);
-+            }else{
-+                paint::emblem::schedule(hwnd);
-+            }
-+            return DefWindowProcW(hwnd,msg,wp,lp);
-+        }
-+        WM_SETTINGCHANGE|WM_DWMCOLORIZATIONCOLORCHANGED=>{cursor::sample();if msg==WM_SETTINGCHANGE{motion::start(hwnd);}InvalidateRect(hwnd,null(),0);}
++        WM_SETTINGCHANGE|WM_DWMCOLORIZATIONCOLORCHANGED=>{if effects::ACTIVE.get(){effects::refresh();}cursor::sample();if msg==WM_SETTINGCHANGE{motion::start(hwnd);}InvalidateRect(hwnd,null(),0);}
 +        WM_NCHITTEST=>{
 +            let mut pt=POINT{x:(lp&65535) as i16 as i32,y:((lp>>16)&65535) as i16 as i32};
 +            ScreenToClient(hwnd,&mut pt);
-+            if (pt.y as f32)<78.*scale() && (pt.x as f32)<857.*scale() && !(pt.x as f32>=316.*scale() && pt.x as f32<=664.*scale()){return HTCAPTION as isize;}
++            if (pt.y as f32)<78.*scale() && (pt.x as f32)<857.*scale() && !(pt.x as f32>=preview::TAB_BAR[0]*scale() && pt.x as f32<=preview::TAB_BAR[2]*scale()){return HTCAPTION as isize;}
 +            return HTCLIENT as isize;
 +        }
 +        WM_NCLBUTTONDBLCLK=>return 0,
@@ -7124,7 +8815,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
                  InvalidateRect(hwnd, null(), 0);
              }
              let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
-@@ -245,6 +287,7 @@
+@@ -245,6 +282,7 @@
          }
          WM_MOUSELEAVE => {
              HOVER.set(None);
@@ -7132,7 +8823,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
              InvalidateRect(hwnd, null(), 0);
          }
          WM_LBUTTONUP => {
-@@ -263,12 +306,16 @@
+@@ -263,12 +301,15 @@
              _ => {}
          },
          WM_LANG_DONE => lang_changed(hwnd, wp != 0),
@@ -7144,8 +8835,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
          WM_CLOSE if BUSY.load(Relaxed) => {} // closing mid-install would leave the system half-changed
          WM_DESTROY => {
 +            typeface::release();
-+            paint::emblem::stop(hwnd);
-+            prism::release();
++            paint::emblem::release();
 +            paint::release();
              LANG_OPEN.with(|o| {
                  if let Some(h) = o.take() {
@@ -7641,7 +9331,7 @@ diff --git a/src/ui/mod.rs b/src/ui/mod.rs
  mod lang;
  mod layout;
  mod paint;
-+mod prism;
++mod effects;
 +mod pearl;
 +mod typeface;
 +mod glass;
@@ -7659,7 +9349,7 @@ diff --git a/src/ui/motion.rs b/src/ui/motion.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/ui/motion.rs
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,162 @@
 +//! Finite transitions. No per-frame timer after settling.
 +use super::*;
 +use std::time::Instant;
@@ -7669,10 +9359,12 @@ new file mode 100644
 +pub const REVERSE:usize=27;
 +pub const TRANSPARENT:usize=49;
 +pub const ALPHA_SLIDE:usize=32;
++pub const EFFECT:usize=ALPHA_SLIDE+1;
++const SLIDE_COUNT:usize=EFFECT+crate::preferences::COUNT;
 +thread_local! {
 +    static OPEN:Instant=Instant::now();
 +    static TICK:Cell<Option<Instant>>=const{Cell::new(None)};
-+    static SLIDES:Cell<[Option<(f32, bool, Instant)>;ALPHA_SLIDE+1]>=const{Cell::new([None;ALPHA_SLIDE+1])};
++    static SLIDES:Cell<[Option<(f32, bool, Instant)>;SLIDE_COUNT]>=const{Cell::new([None;SLIDE_COUNT])};
 +    static TAB:Cell<Option<(Box4,Box4,Instant)>>=const{Cell::new(None)};
 +    static SIDES:Cell<Option<(i32,Instant)>>=const{Cell::new(None)};
 +    static FROM:Cell<Option<usize>>=const{Cell::new(None)};
@@ -7686,7 +9378,6 @@ new file mode 100644
 +    let mut on=1i32;
 +    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,(&mut on as *mut i32).cast(),0);
 +    ANIMATE.set(on!=0);
-+    paint::emblem::schedule(h);
 +    if !enabled(){KillTimer(h,7);KillTimer(h,8);}
 +    else if preview::ACTIVE.get(){SetTimer(h,8,16,None);}
 +    OPEN.with(|_|());
@@ -7714,6 +9405,9 @@ new file mode 100644
 +    slides[i]=Some((switch_pos(i,old),!old,Instant::now()));
 +    SLIDES.set(slides);
 +}
++pub fn effect(i:usize,old:bool){
++    if enabled(){slide(EFFECT+i,old);}
++}
 +pub fn transparency(old:bool){
 +    if enabled() && old!=cursor::options().transparent{slide(ALPHA_SLIDE,old);}
 +}
@@ -7739,7 +9433,7 @@ new file mode 100644
 +}
 +pub fn switch_pos(i:usize,on:bool)->f32{
 +    let end=if on{1.}else{0.};
-+    if !enabled() || i>ALPHA_SLIDE{return end;}
++    if !enabled() || i>=SLIDE_COUNT{return end;}
 +    match SLIDES.get()[i]{
 +        Some((a,target,t)) if target==on=>a+(end-a)*settle(age(t)/0.29),
 +        _=>end,
@@ -7796,8 +9490,8 @@ new file mode 100644
 +    let mid=DT_CENTER|DT_VCENTER|DT_SINGLELINE;
 +    let white=rgb(245,243,255);
 +    if PAGE.get()==0{preview::tabs(u,hover);}
-+    if !preview::ACTIVE.get() && !PALETTE.get(){
-+    u.text(label,[669.,21.,791.,63.],13.5,500,preview::GRAY,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
++    if preview::current_tab()==preview::COMPONENTS{
++    u.text(label,[733.,21.,793.,63.],13.5,500,preview::GRAY,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
 +    u.shape([801.,24.,850.,60.],18.,argb(cursor::accent(),45));
 +    u.text(&n.to_string(),[801.,24.,850.,60.],14.,600,TEXT,mid);
 +    }
@@ -7959,7 +9653,7 @@ diff --git a/src/ui/paint.rs b/src/ui/paint.rs
 +                        let base=slot.get_or_insert_with(||{
 +                            let surface=Surface::new(hdc,cw,ch);
 +                            let layer=Ui{dc:surface.dc,g:null_mut(),s};
-+                            glass::backdrop(&layer,cursor::accent(),preview::ACTIVE.get()||motion::PALETTE.get());
++                            glass::backdrop(&layer,cursor::accent(),preview::current_tab()!=preview::COMPONENTS);
 +                            surface
 +                        });
 +                        let incoming=eased((p-0.22)/0.78);
@@ -8010,7 +9704,7 @@ diff --git a/src/ui/paint.rs b/src/ui/paint.rs
 -                ui.text(t!("Горячие клавиши…", "Shortcuts…", ar: "الاختصارات…", ja: "ショートカット…", pt: "Atalhos…", zh: "快捷键设置…", es: "Accesos directos.", tw: "快速鍵…", uk: "Гарячі клавіші…"), shortcuts_box(), 13.0, 600, link(ID_SHORTCUTS), left);
 +            ui.text(t!("Удалить сборку", "Uninstall", ja: "WinRust を削除", pt: "Remover a WinRust", zh: "移除 WinRust", es: "Quitar WinRust", de: "WinRust entfernen", fr: "Désinstaller WinRust", tr: "WinRust'u kaldır", tw: "移除 WinRust", ko: "WinRust 제거", uk: "Видалити WinRust"), rollback_box(), 13.0, 400, if hot(ID_ROLLBACK) { TEXT } else { rgb(255, 138, 128) }, left);
 +            if installed("rust-shortcuts") {
-+                ui.text(t!("Горячие клавиши…", "Shortcuts…", ar: "الاختصارات…", ja: "ショートカット…", pt: "Atalhos…", zh: "快捷键设置…", es: "Accesos directos.", tw: "快速鍵…", uk: "Гарячі клавіші…"), shortcuts_box(), 12.5, 400, link(ID_SHORTCUTS), left);
++                ui.text(t!("Горячие клавиши", "Shortcuts", ar: "الاختصارات…", ja: "ショートカット…", pt: "Atalhos…", zh: "快捷键设置…", es: "Accesos directos.", tw: "快速鍵…", uk: "Гарячі клавіші…"), shortcuts_box(), 12.5, 400, link(ID_SHORTCUTS), left);
              }
          }
 -        0 => ui.text(t!("Попробовать 15 минут без установки", "Try for 15 minutes without installing", ar: "التجربة لمدة 15 دقيقة دون تثبيت", ja: "インストールせずに 15 分間試す", pt: "Testar por 15 minutos sem instalar", zh: "免安装试用 15 分钟", es: "Probar 15 minutos sin instalar", de: "15 Minuten ohne Installation testen", fr: "Essayer pendant 15 minutes sans installer", tr: "Yüklemeden 15 dakika dene", tw: "免安裝試用 15 分鐘", ko: "설치 없이 15분 동안 사용해 보기", uk: "Спробувати 15 хвилин без встановлення"), wide_link_box(), 13.0, 600, link(ID_TRY), left),
@@ -8057,42 +9751,34 @@ diff --git a/src/ui/pearl.rs b/src/ui/pearl.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/ui/pearl.rs
-@@ -0,0 +1,137 @@
-+//! Software counterpart of Wisp's four-layer shader. Input is a Windows
+@@ -0,0 +1,123 @@
++//! Wisp's fixed silhouettes, gradients and inner shadow. Input is a Windows
 +//! COLORREF, output is top-down premultiplied BGRA8.
-+
-+const PERIOD: f32 = 8.0;
 +
 +#[inline]
 +fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
 +
-+/// Signed distance to the two moving arcs, including their shared throat and tips.
++/// Signed distance to the two tangent arcs, including their shared throat and tips.
 +#[inline]
-+fn divide(x: f32, y: f32, h: f32, width: f32) -> f32 {
++fn divide(x: f32, y: f32) -> f32 {
 +    let side = if x < 0.0 { -1.0 } else { 1.0 };
-+    let vx = x / (width + 0.042 * side);
-+    let vy = y - 0.5 * (h + side);
-+    let arc = side * ((vx * vx + vy * vy).sqrt() - 0.5 * (1.0 - side * h));
-+    let end_y = (y - h).abs().min((1.0 - y.abs()).abs());
++    let vx = x / (1.0 + 0.042 * side);
++    let vy = y - 0.5 * side;
++    let arc = side * ((vx * vx + vy * vy).sqrt() - 0.5);
++    let end_y = y.abs().min((1.0 - y.abs()).abs());
 +    let mut d = arc.abs().min((x * x + end_y * end_y).sqrt());
 +    if y.abs() > 1.0 { d = d.min(x.abs()); }
 +    if arc < 0.0 { -d } else { d }
 +}
 +
-+/// Render a square in physical pixels. Only the interior moves during the eight-second loop.
-+pub(crate) fn shade(size: usize, colorref: u32, time: f32) -> Vec<u8> {
++/// Render a square in physical pixels. The accent only affects the colours.
++pub(crate) fn shade(size: usize, colorref: u32) -> Vec<u8> {
 +    if size == 0 { return Vec::new(); }
 +    let mut pixels = vec![0; size * size * 4];
 +    let center = 0.5 * size as f32;
 +    let radius = center - 0.35;
 +    let inv = radius.recip();
-+    let beat = std::f32::consts::FRAC_PI_4 * time.rem_euclid(PERIOD);
-+    let (a, b) = (beat.sin(), (2.0 * beat).sin());
-+
-+    // Left study. Keep the geometry and gradient parameters together.
-+    let (h, width, angle) = (0.095 * a, 1.0 - 0.052 * b, 0.11 * b);
 +    let (lower_slope, upper_slope, depth) = (0.29, 0.19, 0.20);
-+    let (sn, cs) = angle.sin_cos();
 +
 +    // Blend in straight colour, in output channel order, before resolving coverage.
 +    let accent = [16, 8, 0].map(|s| ((colorref >> s) & 255u32) as f32 / 255.0);
@@ -8104,15 +9790,12 @@ new file mode 100644
 +    for (row, line) in pixels.chunks_exact_mut(size * 4).enumerate() {
 +        let y = row as f32 + 0.5 - center;
 +        let v = y * inv;
-+        let vy = v * cs;
-+        let vx = v * sn;
 +        for (column, out) in line.chunks_exact_mut(4).enumerate() {
 +            let x = column as f32 + 0.5 - center;
 +            let r2 = x * x + y * y;
 +            if r2 >= outside { continue; }
 +            let u = x * inv;
-+            let distance = divide(cs * u + vx, vy - sn * u, h, width);
-+            // The circular aperture is independent of the animated split.
++            let distance = divide(u, v);
 +            // Use four quarter-pixel samples only near either boundary.
 +            let (mut alpha, mut mask) = (1.0, if distance >= 0.0 { 1.0 } else { 0.0 });
 +            if r2.sqrt() > radius - 0.8 || distance.abs() * radius < 1.1 {
@@ -8121,7 +9804,7 @@ new file mode 100644
 +                for qy in [y - 0.25, y + 0.25] {
 +                    for qx in [x - 0.25, x + 0.25] {
 +                        let coverage = (0.5 + (radius - (qx * qx + qy * qy).sqrt()) * 2.0).clamp(0.0, 1.0);
-+                        let d = divide((cs * qx + sn * qy) * inv, (cs * qy - sn * qx) * inv, h, width);
++                        let d = divide(qx * inv, qy * inv);
 +                        alpha += coverage;
 +                        mask += coverage * (0.5 + d * radius * 2.0).clamp(0.0, 1.0);
 +                    }
@@ -8130,10 +9813,10 @@ new file mode 100644
 +                alpha *= 0.25;
 +            }
 +
-+            let shade = (0.43 + 0.35 * v + 0.24 * u + 0.055 * a).clamp(0.0, 1.0);
++            let shade = (0.43 + 0.35 * v + 0.24 * u).clamp(0.0, 1.0);
 +            let fold = (-9.5 * distance.abs()).exp2();
 +            let lower_t = (contrast + lower_slope * shade + depth * fold).clamp(0.0, 1.0);
-+            let pearl = (0.47 + 0.56 * u - 0.24 * v - 0.065 * b).clamp(0.0, 1.0);
++            let pearl = (0.47 + 0.56 * u - 0.24 * v).clamp(0.0, 1.0);
 +            let upper_t = (upper_slope * pearl * pearl).clamp(0.0, 1.0);
 +            let opacity = 255.0 * alpha;
 +            for i in 0..3 {
@@ -8153,9 +9836,9 @@ new file mode 100644
 +
 +    #[test]
 +    fn wisp_round_outline_is_stationary_and_premultiplied() {
-+        assert!(shade(0, 0, 0.0).is_empty());
-+        for n in [1, 16, 21, 44, 96] {
-+            let rest = shade(n, 0xf7a6cb, 0.0);
++        assert!(shade(0, 0).is_empty());
++        for n in [1, 16, 21, 34, 44, 96] {
++            let rest = shade(n, 0xf7a6cb);
 +            assert_eq!(rest.len(), 4 * n * n);
 +            if n > 1 {
 +                for corner in [0, n - 1, n * (n - 1), n * n - 1] {
@@ -8163,8 +9846,8 @@ new file mode 100644
 +                }
 +                assert!(rest.chunks_exact(4).any(|px| (1..255).contains(&px[3])));
 +            }
-+            for time in [0.5, 1.0, 2.0, 3.0, 5.25, 7.75] {
-+                let image = shade(n, 0xf7a6cb, time);
++            for accent in [0, 0xffffff, 0xf7a6cb, 0x4378fe] {
++                let image = shade(n, accent);
 +                for (i, px) in image.chunks_exact(4).enumerate() {
 +                    let mirror = (i % n) * n + i / n;
 +                    assert_eq!(px[3], rest[i * 4 + 3]);
@@ -8176,21 +9859,18 @@ new file mode 100644
 +    }
 +
 +    #[test]
-+    fn wisp_center_switches_between_silhouettes() {
-+        let light = shade(97, 0, 2.0);
-+        let dark = shade(97, 0, 6.0);
-+        let middle = (48 * 97 + 48) * 4;
-+        assert!(light[middle] > 200 && dark[middle] < 20);
-+        assert_eq!((light[middle + 3], dark[middle + 3]), (255, 255));
++    fn wisp_resting_silhouettes() {
++        let mark = shade(97, 0);
++        let light = (24 * 97 + 48) * 4;
++        let dark = (72 * 97 + 48) * 4;
++        assert!(mark[light] > 200 && mark[dark] < 20);
++        assert_eq!((mark[light + 3], mark[dark + 3]), (255, 255));
 +    }
 +
 +    #[test]
-+    fn wisp_eight_second_loop_and_colorref_order() {
-+        for t in [0.0, 0.125, 1.5, 4.0, 7.75] {
-+            assert_eq!(shade(44, 0x4378fe, t), shade(44, 0x4378fe, t + 8.0));
-+        }
-+        let blue = shade(40, 0xff0000, 0.0);
-+        let red = shade(40, 0x0000ff, 0.0);
++    fn wisp_colorref_order() {
++        let blue = shade(40, 0xff0000);
++        let red = shade(40, 0x0000ff);
 +        let lower = (28 * 40 + 10) * 4;
 +        assert!(blue[lower] > red[lower] && blue[lower + 2] < red[lower + 2]);
 +    }
@@ -8199,7 +9879,7 @@ diff --git a/src/ui/preview.rs b/src/ui/preview.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/ui/preview.rs
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,305 @@
 +//! Render the actual output of the Wisp encoder, with Windows handling masks and alpha.
 +use super::*;
 +use std::cell::RefCell;
@@ -8225,7 +9905,19 @@ new file mode 100644
 +    [x,y,x+46.,y+45.]
 +}
 +pub const OPEN_WISP:Box4=[24.,401.,341.,439.];
-+pub const TABS:[(usize,Box4);3]=[(COMPONENTS,[320.,22.,464.,62.]),(WISP,[465.,22.,548.,62.]),(motion::THEME,[549.,22.,660.,62.])];
++pub const TAB_BAR:Box4=[251.,18.,729.,66.];
++pub const TABS:[(usize,Box4);4]=[
++    (COMPONENTS,[255.,22.,393.,62.]),
++    (WISP,[394.,22.,494.,62.]),
++    (motion::THEME,[495.,22.,591.,62.]),
++    (effects::TAB,[592.,22.,725.,62.]),
++];
++pub fn current_tab()->usize{
++    if effects::ACTIVE.get(){effects::TAB}
++    else if ACTIVE.get(){WISP}
++    else if motion::PALETTE.get(){motion::THEME}
++    else{COMPONENTS}
++}
 +thread_local! {
 +    pub static NOTICE:RefCell<Option<String>>=const{RefCell::new(None)};
 +    pub static ACTIVE:Cell<bool>=const{Cell::new(false)};
@@ -8314,12 +10006,12 @@ new file mode 100644
 +pub unsafe fn face(u:&Ui,x:f32,y:f32){stamp(u,0,x,y);}
 +pub const GRAY:u32=rgb(201,201,213);
 +pub unsafe fn tabs(u:&Ui,hot:Option<usize>){
-+    let active=if ACTIVE.get(){WISP}else if motion::PALETTE.get(){motion::THEME}else{COMPONENTS};
-+    u.shape([316.,18.,664.,66.],24.,argb(TEXT,18));
++    let active=current_tab();
++    u.shape(TAB_BAR,24.,argb(TEXT,18));
 +    let target=TABS.iter().find(|x|x.0==active).unwrap().1;
 +    let knob=motion::indicator(target);
 +    u.shape(knob,20.,argb(cursor::accent(),255));
-+    for ((id,b),name) in TABS.into_iter().zip([t!("Компоненты","Components"),t!("Курсоры","Cursors"),t!("Цвета","Colours")]){
++    for ((id,b),name) in TABS.into_iter().zip([t!("Компоненты","Components"),t!("Курсоры","Cursors"),t!("Цвета","Colours"),t!("Параметры","Preferences")]){
 +        if hot==Some(id)&&active!=id{
 +            u.shape(b,20.,argb(TEXT,(motion::warmth(id)*24.)as u8));
 +        }
@@ -8327,8 +10019,10 @@ new file mode 100644
 +    }
 +}
 +pub unsafe fn select(hwnd:HWND,id:usize){
-+    let old=if ACTIVE.get(){WISP}else if motion::PALETTE.get(){motion::THEME}else{COMPONENTS};
++    let old=current_tab();
 +    motion::route(old,if id==motion::DONE{COMPONENTS}else{id});
++    effects::ACTIVE.set(id==effects::TAB);
++    if id==effects::TAB && old!=id{effects::enter();}
 +    ACTIVE.set(id==WISP);motion::PALETTE.set(id==motion::THEME);
 +    if id==WISP && motion::enabled(){ SetTimer(hwnd,8,16,None); }else{KillTimer(hwnd,8);}
 +    HOVER.set(None);
@@ -8490,240 +10184,6 @@ new file mode 100644
 +        u.shape([x,y,x+101.,y+57.],15.,argb(TEXT,17));
 +        stamp(u,role,x+50.5,y+28.5);
 +    }
-+}
-diff --git a/src/ui/prism.hlsl b/src/ui/prism.hlsl
-new file mode 100644
---- /dev/null
-+++ b/src/ui/prism.hlsl
-@@ -0,0 +1,80 @@
-+// Two solid silhouettes, each with its own clipped gradient. Straight RGB
-+// until the final resolve. The screen-space edge stays perfectly circular.
-+cbuffer Frame : register(b0) {
-+    uint size;
-+    uint colorref;
-+    float time;
-+    float padding;
-+};
-+RWStructuredBuffer<uint> pixels : register(u0);
-+
-+// Signed distance to two tangent arcs. Use a shared normal at the throat.
-+// Distances to the tips make the falloff continuous on both half-planes.
-+float divide(float2 p, float h, float width) {
-+    float side = p.x < 0 ? -1.0 : 1.0;
-+    float rx = width + 0.042 * side;
-+    float2 v = float2(p.x/rx, p.y - 0.5*(h+side));
-+    float arc = side * (length(v) - 0.5*(1.0 - side*h));
-+    float endY = min(abs(p.y-h), abs(1.0-abs(p.y)));
-+    float d = min(abs(arc), length(float2(p.x, endY)));
-+    if (abs(p.y)>1.0) d = min(d, abs(p.x));
-+    return arc<0 ? -d : d;
-+}
-+float3 withGradient(float3 base, float3 tint, float opacity) {
-+    return lerp(base, tint, saturate(opacity));
-+}
-+[numthreads(8,8,1)]
-+void main(uint3 gid : SV_DispatchThreadID) {
-+    if (gid.x >= size || gid.y >= size) return;
-+    uint idx = gid.y * size + gid.x;
-+    float t = time * 0.7853981634;
-+    float a = sin(t);
-+    float b = sin(2.0*t);
-+    float h, width, angle;
-+    float lowerSlope, upperSlope, depth;
-+    h = 0.095*a;
-+    width = 1.0 - 0.052*b;
-+    angle = 0.11*b;
-+    lowerSlope = 0.29; upperSlope = 0.19; depth = 0.20;
-+    float sn,cs;
-+    sincos(angle,sn,cs);
-+    float radius = 0.5*size - 0.35;
-+    float2 center = float2(gid.xy)+0.5-0.5*size;
-+    float2 uv = center/radius;
-+    float2 p = float2(cs*uv.x+sn*uv.y,cs*uv.y-sn*uv.x);
-+    float distance = divide(p,h,width);
-+    float r = length(center);
-+    if (r >= radius+0.71) { pixels[idx] = 0; return; }
-+    float alpha = 1.0;
-+    float mask = step(0.0,distance);
-+    if (r > radius-0.8 || abs(distance)*radius < 1.1) {
-+        alpha = 0.0;
-+        mask = 0.0;
-+        // Estimate signed coverage only on the two edges.
-+        [unroll] for (int j=0;j<2;j++) {
-+            [unroll] for (int i=0;i<2;i++) {
-+                float2 q = center + (float2(i,j)-0.5)*0.5;
-+                float coverage = saturate(0.5+(radius-length(q))*2.0);
-+                float2 z = float2(cs*q.x+sn*q.y,cs*q.y-sn*q.x)/radius;
-+                alpha += coverage;
-+                mask += coverage * saturate(0.5+divide(z,h,width)*radius*2.0);
-+            }
-+        }
-+        mask /= max(alpha,0.00001);
-+        alpha *= 0.25;
-+    }
-+    float3 accent = float3(colorref&255,(colorref>>8)&255,(colorref>>16)&255)/255.0;
-+    // First silhouette and its gradient. Light comes from the upper left.
-+    float lum = dot(accent,float3(0.213,0.715,0.072));
-+    float contrast = 0.32*smoothstep(0.81,1.0,lum);
-+    float shade = saturate(0.43+0.35*uv.y+0.24*uv.x+0.055*a);
-+    float fold = exp2(-9.5*abs(distance));
-+    float3 shadow = accent*float3(0.22,0.20,0.31)+float3(0.028,0.030,0.05);
-+    float3 lower = withGradient(accent,shadow,contrast+lowerSlope*shade+depth*fold);
-+    // Second silhouette and its gradient. The white tip is left unpainted.
-+    float pearl = saturate(0.47+0.56*uv.x-0.24*uv.y-0.065*b);
-+    float3 upper = withGradient(float3(1,1,1),accent,upperSlope*pearl*pearl);
-+    float3 rgb = lerp(lower,upper,mask);
-+    uint4 pix = (uint4)round(float4(rgb,1.0)*(255.0*alpha));
-+    pixels[idx] = pix.b | (pix.g<<8) | (pix.r<<16) | (pix.a<<24);
-+}
-diff --git a/src/ui/prism.rs b/src/ui/prism.rs
-new file mode 100644
---- /dev/null
-+++ b/src/ui/prism.rs
-@@ -0,0 +1,144 @@
-+//! Wisp installer mark. The immediate context is private to this renderer.
-+//! A missing feature level, driver failure or device loss switches
-+//! the installer to the CPU fallback for the rest of the process.
-+use std::{slice, sync::Mutex};
-+use windows::{
-+    core::{s, PCSTR},
-+    Win32::{
-+        Foundation::HMODULE,
-+        Graphics::{
-+            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, Fxc::D3DCompile},
-+            Direct3D11::*,
-+            Dxgi::Common::DXGI_FORMAT_UNKNOWN,
-+        },
-+    },
-+};
-+
-+const SOURCE: &[u8] = include_bytes!("prism.hlsl");
-+
-+struct Target {
-+    capacity: u32,
-+    pixels: ID3D11Buffer,
-+    view: Option<ID3D11UnorderedAccessView>,
-+    staging: ID3D11Buffer,
-+}
-+
-+fn buffer(device: &ID3D11Device, desc: D3D11_BUFFER_DESC) -> Option<ID3D11Buffer> {
-+    let mut resource = None;
-+    unsafe { device.CreateBuffer(&desc, None, Some(&mut resource)).ok()?; }
-+    resource
-+}
-+
-+impl Target {
-+    fn new(device: &ID3D11Device, size: u32) -> Option<Self> {
-+        // A small growth reserve avoids reallocating the UAV during animated resizes.
-+        let capacity = size.next_multiple_of(32);
-+        let count = capacity * capacity;
-+        let pixels = buffer(device, D3D11_BUFFER_DESC {
-+            ByteWidth: count * 4, BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
-+            MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
-+            StructureByteStride: 4, ..Default::default()
-+        })?;
-+        let desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
-+            Format: DXGI_FORMAT_UNKNOWN,
-+            ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
-+            Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
-+                Buffer: D3D11_BUFFER_UAV { FirstElement: 0, NumElements: count, Flags: 0 },
-+            },
-+        };
-+        let mut view = None;
-+        unsafe { device.CreateUnorderedAccessView(&pixels, Some(&desc), Some(&mut view)).ok()?; }
-+        let staging = buffer(device, D3D11_BUFFER_DESC {
-+            ByteWidth: count * 4, Usage: D3D11_USAGE_STAGING,
-+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..Default::default()
-+        })?;
-+        Some(Self { capacity, pixels, view: Some(view?), staging })
-+    }
-+}
-+
-+struct Renderer {
-+    device: ID3D11Device,
-+    context: ID3D11DeviceContext,
-+    constants: ID3D11Buffer,
-+    target: Target,
-+}
-+
-+impl Renderer {
-+    fn new(size: u32) -> Option<Self> {
-+        unsafe {
-+            let (mut device, mut context) = (None, None);
-+            D3D11CreateDevice(
-+                None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(),
-+                D3D11_CREATE_DEVICE_FLAG::default(), Some(&[D3D_FEATURE_LEVEL_11_0]),
-+                D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context),
-+            ).ok()?;
-+            let (device, context) = (device?, context?);
-+            let mut code = None;
-+            D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), PCSTR::null(), None, None,
-+                       s!("main"), s!("cs_5_0"), 0, 0, &mut code, None).ok()?;
-+            let code = code?;
-+            let bytes = slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-+            let mut shader = None;
-+            device.CreateComputeShader(bytes, None, Some(&mut shader)).ok()?;
-+            let constants = buffer(&device, D3D11_BUFFER_DESC {
-+                ByteWidth: 16, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default()
-+            })?;
-+            // D3D11 retains the bound shader and constant buffer on this private context.
-+            context.CSSetShader(&shader?, None);
-+            context.CSSetConstantBuffers(0, Some(&[Some(constants.clone())]));
-+            let target = Target::new(&device, size)?;
-+            Some(Self { device, context, constants, target })
-+        }
-+    }
-+
-+    fn draw(&mut self, size: u32, colorref: u32, time: f32) -> Option<Vec<u8>> {
-+        if self.target.capacity < size {
-+            self.target = Target::new(&self.device, size)?;
-+        }
-+        let params = [size, colorref, time.to_bits(), 0];
-+        let t = &self.target;
-+        let ctx = &self.context;
-+        unsafe {
-+            ctx.UpdateSubresource(&self.constants, 0, None, params.as_ptr().cast(), 0, 0);
-+            ctx.CSSetUnorderedAccessViews(0, 1, Some(&t.view), None);
-+            ctx.Dispatch(size.div_ceil(8), size.div_ceil(8), 1);
-+            ctx.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
-+            ctx.CopyResource(&t.staging, &t.pixels);
-+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-+            ctx.Map(&t.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).ok()?;
-+            // Structured buffers are linear. The shader writes only size squared
-+            // words, even if the backing buffer was created for a larger mark.
-+            let frame = (!mapped.pData.is_null()).then(|| {
-+                slice::from_raw_parts(mapped.pData.cast::<u8>(), (size * size * 4) as usize).to_vec()
-+            });
-+            ctx.Unmap(&t.staging, 0);
-+            frame
-+        }
-+    }
-+}
-+
-+enum Cache { Cold, Ready(Renderer), Disabled }
-+// Thread-local destructors run under the Windows loader lock. Drivers may
-+// wait on workers during destruction, so release explicitly in WM_DESTROY.
-+static GPU: Mutex<Cache> = Mutex::new(Cache::Cold);
-+
-+pub(super) fn release() {
-+    if let Ok(mut state) = GPU.try_lock() {
-+        *state = Cache::Disabled;
-+    }
-+}
-+
-+/// Top-down premultiplied BGRA. Invalid arguments do not poison the renderer.
-+pub(super) fn shade(size: usize, colorref: u32, time: f32) -> Option<Vec<u8>> {
-+    if !(1..=2048).contains(&size) || !time.is_finite() { return None; }
-+    let size = size as u32;
-+    let mut state = GPU.try_lock().ok()?;
-+    if matches!(*state, Cache::Cold) {
-+        *state = Cache::Disabled;
-+        *state = Cache::Ready(Renderer::new(size)?);
-+    }
-+    let Cache::Ready(renderer) = &mut *state else { return None };
-+    let result = renderer.draw(size, colorref, time);
-+    if result.is_none() { *state = Cache::Disabled; }
-+    result
 +}
 diff --git a/src/ui/state.rs b/src/ui/state.rs
 --- a/src/ui/state.rs

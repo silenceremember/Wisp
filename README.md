@@ -26,11 +26,17 @@ Windows Preferences reads 17 visual effects from the current account. Change the
 
 The language menu supports arrow keys, Enter and Escape. The Colours tab shows the current Windows palette. Choose a shared preset or a custom colour, or keep following Windows. Separate overrides remain available for the shell, borders, setup and all four Wisp cursor colours. Wisp Original and the four Catppuccin palettes use their authored fills, outlines, spinners and tracks when the accent matches. Other accents use a contrasting fill. The track can be made transparent independently of the pointer. Only Apply to Windows writes the accent to the system profile, which switches off wallpaper-based automatic accent selection.
 
-The four panes of Start use the live Smooth accent with a lightness adjustment where contrast requires it. A Direct3D 11 compute shader draws the Wisp mark from a pearl upper layer and an accent lower layer, each with an independent gradient. A soft shadow follows the moving inner curve while the outer circle stays fixed. The eight-second loop uses the selected accent. The same equations run in Rust on the Smooth surfaces and on machines without a compatible GPU. Reduced motion keeps the original silhouette still. The Windows file icon is a static multi-resolution resource.
+The four panes of Start use the live Smooth accent with a lightness adjustment where contrast requires it. The Wisp mark has a fixed silhouette, a pearl upper layer and an accent lower layer. The launcher and Smooth share the same Rust renderer. Colour follows the accent without a logo timer. The file icon stays static.
+
+In the installer, Preferences reads the same 17 Windows effects and offers the same three presets. Preview selections and fine-tune individual switches before choosing Apply. Discard changes resets the draft. Applying these settings is independent of installing the shell.
+
+## Wisp Shortcuts
+
+Search WinRust commands, filter modified or disabled bindings and record new combinations. The editor shows conflicting commands before saving. Reset an individual binding to its default or disable it. The existing shortcuts.txt format stays compatible. Smooth hotkeys are managed separately.
 
 CuteBorders and Window Tiling are independent choices. They share one host only while either is enabled. Existing installations keep both until changed. The internal WinRustSmooth directory is retained so updates preserve local preferences. The source for Wisp branding is under src/Wisp/brand. Run export.ps1 there to regenerate the ICO from the original artwork.
 
 ## Components
 The two patches are applied to the original Git archives. Full source snapshots and license notices are included in the installer. Smooth and its changes are GPLv3, WinRust is MIT or Apache 2.0, CuteBorders is MIT. Wisp artwork and cursor resources are separate from these software licenses.
 
-[Инструкция на русском](README-0.15.txt)
+[Инструкция на русском](README-0.16.txt)

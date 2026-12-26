@@ -316,7 +316,7 @@ fn main(){
                 }
                 let mode=if !enabled.tiling{"Off"}else if state.master{"Master"}else{"Dwindle"};
                 let visual=if enabled.borders{"Native DWM border"}else{"Borders off"};
-                let status=format!("Wisp 0.15\n{mode} · {} px\nWallpaper reload {notified}\nWork area {} {} {} {}\nTiled windows {}\nAccent {:06x} / {:08x}\n{visual}\nCtrl+Alt+Space {mode_key}\nHotkeys {:?}",
+                let status=format!("Wisp 0.16\n{mode} · {} px\nWallpaper reload {notified}\nWork area {} {} {} {}\nTiled windows {}\nAccent {:06x} / {:08x}\n{visual}\nCtrl+Alt+Space {mode_key}\nHotkeys {:?}",
                     if enabled.tiling{12}else{0},prev.left,prev.top,prev.right,prev.bottom,state.count(),colors.0,colors.1,keys);
                 if report!=status{let _=std::fs::write(root.join("layout-status.txt"),&status);report=status;}
                 check=now+Duration::from_millis(950);
