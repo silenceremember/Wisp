@@ -6,7 +6,7 @@ use std::ptr::null_mut;
 use std::time::{Duration,Instant};
 use smooth_motion::{Motion,Spring};
 fn rect(r:RECT)->Rect{[r.left,r.top,r.right,r.bottom]}
-fn size(r:Rect)->[i32;2]{[r[2]-r[0],r[3]-r[1]]}
+fn size(r:Rect)->[i32;2]{[r[2].saturating_sub(r[0]),r[3].saturating_sub(r[1])]}
 fn inside(r:Rect,x:i32,y:i32)->bool{x>=r[0]&&x<r[2]&&y>=r[1]&&y<r[3]}
 unsafe fn pid(h:HWND)->u32{let mut p=0;GetWindowThreadProcessId(h,&mut p);p}
 unsafe fn frame(h:HWND)->Option<(Rect,Rect)>{
@@ -49,7 +49,7 @@ unsafe extern "system" fn enumerate(h:HWND,p:isize)->i32{
     1
 }
 fn margin(f:Rect,o:Rect)->Rect{
-    std::array::from_fn(|i|if i<2{(o[i]-f[i]).clamp(-24,0)}else{(o[i]-f[i]).clamp(0,24)})
+    std::array::from_fn(|i|if i<2{o[i].saturating_sub(f[i]).clamp(-24,0)}else{o[i].saturating_sub(f[i]).clamp(0,24)})
 }
 unsafe fn corner(h:HWND)->Option<i32>{
     let mut c=0i32;
@@ -93,7 +93,7 @@ impl Transition{
         if let (Some(s),Some(prev))=(spring,previous.filter(|p|p.pid==pid)){
             let (_,v)=prev.sample(start);
             for i in 0..4{
-                let dist=(to[i]-from[i])as f32;
+                let dist=(to[i] as i64-from[i] as i64)as f32;
                 if dist*v[i]>0.{velocity[i]=v[i].signum()*v[i].abs().min(s.omega*dist.abs());}
             }
         }
@@ -106,22 +106,48 @@ impl Transition{
         let frame=std::array::from_fn(|i|{
             let (a,b)=(self.from[i],self.to[i]);
             if a==b{return b;}
-            let (value,speed)=s.sample(a as f32,self.velocity[i],b as f32,t);
+            let delta=b as i64-a as i64;
+            let (value,speed)=s.sample(0.,self.velocity[i],delta as f32,t);
             // Smooth's spring can bounce. Stop each real edge on its first arrival.
-            let px=(value.round() as i32).clamp(a.min(b),a.max(b));
+            let px=(a as i64+value.round() as i64).clamp(a.min(b) as i64,a.max(b) as i64) as i32;
             if px!=b{v[i]=speed;}
             px
         });
         (frame,v)
     }
 }
+#[derive(Clone,Copy)]
+struct Grab{owner:u32,monitor:isize,visible:Rect}
+impl Grab{
+    fn same_slot(self,owner:u32,monitor:isize)->bool{self.owner==owner && self.monitor==monitor}
+    fn moved(self,now:Rect)->bool{
+        // Ignore a pixel or two of DWM rounding while dragging a settling frame.
+        let size_changed=(0..2).any(|i|size(now)[i].abs_diff(size(self.visible)[i])>2);
+        let translated=(0..2).any(|i|now[i].abs_diff(self.visible[i])>2);
+        translated && !size_changed
+    }
+    fn split_edges(self,slot:Rect,now:Rect)->Rect{
+        // Report only edges moved by the user. The window may have been grabbed
+        // halfway through a transition, while the layout already refers to its destination.
+        let mut split=slot;
+        for i in 0..2{
+            let j=i+2;
+            if size(now)[i].abs_diff(size(self.visible)[i])<=2{continue;}
+            if self.visible[i].abs_diff(now[i])<=2 {split[j]=now[j];}
+            else if self.visible[j].abs_diff(now[j])<=2 {split[i]=now[i];}
+        }
+        split
+    }
+}
+
 #[derive(Default)]
 pub struct Tiles{
     transitions:HashMap<HWND,Transition>,motion:Motion,pending:Vec<(HWND,Rect)>,
     order:Vec<(HWND,u32)>, groups:HashMap<isize,Group>, last:HashMap<HWND,Rect>, mins:HashMap<HWND,[i32;2]>,
     submitted:HashMap<HWND,Instant>,
     corners:HashMap<HWND,(u32,i32)>,
-    pub master:bool,pub drag:Option<(HWND,Rect)>,drag_start:Option<Rect>,
+    pub master:bool,pub drag:Option<(HWND,Rect)>,drag_start:Option<Grab>,
+    monitors:HashMap<HWND,isize>,
 }
 impl Tiles{
     pub unsafe fn restore_corners(&mut self,open:&[HWND]){
@@ -145,7 +171,7 @@ impl Tiles{
             if pid(h)!=t.pid||!candidate(h){return false;}
             let (r,_)=t.sample(now);
             if r!=t.sent{
-                let raw:Rect=std::array::from_fn(|i|r[i]+t.edge[i]);
+                let raw:Rect=std::array::from_fn(|i|r[i].saturating_add(t.edge[i]));
                 let [w,height]=size(raw);
                 if w>60 && height>45 {self.pending.push((h,[raw[0],raw[1],w,height]));}
                 t.sent=r;
@@ -165,8 +191,8 @@ impl Tiles{
             // SetWindowPos is asynchronous. Give DWM time to publish the final visible bounds.
             return;
         }
-        if self.mins.get(&h).is_some_and(|m|(m[0]>size(r)[0]||m[1]>size(r)[1])&&f[0]==r[0]&&f[1]==r[1]){return;}
-        let spring=if (0..4).all(|i|(f[i]-r[i]).abs()<=2){None}else{self.motion.follow()};
+        if self.mins.get(&h).is_some_and(|m|f[0]==r[0]&&f[1]==r[1] && (0..2).all(|i|size(f)[i]==size(r)[i].max(m[i]))){return;}
+        let spring=if (0..4).all(|i|f[i].abs_diff(r[i])<=2){None}else{self.motion.follow()};
         self.transitions.insert(h,Transition::new(f,r,edge,pid(h),start,spring,prev.as_ref()));
     }
 
@@ -175,43 +201,53 @@ impl Tiles{
         self.groups.clear(); self.mins.clear();
     }
     pub unsafe fn begin(&mut self,h:HWND){
-        if let Some(&r)=self.last.get(&h){
-            self.transitions.remove(&h);
-            self.submitted.remove(&h);
-            self.drag_start=frame(h).map(|f|f.0);
-            self.drag=Some((h,r));
-        }
+        if !candidate(h){return;}
+        let owner=pid(h);
+        if self.drag.is_some_and(|(w,_)|w==h) && self.drag_start.is_some_and(|g|g.owner==owner){return;}
+        let Some((visible,_))=frame(h) else{return;};
+        let Some((m,_,_,_))=monitor(h) else{return;};
+        // A just-restored window can enter its native move loop before the first sync.
+        let slot=self.last.get(&h).copied().unwrap_or(visible);
+        self.transitions.remove(&h);
+        self.submitted.remove(&h);
+        self.drag_start=Some(Grab{owner,monitor:m,visible});
+        self.drag=Some((h,slot));
     }
     /// Use exactly the same target for the focus preview and the eventual drop.
     pub unsafe fn swap_target(&self)->Option<HWND>{
-        let (h,was)=self.drag?;
+        let (h,_)=self.drag?;
+        let start=self.drag_start?;
         let (now,_)=frame(h)?;
-        let start=self.drag_start.unwrap_or(was);
-        if now==start || size(now)!=size(start) || !candidate(h){return None;}
+        if !start.moved(now) || !start.same_slot(pid(h),monitor(h)?.0) || !candidate(h){return None;}
         let mut pt=POINT::default();
         if GetCursorPos(&mut pt)==0{return None;}
         self.order.iter().find_map(|&(other,id)|{
-            if other==h || !self.last.get(&other).is_some_and(|r|inside(*r,pt.x,pt.y)){return None;}
-            (pid(other)==id && candidate(other)).then_some(other)
+            if other==h || !self.last.contains_key(&other) || pid(other)!=id {return None;}
+            // Use the actual visible tile, not a future destination behind it.
+            let (visible,_)=frame(other)?;
+            (inside(visible,pt.x,pt.y) && monitor(other)?.0==start.monitor && candidate(other)).then_some(other)
         })
     }
     pub unsafe fn end(&mut self){
         let target=self.swap_target();
         let Some((h,was))=self.drag.take() else{return;};
-        let start=self.drag_start.take().unwrap_or(was);
+        let Some(start)=self.drag_start.take() else{return;};
         if !candidate(h){return;}
-        let Some((now,_))=frame(h) else{return;};
         let Some((m,_,_,_))=monitor(h) else{return;};
-        if size(start)!=size(now){
+        // DPI changes across screens alter the visible size. Leave both splits alone.
+        if !start.same_slot(pid(h),m){return;}
+        let Some((now,_))=frame(h) else{return;};
+        if let Some(to)=target{
+            if let (Some(i),Some(j))=(self.order.iter().position(|w|w.0==h),self.order.iter().position(|w|w.0==to)){self.order.swap(i,j);}
+        }else if self.last.contains_key(&h){
             let g=self.groups.entry(m).or_default();
-            for (node,pct) in layout::resized(&g.cuts,was,now){
+            for (node,pct) in layout::resized(&g.cuts,was,start.split_edges(was,now)){
                 if node==0{g.ratio=pct;}else if node<16{g.shares[node]=pct as u8;}
             }
-        }else if let Some(to)=target{
-            if let (Some(i),Some(j))=(self.order.iter().position(|w|w.0==h),self.order.iter().position(|w|w.0==to)){self.order.swap(i,j);}
         }
     }
     pub unsafe fn key(&mut self,key:usize){
+        if self.drag.is_some(){return;}
         let h=GetForegroundWindow();
         if key==4 && IsZoomed(h)!=0 && self.order.iter().any(|&(w,id)|w==h&&pid(h)==id){
             PostMessageW(h,WM_SYSCOMMAND,SC_RESTORE as usize,0);
@@ -226,7 +262,7 @@ impl Tiles{
         }
         let Some((m,_,_,_))=monitor(h) else{return;};
         let pairs:Vec<_>=self.order.iter().enumerate().filter_map(|(i,&(w,_))|{
-            if monitor(w)?.0!=m{return None;} Some((i,*self.last.get(&w)?))
+            if !self.last.contains_key(&w) || monitor(w)?.0!=m || !candidate(w){return None;} Some((i,*self.last.get(&w)?))
         }).collect();
         let Some(ix)=pairs.iter().position(|p|self.order[p.0].0==h) else{return;};
         let dir=match key{1=>Dir::Left,3=>Dir::Right,6=>Dir::Up,8=>Dir::Down,5=>Dir::Left,_=>Dir::Right};
@@ -236,7 +272,7 @@ impl Tiles{
     }
     pub unsafe fn sync(&mut self,settle:bool)->bool{
         if let Some((h,_))=self.drag{
-            if candidate(h){return false;}
+            if self.drag_start.is_some_and(|g|g.owner==pid(h))&&candidate(h){return false;}
             self.drag=None;self.drag_start=None;
         }
         let mut open=Vec::<HWND>::new();
@@ -244,6 +280,16 @@ impl Tiles{
         self.restore_corners(&open);
         // Preserve each slot while Windows animates or hides its owner, but never tile those handles.
         self.order.retain(|&(h,id)|IsWindow(h)!=0 && pid(h)==id);
+        self.monitors.retain(|h,_|open.contains(h));
+        for &h in &open{
+            let Some((m,_,_,_))=monitor(h) else{continue;};
+            if self.monitors.insert(h,m)!=Some(m) || !self.order.iter().any(|w|w.0==h){
+                self.transitions.remove(&h);
+                self.last.remove(&h);
+                self.submitted.remove(&h);
+                self.mins.remove(&h);
+            }
+        }
         self.mins.retain(|h,_|open.contains(h));
         self.submitted.retain(|h,_|open.contains(h));
         let membership_changed=open.len()!=self.last.len()||open.iter().any(|h|!self.last.contains_key(h));
@@ -256,7 +302,7 @@ impl Tiles{
         }
         for &(h,_) in &self.order{
             if !open.contains(&h){continue;}
-            let Some((m,_,_,_))=monitor(h) else{continue;};
+            let Some(&m)=self.monitors.get(&h) else{continue;};
             by_screen.entry(m).or_default().push(h);
         }
         let start=Instant::now();
@@ -267,7 +313,7 @@ impl Tiles{
                 for &h in &wins {
                     if self.transitions.contains_key(&h){retry=true;continue;}
                     if let (Some(&r),Some((f,_)))=(self.last.get(&h),frame(h)){
-                        if (f[0]-r[0]).abs()>3 || (f[1]-r[1]).abs()>3 {continue;}
+                        if f[0].abs_diff(r[0])>3 || f[1].abs_diff(r[1])>3 {continue;}
                         let (a,b)=(size(f),size(r));
                         let min=self.mins.entry(h).or_insert([0,0]);
                         for i in 0..2{if a[i]>b[i]+3 && a[i]<size(work)[i]-2 {min[i]=a[i];}}
@@ -278,7 +324,12 @@ impl Tiles{
             g.cuts.clear();
             let rects=layout::tile(if self.master{Mode::Master}else{Mode::Dwindle},work,&mins,gap,if g.ratio==0{50}else{g.ratio},&g.shares,&mut g.cuts);
             for (&h,r) in wins.iter().zip(rects){
-                if size(r)[0]<110 || size(r)[1]<70 {continue;}
+                if size(r)[0]<110 || size(r)[1]<70 {
+                    self.last.remove(&h);
+                    self.transitions.remove(&h);
+                    self.submitted.remove(&h);
+                    continue;
+                }
                 if self.last.insert(h,r)!=Some(r){
                     self.submitted.remove(&h);
                     if let Some(before)=corner(h){
@@ -344,6 +395,28 @@ impl Tiles{
             let at=now+Duration::from_millis(i*7);
             assert_eq!(right.sample(at).0[0]-left.sample(at).0[2],12);
         }
+    }
+    #[test]fn interrupted_grab_only_moves_the_edge_being_resized(){
+        let grab=Grab{owner:42,monitor:1,visible:[-740,20,-100,730]};
+        let slot=[-960,12,-12,948];
+        assert!(grab.moved([-640,21,1,730]));
+        assert!(!grab.moved([-740,20,-100,730]));
+        assert!(!grab.moved([-840,20,-100,730]));
+        assert_eq!(grab.split_edges(slot,[-840,20,-100,730]),[-840,12,-12,948]);
+        assert_eq!(grab.split_edges(slot,[-700,70,-60,780]),slot);
+        assert!(!grab.same_slot(43,1));
+        assert!(!grab.same_slot(42,2));
+    }
+    #[test]fn edge_coordinates_stay_local_and_half_open(){
+        let a=[i32::MIN+12,12,i32::MIN+800,800];
+        let b=[a[0]+60,12,a[2]+60,800];
+        assert!(inside(a,a[0],12));
+        assert!(!inside(a,a[2],12));
+        assert!(!inside(a,a[0],800));
+        let now=Instant::now();
+        let tr=Transition::new(a,b,[0;4],1,now,Motion::default().follow(),None);
+        assert_eq!(tr.sample(now).0,a);
+        assert_eq!(tr.sample(now+Duration::from_millis(500)).0,b);
     }
     #[test]fn native_states_are_excluded(){
         let m=[-1920,0,0,1080];

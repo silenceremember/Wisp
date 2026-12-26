@@ -3,7 +3,7 @@ import argparse,os,shutil,subprocess,sys,tempfile,zipfile
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
 REPOS={
- 'WinRust':('https://github.com/HuhDept/WinRust.git','f16c629c7c07f26a5c10e94b5cde0d185fff016c'),
+ 'WinRust':('https://github.com/HuhDept/WinRust.git','37fbcd8f91423e7a7f35fc35cd1173e8d02634f2'),
  'Smooth':('https://github.com/fursonek/smooth.git','54532c464760170e32c128003fa35e560bff170e')}
 APPS='rs-shell rust-explorer rust-settings rtaskmgr-win32 wintools photoview wiztree rs-du rust-shortcuts rs-wallpaper'.split()
 def run(*args,cwd=ROOT,out=False):
@@ -24,7 +24,7 @@ def integration(temp):
  os.environ['WRS_REV']=rev
  print('WinRustSmooth',rev,flush=True)
  LAYER=temp/'integration'
- git(repo,'archive','--format=zip','--output='+str(temp/'layer.zip'),rev,'WinRust.patch','Smooth.patch','src/CuteBorders','src/Wisp','README-0.9.txt')
+ git(repo,'archive','--format=zip','--output='+str(temp/'layer.zip'),rev,'WinRust.patch','Smooth.patch','src/CuteBorders','src/Wisp','README-0.10.txt')
  with zipfile.ZipFile(temp/'layer.zip') as z:z.extractall(LAYER)
 def update(src,checkout=None,pinned=False):
  for name,(url,base) in REPOS.items():
@@ -78,7 +78,7 @@ def stage(src,artifacts):
    rel=f.relative_to(src)
    if not f.is_file() or set(rel.parts)&{'payload','target','.git','__pycache__'}:continue
    z.write(f,'src/'+rel.as_posix())
-  for f in ['README-0.9.txt','Smooth.patch','WinRust.patch']:z.write(LAYER/f,f)
+  for f in ['README-0.10.txt','Smooth.patch','WinRust.patch']:z.write(LAYER/f,f)
   body=Path(__file__).read_text('utf-8-sig')
   import re
   for n,(url,sha) in REPOS.items():

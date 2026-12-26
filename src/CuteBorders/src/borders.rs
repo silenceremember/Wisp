@@ -1,4 +1,4 @@
-//! Focus and drag feedback through the native DWM rim. No overlay windows.
+//! Focus and drag feedback through the native DWM rim. The interior preview lives only during a drag.
 use super::*;
 use smooth_motion::{Motion, Speed, Style};
 use std::{collections::HashMap,path::Path,time::{Instant,Duration}};
@@ -9,10 +9,11 @@ pub struct Look {
     active:u32,
     passive:u32,
     base:u32,
-    hover:u32,
+    pub hover:u32,
+    pub tint:bool,
     high_contrast:bool,
 }
-fn mix(a:u32,b:u32,t:f32)->u32 {
+pub(super) fn mix(a:u32,b:u32,t:f32)->u32 {
     let mut out=0;
     for k in [0,8,16]{
         let x=((a>>k)&255u32) as f32;
@@ -41,10 +42,17 @@ impl Look {
         let mut hc=HIGHCONTRASTW::default();
         hc.cbSize=std::mem::size_of::<HIGHCONTRASTW>()as u32;
         let high_contrast=SystemParametersInfoW(SPI_GETHIGHCONTRAST,hc.cbSize,(&mut hc as *mut HIGHCONTRASTW).cast(),0)!=0&&hc.dwFlags&HCF_HIGHCONTRASTON!=0;
+        let key:Vec<u16>=r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize".encode_utf16().chain([0]).collect();
+        let field:Vec<u16>="EnableTransparency\0".encode_utf16().collect();
+        let mut val=1u32;
+        let mut n=4;
+        use windows_sys::Win32::System::Registry::*;
+        let opacity=RegGetValueW(HKEY_CURRENT_USER,key.as_ptr(),field.as_ptr(),RRF_RT_REG_DWORD,std::ptr::null_mut(),(&mut val as *mut u32).cast(),&mut n);
+        let tint=!high_contrast && colors.0<=0xffffff && (opacity!=0||val!=0);
         let tone=if light{0x111111}else{0xffffff};
         // Preserve explicit colours. A linked rim takes a little of the panel tint.
         let active=if manual||colors.0>0xffffff{colors.0}else{mix(line,colors.0,0.82)};
-        Self{active,passive:colors.1,base:line,hover:if colors.0>0xffffff{line}else{mix(colors.0,tone,0.36)},
+        Self{active,tint,passive:colors.1,base:line,hover:if colors.0>0xffffff{line}else{mix(colors.0,tone,0.36)},
              motion:motion(&text("smooth.motion"),animations==0||high_contrast),high_contrast}
     }
     fn pick(self,h:HWND,active:HWND,target:Option<HWND>)->u32{
@@ -182,7 +190,7 @@ mod tests {
         assert_eq!(sample(c,0x101010,0x202020,1.),0x101010);
     }
     #[test]fn drop_feedback_moves_between_tiles_and_leaves_focus_intact(){
-        let l=Look{motion:Motion::default(),active:0xabcdef,passive:DWMWA_COLOR_NONE,base:0,hover:0x888888,high_contrast:false};
+        let l=Look{motion:Motion::default(),active:0xabcdef,passive:DWMWA_COLOR_NONE,base:0,hover:0x888888,tint:true,high_contrast:false};
         let (a,b,c)=(1usize as HWND,2usize as HWND,3usize as HWND);
         assert_eq!(l.pick(a,a,Some(b)),l.active);
         assert_eq!(l.pick(b,a,Some(b)),l.hover);

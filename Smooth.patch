@@ -106,7 +106,7 @@ diff --git a/crates/platform/src/fusion.rs b/crates/platform/src/fusion.rs
 new file mode 100644
 --- /dev/null
 +++ b/crates/platform/src/fusion.rs
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,196 @@
 +//! Only WinRust handles file lookup, directory navigation and the system shortcuts below.
 +use crate::files::Hit;
 +use std::{path::Path,process::Command,sync::OnceLock};
@@ -233,7 +233,16 @@ new file mode 100644
 +    let file=prefs(name)?;
 +    let tmp=file.with_extension(format!("{}.tmp",std::process::id()));
 +    std::fs::write(&tmp,data)?;
-+    std::fs::rename(tmp,file)
++    std::fs::rename(tmp,file)?;
++    // Signal only after the final file is visible. Older sessions still read it on their timer.
++    unsafe {
++        use windows::Win32::System::Threading::{OpenEventW,SetEvent,EVENT_MODIFY_STATE};
++        if let Ok(event)=OpenEventW(EVENT_MODIFY_STATE,false,windows::core::w!("Local\\WinRustSmooth.AppearanceChanged")){
++            let _=SetEvent(event);
++            let _=windows::Win32::Foundation::CloseHandle(event);
++        }
++    }
++    Ok(())
 +}
 +fn parse_channels(text:&str)->Option<[u32;8]>{
 +    let a:[u32;8]=text.split_whitespace().map(str::parse).collect::<Result<Vec<_>,_>>().ok()?.try_into().ok()?;
@@ -527,9 +536,9 @@ diff --git a/crates/shell/src/acts.rs b/crates/shell/src/acts.rs
 +                    self.open(What::Settings(Page::General),Some(at.monitor),None);
 +                }
 +            }
-+            Act::LayoutMode => {
-+                match smooth_platform::fusion::layout(!self.st.master){
-+                    Ok(())=>{self.st.master=!self.st.master;self.dirty|=topic::VIEW;}
++            Act::LayoutMode(master) => {
++                match smooth_platform::fusion::layout(master){
++                    Ok(())=>{self.st.master=master;self.dirty|=topic::VIEW;}
 +                    Err(e)=>self.say("WinRustSmooth",&e.to_string()),
 +                }
 +            }
@@ -889,7 +898,7 @@ diff --git a/crates/shell/src/state.rs b/crates/shell/src/state.rs
      Update,
      ColorPicker,
 +    Hotspot,
-+    LayoutMode,
++    LayoutMode(bool),
 +    StyleChannel(usize,Option<u32>),
      Quit,
      RestartExplorer,
@@ -1254,7 +1263,54 @@ diff --git a/crates/shell/src/views/settings.rs b/crates/shell/src/views/setting
      nav.cut_top(6.0);
      for x in Page::ALL {
          let r = nav.cut_top(40.0).inset(0.0, 1.5);
-@@ -189,6 +189,21 @@
+@@ -134,6 +134,46 @@
+         self.ui.segments(r, &v);
+         // Whoever cannot see the row hears which one it is.
+         self.ui.out.spots[from..].iter_mut().for_each(|s| s.detail = title.into());
++    }
++    fn layout_mode(&mut self, master:bool) {
++        let r=self.a.cut_top(78.).inset(0.,3.);
++        if self.dry{return;}
++        let ui=&mut *self.ui;
++        let c=ui.c;
++        ui.p.fill(r,ROW_RADIUS,c.card);
++        let q=r.inset(ROW_PAD,0.);
++        ui.text("Window layout",rect(q.x,q.y+10.,q.w*0.4,20.),13.5,400,c.text);
++        let mut x=q.x;
++        for (key,w) in [("Ctrl",34.),("Alt",29.),("Space",46.)]{
++            let keycap=rect(x,q.y+37.,w,21.);
++            ui.p.fill(keycap,6.,c.well);
++            ui.center(key,keycap,11.5,500,c.dim);
++            x+=w+4.;
++        }
++        let w=276.0f32.min(q.w-140.);
++        let track=rect(q.right()-w,q.cy()-23.,w,46.);
++        ui.p.fill(track,14.,c.well);
++        let cells=track.inset(3.,3.).columns(2,4.);
++        for ((label,mode),cell) in [("Dwindle",false),("Master",true)].into_iter().zip(cells){
++            let on=mode==master;
++            let fg=if on{c.on_accent}else{c.dim};
++            if on{ui.p.fill(cell,11.,c.accent);}
++            let mut area=cell.inset(10.,0.);
++            let icon=area.cut_left(29.).center(26.,20.);
++            let (x,y)=(icon.x,icon.y);
++            // Both schematics match the first four actual tiles.
++            ui.p.fill(rect(x,y,12.,20.),2.3,fg);
++            if mode {
++                for dy in [0.,7.5,15.]{ui.p.fill(rect(x+14.,y+dy,12.,5.),1.6,fg);}
++            }else{
++                ui.p.fill(rect(x+14.,y,12.,9.),2.,fg);
++                for dx in [14.,21.]{ui.p.fill(rect(x+dx,y+11.,5.,9.),1.6,fg);}
++            }
++            ui.center(label,area,12.5,if on{600}else{400},if on{fg}else{c.text});
++            let spot=ui.spot(cell,label,11.,Act::LayoutMode(mode));
++            spot.role=Role::Radio(on);
++            spot.detail="Window layout".into();
++        }
+     }
+     fn button(&mut self, title: &str, sub: &str, label: &str, act: Act) {
+         let w = self.ui.p.measure(label, 13.0, 600) + 32.0;
+@@ -189,6 +229,21 @@
      let cfg = &st.cfg;
      match p {
          Page::General => {
@@ -1268,7 +1324,7 @@ diff --git a/crates/shell/src/views/settings.rs b/crates/shell/src/views/setting
 +            l.button("Wi-Fi and hotspot","Network name and password","Configure",Act::Url("ms-settings:network-status".into()));
 +            if smooth_platform::fusion::active(){
 +                l.section("Workspace");
-+                l.button("Window layout","Ctrl   Alt   Space",if st.master{"Master"}else{"Dwindle"},Act::LayoutMode);
++                l.layout_mode(st.master);
 +                l.button("Accent and Wisp","Panel, borders and pointer","Appearance",Act::Open(What::Settings(Page::Look)));
 +                l.button("System settings","Display, devices and applications","WinRust",Act::Url("ms-settings:".into()));
 +                l.button("Updates","WinRust, Smooth and WinRustSmooth","Check GitHub",Act::GitUpdates);
@@ -1276,7 +1332,7 @@ diff --git a/crates/shell/src/views/settings.rs b/crates/shell/src/views/setting
              l.section(tr("Basics"));
              l.pick(tr("Language"), "", picks!(cfg.general.language, general.language; tr("Automatic") => Lang::Auto, "English" => Lang::En, "Polski" => Lang::Pl));
              l.field(tr("What to call you"), "", Field::Name, st.user.split(' ').next().unwrap_or(""));
-@@ -212,7 +227,11 @@
+@@ -212,7 +267,11 @@
                  let r = rect(q.right() - 220.0, q.cy() - 15.0, 220.0, 30.0);
                  l.ui.slider(r, (cfg.look.tint - 0.3) / 0.65, None, tr("Tint"), Slide::Tint);
              }
@@ -1289,7 +1345,7 @@ diff --git a/crates/shell/src/views/settings.rs b/crates/shell/src/views/setting
              l.field(tr("Typeface"), tr("Name of an installed font; empty for the system one"), Field::Font, "Segoe UI");
              l.section(tr("Motion"));
              l.pick(tr("Character"), "", picks!(cfg.look.style, look.style; tr("Springy") => MotionStyle::Springy, tr("Calm") => MotionStyle::Calm));
-@@ -468,6 +487,29 @@
+@@ -468,6 +527,29 @@
  /// Limits from anywhere, in the format of `usage::own`.
  const EXAMPLE: &str = r#"{"name": "Budget", "windows": [{"label": "Tokens", "used": 40, "of": 200, "resets_at": "2027-02-01", "minutes": 43200}]}"#;
  

@@ -58,6 +58,7 @@ pub fn hex_to_colorref(hex: &str) -> u32 {
 #[allow(dead_code)] mod layout;
 mod tiles;
 mod borders;
+mod tint;
 
 mod wall;
 const DEFAULT:&str=include_str!("data/config.yaml");
@@ -156,6 +157,10 @@ fn main(){
         let parent=OpenProcess(0x00100000,0,pid);
         if parent.is_null(){std::process::exit(2);}
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let event_name:Vec<u16>="Local\\WinRustSmooth.AppearanceChanged\0".encode_utf16().collect();
+        let changed_event=CreateEventW(std::ptr::null(),0,0,event_name.as_ptr());
+        let handles=[parent,changed_event];
+        let count=if changed_event.is_null(){1}else{2};
         let mut keys=["busy";8];
         let mut last_system=None;let mut last_theme=None;
         let mut mode_key=false;
@@ -174,6 +179,7 @@ fn main(){
         let pacer=pacer();
         let mut waiting=None;
         let mut last_drag=None;
+        let mut tint=tint::Tint::default();
         let mut first=true;
         let notified=wall::refresh();
 
@@ -228,7 +234,7 @@ fn main(){
                     if (work.left,work.top,work.right,work.bottom)!=(prev.left,prev.top,prev.right,prev.bottom){prev=work;next=Some(now);}
                 }
                 let mode=if state.master{"Master"}else{"Dwindle"};
-                let status=format!("WinRustSmooth 0.9\n{mode} · 12 px\nWallpaper reload {notified}\nWork area {} {} {} {}\nTiled windows {}\nAccent {:06x} / {:08x}\nNative DWM border\nCtrl+Alt+Space {mode_key}\nHotkeys {:?}",prev.left,prev.top,prev.right,prev.bottom,state.count(),colors.0,colors.1,keys);
+                let status=format!("WinRustSmooth 0.10\n{mode} · 12 px\nWallpaper reload {notified}\nWork area {} {} {} {}\nTiled windows {}\nAccent {:06x} / {:08x}\nNative DWM border\nCtrl+Alt+Space {mode_key}\nHotkeys {:?}",prev.left,prev.top,prev.right,prev.bottom,state.count(),colors.0,colors.1,keys);
                 if report!=status{let _=std::fs::write(root.join("layout-status.txt"),&status);report=status;}
                 check=now+Duration::from_millis(950);
             }
@@ -244,9 +250,12 @@ fn main(){
                     last_drag=state.swap_target();
                     borders.drag(last_drag,active,look);
                 }
+                if last_drag.is_some()||tint.moving(){
+                    tint.update(last_drag,look.hover,look.motion,look.tint);
+                }
                 if state.moving(){state.advance();}
                 if borders.moving(){borders.advance(look);}
-                if state.moving()||borders.moving()||state.drag.is_some(){
+                if state.moving()||borders.moving()||state.drag.is_some()||tint.moving(){
                     // A lost frame notification cannot leave a transition half finished.
                     let requested=pacer.as_ref().is_some_and(|p|p.try_send(()).is_ok());
                     waiting=Some(Instant::now()+Duration::from_millis(if requested{55}else{8}));
@@ -254,8 +263,9 @@ fn main(){
             }
             let until=next.into_iter().chain(settle).chain(waiting).chain([check]).min().unwrap();
             let delay=until.saturating_duration_since(Instant::now()).as_millis() as u32;
-            let ret=MsgWaitForMultipleObjectsEx(1,&parent,delay+1,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+            let ret=MsgWaitForMultipleObjectsEx(count,handles.as_ptr(),delay+1,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
             if ret==WAIT_OBJECT_0 || ret==WAIT_FAILED{break;}
+            if count==2 && ret==WAIT_OBJECT_0+1{check=Instant::now();}
             let mut msg=std::mem::zeroed();
             while PeekMessageW(&mut msg,std::ptr::null_mut(),0,0,PM_REMOVE)!=0{
                 if msg.message==FRAME{waiting=None;continue;}
@@ -273,6 +283,7 @@ fn main(){
         for h in hooks{UnhookWinEvent(h);}
         state.restore_corners(&[]);
         borders.reset();
+        if !changed_event.is_null(){CloseHandle(changed_event);}
         CloseHandle(parent);
     }
 }

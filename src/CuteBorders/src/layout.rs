@@ -193,7 +193,7 @@ pub(crate) fn resized(cuts: &[Cut], was: Rect, now: Rect) -> Vec<(usize, i32)> {
         let end = if inside && was[i + 2] == c.edge && now[i + 2] != was[i + 2] {
             now[i + 2]
         } else if inside && was[i] == c.edge + c.gap && now[i] != was[i] {
-            now[i] - c.gap
+            now[i].saturating_sub(c.gap)
         } else {
             continue;
         };
@@ -201,7 +201,8 @@ pub(crate) fn resized(cuts: &[Cut], was: Rect, now: Rect) -> Vec<(usize, i32)> {
         let (min, max) = if c.node == 0 { RATIO } else { (15, 85) };
         if room > 0 {
             // rounded, so that asking for the same place again gives the same number
-            out.push((c.node, (((end - lo) * 100 + room / 2) / room).clamp(min, max)));
+            let pct = ((end as i64 - lo as i64) * 100 + room as i64 / 2) / room as i64;
+            out.push((c.node, pct.clamp(min as i64, max as i64) as i32));
         }
     }
     out
@@ -209,7 +210,7 @@ pub(crate) fn resized(cuts: &[Cut], was: Rect, now: Rect) -> Vec<(usize, i32)> {
 
 /// The window to go to from `rects[from]`: the nearest one lying that way, those in the same row or column first.
 pub(crate) fn neighbor(rects: &[Rect], from: usize, dir: Dir) -> Option<usize> {
-    let centre = |r: &Rect| ((r[0] + r[2]) / 2, (r[1] + r[3]) / 2);
+    let centre = |r: &Rect| (r[0] as i64 + r[2] as i64, r[1] as i64 + r[3] as i64);
     let a = rects.get(from)?;
     let (x, y) = centre(a);
     rects.iter().enumerate().filter_map(|(i, r)| {
@@ -345,6 +346,13 @@ mod tests {
         assert!(!refused(tile, [1631, 770, 2080, 1510]));
         assert!(!refused(tile, [100, 100, 1900, 1400]));
         assert!(holds(tile, [449, 760]) && !holds(tile, [660, 740]));
+    }
+
+    #[test]
+    fn directional_focus_on_monitors_at_large_virtual_offsets() {
+        let pair = [[i32::MIN+12, 12, i32::MIN+950, 700], [i32::MAX-950, 20, i32::MAX-12, 800]];
+        assert_eq!(neighbor(&pair, 0, Dir::Right), Some(1));
+        assert_eq!(neighbor(&pair, 1, Dir::Left), Some(0));
     }
 
     #[test]
