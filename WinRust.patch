@@ -151,6 +151,92 @@ new file mode 100644
 +        assert!(apply(0x1000000).is_err());
 +    }
 +}
+diff --git a/common/src/desktop.rs b/common/src/desktop.rs
+--- a/common/src/desktop.rs
++++ b/common/src/desktop.rs
+@@ -53,10 +53,21 @@
+     press(&HIDDEN, |st| all_press(st, &mut Live), toggle)
+ }
+ 
++/// The Alt+Tab action uses this same batch. Never enumerate windows while holding the lock.
++pub fn can_restore() -> bool {
++    let Some(shown) = HIDDEN.lock().unwrap().last.clone() else { return false };
++    !shown.hidden.is_empty() && restore_next(&shown, &Live, &open_windows())
++        && shown.hidden.iter().any(|&h| Live.exists(h) && Live.iconic(h) && eligible(h as HWND))
++}
++
++fn restore_next(st: &Shown, d: &impl Desk, open: &[isize]) -> bool {
++    open.is_empty() || (!st.hidden.is_empty() && st.hidden.iter().all(|&h| !d.exists(h) || d.iconic(h))
++        && open.iter().all(|h| st.stayed.contains(h)))
++}
++
+ fn all_press(st: &mut Shown, d: &mut impl Desk) -> (usize, usize) {
+     let open = d.open();
+-    let untouched = !st.hidden.is_empty() && st.hidden.iter().all(|&h| !d.exists(h) || d.iconic(h)) && open.iter().all(|h| st.stayed.contains(h));
+-    if untouched || open.is_empty() {
++    if restore_next(st, d, &open) {
+         for &h in st.hidden.iter().rev() {
+             if d.exists(h) {
+                 d.restore(h);
+@@ -74,7 +85,7 @@
+ }
+ 
+ /// What the last press did.
+-#[derive(Default)]
++#[derive(Clone, Default)]
+ struct Shown {
+     /// minimized by it, front first
+     hidden: Vec<isize>,
+@@ -206,11 +217,11 @@
+     }
+ 
+     fn minimize(&mut self, h: isize) {
+-        unsafe { ShowWindowAsync(h as HWND, SW_MINIMIZE) };
++        if eligible(h as HWND) && !self.iconic(h) { unsafe { ShowWindowAsync(h as HWND, SW_MINIMIZE) }; }
+     }
+ 
+     fn restore(&mut self, h: isize) {
+-        unsafe { ShowWindowAsync(h as HWND, SW_RESTORE) };
++        if eligible(h as HWND) && self.iconic(h) { unsafe { ShowWindowAsync(h as HWND, SW_RESTORE) }; }
+     }
+ }
+ 
+@@ -291,11 +302,15 @@
+ fn is_desktop(h: HWND) -> bool {
+     let mut cls = [0u16; 32];
+     let n = unsafe { GetClassNameW(h, cls.as_mut_ptr(), cls.len() as i32) } as usize;
+-    is_desktop_class(&String::from_utf16_lossy(&cls[..n]))
+-}
+-
+-fn is_desktop_class(c: &str) -> bool {
+-    matches!(c, "Progman" | "WorkerW")
++    shell_surface(&String::from_utf16_lossy(&cls[..n]))
++}
++
++/// Shared exclusions for the task switcher and Show desktop. Do not filter by
++/// process: regular folder windows can share the desktop's executable.
++pub fn shell_surface(c: &str) -> bool {
++    matches!(c, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
++        | "SmoothShell" | "SmoothShellHost" | "WinRustWallpaper" | "topbar"
++        | "WinRustSmoothShadow" | "WinRustSmoothDropTint")
+ }
+ 
+ #[cfg(test)]
+@@ -304,8 +319,12 @@
+ 
+     #[test]
+     fn desktop_classes() {
+-        assert!(super::is_desktop_class("Progman"));
+-        assert!(!super::is_desktop_class("Notepad"));
++        for class in ["Progman", "WorkerW", "SmoothShell", "SmoothShellHost", "Shell_TrayWnd",
++            "Shell_SecondaryTrayWnd", "WinRustWallpaper", "WinRustSmoothShadow", "WinRustSmoothDropTint"] {
++            assert!(super::shell_surface(class));
++        }
++        assert!(!super::shell_surface("RustExplorer"));
++        assert!(!super::shell_surface("Notepad"));
+     }
+ 
+     #[test]
 diff --git a/common/src/icons.rs b/common/src/icons.rs
 --- a/common/src/icons.rs
 +++ b/common/src/icons.rs
@@ -585,6 +671,8 @@ new file mode 100644
 +++ b/plugins/rs-shell/src/bridge.rs
 @@ -0,0 +1,171 @@
 +//! WinRust desktop and Smooth taskbar, at sign-in without Explorer.
++#[path = "../../../src/retiring.rs"]
++mod retiring;
 +use crate::{bridge_guard as guard, shell::dir, quiet, NO_WINDOW};
 +use std::{env, os::windows::process::CommandExt, process::Child, thread::sleep, time::{Duration,Instant}};
 +
@@ -666,9 +754,7 @@ new file mode 100644
 +        crate::shell::watch_stray_windows();
 +        // The desktop reads the bitmap once on creation. Finish decoding the first picture first.
 +        crate::shell::set_wallpaper();
-+        for name in ["WinRust.exe", "WinRustSmooth.exe", "rs-shell.exe", "smooth.exe", "cute-borders.exe", "rust-explorer.exe", "rs-launcher.exe", "rs.exe", "rust-settings.exe", "rtaskmgr-win32.exe", "wintools.exe", "photoview.exe", "wiztree.exe", "rs-du.exe", "rust-shortcuts.exe", "rs-wallpaper.exe"] {
-+            let _=std::fs::remove_file(dir().join(format!("{name}.retiring")));
-+        }
++        retiring::clear(&dir());
 +        self.apps.push(launch("rs-launcher.exe",&[])?);
 +        self.apps.push(launch("rust-explorer.exe",&["--desktop"])?);
 +        self.apps.push(launch("smooth.exe",&[])?);
@@ -3736,7 +3822,7 @@ diff --git a/plugins/rust-settings/src/smooth.rs b/plugins/rust-settings/src/smo
 new file mode 100644
 --- /dev/null
 +++ b/plugins/rust-settings/src/smooth.rs
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,148 @@
 +//! The native Windows settings view owns no second copy of config.toml.
 +//! Only bounded values cross the bridge. Smooth applies the changes through App::set.
 +use crate::{Dial, Op, Row};
@@ -3800,7 +3886,27 @@ new file mode 100644
 +fn colors() -> Option<winrust_common::pointer::Channels> {
 +    winrust_common::pointer::parse(&read("appearance.ini")?)
 +}
++// The tiler can be installed independently from the taskbar.
++fn zone() -> usize {
++    match read("layout.zone").as_deref().map(str::trim) {
++        Some("medium") => 1,
++        Some("large") => 2,
++        _ => 0,
++    }
++}
++fn zone_label() -> String {
++    [t!("Малая", "Small"), t!("Средняя", "Medium"), t!("Большая", "Large")][zone()].into()
++}
++fn cycle_zone() {
++    let Some(root) = std::env::var_os("LOCALAPPDATA") else { return };
++    let path = PathBuf::from(root).join("WinRustSmooth").join("layout.zone");
++    let mode = ["small", "medium", "large"][(zone()+1)%3];
++    if std::fs::write(path,mode).is_err(){
++        crate::note(t!("Не удалось изменить зону тайлинга","Could not change the drop zone").into());
++    }
++}
 +pub(crate) fn activate(id:u8){
++    if id==60 { cycle_zone(); return; }
 +    match id{
 +        0..=54 | 56 =>if let Some(v)=value(id){write(id,(v+1)%WIDTH[id as usize]);},
 +        80..=85 | 87..=95 | 98 | 99 | 108 | 110..=119 => appearance::activate(id),
@@ -3823,7 +3929,7 @@ new file mode 100644
 +}
 +fn available(row: &Row, mask: u8) -> bool {
 +    match row {
-+        Row::Cycle(_, _, Op::Smooth(0)) => mask & 2 != 0,
++        Row::Cycle(_, _, Op::Smooth(0 | 60)) => mask & 2 != 0,
 +        Row::Switch(_, _, Op::Smooth(3)) | Row::Slider(_, Dial::Smooth(4))
 +        | Row::Cycle(_, _, Op::Smooth(81)) | Row::Switch(_, _, Op::Smooth(91)) => mask & 1 != 0,
 +        Row::Hint(inner, _) => available(inner, mask),
@@ -3851,6 +3957,7 @@ new file mode 100644
 +        for mask in 0..=3 {
 +            assert_eq!(component_mask(true, Some(&format!("{mask}\r\n"))), mask);
 +            assert_eq!(available(&Row::Cycle(String::new(), String::new, Op::Smooth(0)), mask), mask & 2 != 0);
++            assert_eq!(available(&Row::Cycle(String::new(), zone_label, Op::Smooth(60)), mask), mask & 2 != 0);
 +            assert_eq!(available(&Row::Slider(String::new(), Dial::Smooth(4)), mask), mask & 1 != 0);
 +            assert!(available(&Row::Slider(String::new(), Dial::Smooth(2)), mask));
 +        }
@@ -3874,10 +3981,13 @@ diff --git a/plugins/rust-settings/src/smooth_rows.in b/plugins/rust-settings/sr
 new file mode 100644
 --- /dev/null
 +++ b/plugins/rust-settings/src/smooth_rows.in
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,75 @@
 +vec![
 +    Row::Header(t!("Рабочее пространство", "Workspace").into()),
 +    Row::Cycle(t!("Раскладка окон", "Window layout").into(),||choice(0,&["Dwindle", "Master"]),Op::Smooth(0)),
++    Row::Hint(Box::new(Row::Cycle(t!("Зона тайлинга", "Tiling drop zone").into(),zone_label,Op::Smooth(60))),
++        t!("Новые окна свободны. Перетащите окно на схему вверху экрана, чтобы добавить его в раскладку. Вытяните из раскладки за заголовок, чтобы освободить.",
++           "Windows open freely. Drop a title bar on a layout at the top to tile. Drag it away to release the window.").into()),
 +    Row::Slider(t!("Непрозрачность панели", "Bar opacity").into(),Dial::Smooth(1)),
 +    Row::Slider(t!("Тени панели", "Panel shadows").into(),Dial::Smooth(2)),
 +    Row::Switch(t!("Одинаковые тени окон и панели", "Match window shadows to panel").into(),||toggle(3),Op::Smooth(3)),
@@ -6413,15 +6523,227 @@ new file mode 100644
 +    }
 +    doctor(dir)
 +}
+diff --git a/src/hybrid/reinstall.rs b/src/hybrid/reinstall.rs
+new file mode 100644
+--- /dev/null
++++ b/src/hybrid/reinstall.rs
+@@ -0,0 +1,206 @@
++//! Recreate the installed set from this installer. This path never registers
++//! components, rewrites user preferences, activates cursors or starts a shell.
++use super::*;
++use std::{borrow::Cow, io, os::windows::fs::{MetadataExt, OpenOptionsExt}};
++use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_DELETE_ON_CLOSE};
++
++const SETUP: &str = "WinRust.exe";
++const ALTERNATE: &str = "WinRustSmooth.exe";
++
++fn ordinary(path: &Path, directory: bool) -> Result<(), String> {
++    let meta = fs::symlink_metadata(path).map_err(|e| format!("{} · {e}", path.display()))?;
++    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
++        (if directory { !meta.is_dir() } else { !meta.is_file() }) {
++        return Err(format!("{} · {}", t!("Неподходящий путь", "Unexpected path"), path.display()));
++    }
++    Ok(())
++}
++
++// The directory is created exclusively. Cleanup never enumerates or recursively
++// deletes contents. It only removes the exact files created by this operation.
++struct Stage {
++    root: PathBuf,
++    entries: Vec<&'static str>,
++    theme: cursor::Theme,
++    setup: Vec<u8>,
++}
++
++impl Stage {
++    fn new() -> Result<Self, String> {
++        let source = env::current_exe().map_err(|e| e.to_string())?;
++        let setup = fs::read(source).map_err(|e| e.to_string())?;
++        Self::create(&home(), setup)
++    }
++
++    fn create(parent: &Path, setup: Vec<u8>) -> Result<Self, String> {
++        let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
++        let root = parent.join(format!(".wisp-install-{}-{}", std::process::id(), time.as_nanos()));
++        fs::create_dir(&root).map_err(|e| e.to_string())?;
++        Ok(Self { root, entries: Vec::new(), theme: cursor::options(), setup })
++    }
++
++    fn content(&self, name: &str) -> Cow<'_, [u8]> {
++        if matches!(name, SETUP | ALTERNATE) { Cow::Borrowed(&self.setup) }
++        else if cursor::FILES.contains(&name) { Cow::Owned(cursor::render_with(bytes(name), self.theme)) }
++        else { Cow::Borrowed(bytes(name)) }
++    }
++
++    fn verify(&self, dir: &Path, name: &str) -> Result<(), String> {
++        let path = dir.join(name);
++        ordinary(&path, false)?;
++        if !matches_file(&path, &self.content(name)) {
++            return Err(format!("{name} · {}", t!("Файл не прошёл проверку", "File verification failed")));
++        }
++        Ok(())
++    }
++
++    fn build(&mut self, dir: &Path, name: &'static str) -> Result<(), String> {
++        if self.entries.contains(&name) { return Ok(()); }
++        let dst = dir.join(name);
++        if dst.try_exists().map_err(|e| e.to_string())? { ordinary(&dst, false)?; }
++        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(self.root.join(name))
++            .map_err(|e| format!("{name} · {e}"))?;
++        self.entries.push(name);
++        file.write_all(&self.content(name)).and_then(|_| file.sync_all()).map_err(|e| format!("{name} · {e}"))?;
++        drop(file);
++        self.verify(&self.root, name)
++    }
++
++    fn publish(&mut self, dir: &Path, name: &str) -> Result<(), String> {
++        let Some(i) = self.entries.iter().position(|&e| e == name) else {
++            return Err(format!("{name} · {}", t!("Нет подготовленного файла", "File was not staged")));
++        };
++        self.verify(&self.root, name)?;
++        let dst = dir.join(name);
++        session_update::replace(&dst, &self.root.join(name)).map_err(|e| format!("{name} · {e}"))?;
++        self.entries.swap_remove(i);
++        self.verify(dir, name)
++    }
++
++    fn cleanup(&mut self) -> io::Result<()> {
++        for file in self.entries.drain(..) {
++            let _ = fs::remove_file(self.root.join(file));
++        }
++        fs::remove_dir(&self.root)
++    }
++}
++
++impl Drop for Stage {
++    fn drop(&mut self) {
++        if !self.entries.is_empty() { let _ = self.cleanup(); }
++    }
++}
++
++fn index_is_layout(i: usize) -> bool { engine::bit(PLUGINS[i].name).is_some() }
++
++fn unchanged(ids: &[usize], dir: &Path) -> Result<(), String> {
++    if ids.is_empty() || rows().any(|i| ids.contains(&i) != installed(PLUGINS[i].name)) {
++        return Err(t!("Состав изменился. Откройте установщик заново.", "The installed set changed. Reopen the installer.").into());
++    }
++    if ids.iter().any(|&i| index_is_layout(i)) { engine::read(dir).map_err(|e| e.to_string())?; }
++    Ok(())
++}
++
++fn install_layout(stage: &mut Stage, dir: &Path) -> Result<(), String> {
++    // Keep layout-components and the user's own cute-borders.yaml as they are.
++    stage.publish(dir, "default.yaml")?;
++    let running = session_update::local(engine::HOST).is_some();
++    if running { session_update::pause_layout()?; }
++    let swap = stage.publish(dir, engine::HOST);
++    // Restart even after a failed move: the old path may have been restored.
++    let previous = running && stage.entries.contains(&engine::HOST);
++    let start = if previous || swap.is_ok() { session_update::start_layout() } else { Ok(()) };
++    match (swap, start) {
++        (Err(a), Err(b)) => Err(format!("{a}\n{b}")),
++        (Err(e), _) | (_, Err(e)) => Err(e),
++        (Ok(()), Ok(())) if running && session_update::local(engine::HOST).is_none() =>
++            Err(t!("Не удалось перезапустить управление окнами", "Could not restart the window manager").into()),
++        _ => Ok(()),
++    }
++}
++
++fn replace_set(stage: &mut Stage, dir: &Path, ids: &[usize]) -> Result<(), String> {
++    let desktop = ids.iter().any(|&i| PLUGINS[i].name == RUST_EXPLORER);
++    let mut shared = LICENSES.to_vec();
++    if dir.join(ALTERNATE).is_file() { shared.push(ALTERNATE); }
++    if dir.join(SETUP).is_file() || !shared.contains(&ALTERNATE) { shared.push(SETUP); }
++    for &name in &shared { stage.build(dir, name)?; }
++    for &i in ids {
++        for &name in files(PLUGINS[i].name) { stage.build(dir, name)?; }
++    }
++    if desktop { doctor(&stage.root)?; }
++    unchanged(ids, dir)?;
++    for name in shared { stage.publish(dir, name)?; }
++    for &i in ids {
++        JOB.store(i, Relaxed);
++        let layout = index_is_layout(i);
++        let result = if layout { install_layout(stage, dir) } else {
++            let name = PLUGINS[i].name;
++            files(name).iter().try_for_each(|&f| stage.publish(dir, f))
++                .and_then(|_| if name == RUST_EXPLORER { doctor(dir) } else { Ok(()) })
++        };
++        for &j in ids {
++            if i == j || (layout && index_is_layout(j)) {
++                RESULTS.lock().unwrap().push((j, true, result.as_ref().err().cloned()));
++            }
++        }
++        result?;
++        if layout { break; } // Both choices share a single host, always last.
++    }
++    unchanged(ids, dir)
++}
++
++fn run(ids: &[usize]) -> Result<String, String> {
++    let dir = bin();
++    ordinary(&home(), true)?;
++    ordinary(&dir, true)?;
++    let _guard = fs::OpenOptions::new().write(true).create_new(true).share_mode(0)
++        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(home().join(".wisp-reinstall.lock"))
++        .map_err(|e| format!("{} · {e}", t!("Переустановка недоступна", "Reinstall unavailable")))?;
++    unchanged(ids, &dir)?;
++    let mut stage = Stage::new()?;
++    let result = replace_set(&mut stage, &dir, ids);
++    let cleanup = stage.cleanup();
++    if let Err(e) = result {
++        return Err(if let Err(d) = cleanup { format!("{e}\n{d}") } else { e });
++    }
++    cleanup.map_err(|e| format!("{} · {e}", t!("Не удалось убрать временные файлы", "Could not clean temporary files")))?;
++    session_update::clear_retired(&dir);
++    let mut text = t!("Настройки, ярлыки и схема курсоров сохранены.", "Settings, shortcuts and the cursor scheme are unchanged.").to_owned();
++    if ids.iter().any(|&i| matches!(PLUGINS[i].name, RUST_EXPLORER | "smooth")) {
++        text.push_str(t!(" Новая оболочка запустится при следующем входе.", " The new shell starts at the next sign-in."));
++    }
++    Ok(text)
++}
++
++pub(crate) fn selected(mut ids: Vec<usize>) -> Result<String, String> {
++    // Replace the shell only after its dependencies, and restart the layout
++    // process last so staging and the desktop check never disrupt the session.
++    ids.sort_by_key(|&i| (index_is_layout(i), PLUGINS[i].name == RUST_EXPLORER));
++    *STEPS.lock().unwrap() = ids.iter().map(|&i| (i, true)).collect();
++    let result = run(&ids);
++    STEPS.lock().unwrap().clear();
++    result
++}
++
++/// The installer's --verify exercise uses its temporary payload tree only.
++/// Reject corrupt staged files before changing the destination, deduplicate
++/// the shared host and leave unrelated files and user settings alone.
++pub(super) fn verify(dir: &Path) -> Result<(), String> {
++    let mut stage = Stage::create(dir, Vec::new())?;
++    let name = "default.yaml";
++    for _ in 0..2 { stage.build(dir, name)?; }
++    if stage.entries != [name] { return Err("Duplicate layout payload".into()); }
++    let staged = stage.root.join(name);
++    fs::write(&staged, b"corrupt").map_err(|e| e.to_string())?;
++    if stage.publish(dir, name).is_ok() || !matches_file(&dir.join(name), bytes(name)) {
++        return Err("Unverified replacement".into());
++    }
++    fs::write(staged, bytes(name)).map_err(|e| e.to_string())?;
++    stage.publish(dir, name)?;
++    let other = stage.root.join("unrelated");
++    fs::write(&other, b"keep").map_err(|e| e.to_string())?;
++    if stage.cleanup().is_ok() || !matches_file(&other, b"keep") { return Err("Unexpected cleanup".into()); }
++    fs::remove_file(other).map_err(|e| e.to_string())?;
++    stage.cleanup().map_err(|e| e.to_string())
++}
 diff --git a/src/hybrid.rs b/src/hybrid.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/hybrid.rs
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,204 @@
 +//! Embedded components for one interactive Windows user.
 +use super::*;
 +use winrust_common::{install::layout as engine, reg};
 +mod components;
++pub(crate) mod reinstall;
 +pub(crate) use components::apply_layout;
 +include!(concat!(env!("OUT_DIR"), "/payload.rs"));
 +
@@ -6550,7 +6872,7 @@ new file mode 100644
 +    Ok(())
 +}
 +pub fn save_sources(hwnd:HWND){
-+    let p=env::current_exe().unwrap().with_file_name("Wisp-0.16.zip");
++    let p=env::current_exe().unwrap().with_file_name("Wisp-0.17.zip");
 +    let msg=if p.exists() && !matches_file(&p,bytes("Sources.zip")) {"Файл с таким именем уже существует.".into()}
 +        else {put(&p,bytes("Sources.zip")).map(|_|p.display().to_string()).unwrap_or_else(|e|e)};
 +    unsafe{MessageBoxW(hwnd,wide(&msg).as_ptr(),wide("Wisp").as_ptr(),MB_OK);}
@@ -6594,6 +6916,7 @@ new file mode 100644
 +        }
 +        for p in PLUGINS {unpack(&d,files(p.name))?;}
 +        if !PAYLOAD.iter().all(|(f,b)|matches_file(&d.join(f),b)){return Err("Unmapped files".into());}
++        reinstall::verify(&d)?;
 +        components::verify(&d)
 +    })();
 +    let _=fs::remove_file(d.join(engine::FLAGS));
@@ -7369,6 +7692,54 @@ new file mode 100644
 +        assert!(retained(current, [None; COUNT]));
 +    }
 +}
+diff --git a/src/retiring.rs b/src/retiring.rs
+new file mode 100644
+--- /dev/null
++++ b/src/retiring.rs
+@@ -0,0 +1,43 @@
++//! An older image can remain mapped until its process exits. Only these
++//! managed names may be retired and later removed by the login host.
++use std::{fs, path::Path};
++
++pub fn image(name: &str) -> bool {
++    matches!(name, "WinRust.exe" | "WinRustSmooth.exe" | "rs-shell.exe" | "smooth.exe" |
++        "cute-borders.exe" | "rust-explorer.exe" | "rs-launcher.exe" | "rs.exe" |
++        "rust-settings.exe" | "rtaskmgr-win32.exe" | "wintools.exe" | "photoview.exe" |
++        "wiztree.exe" | "rs-du.exe" | "rust-shortcuts.exe" | "rs-wallpaper.exe")
++}
++
++fn ours(file: &str) -> bool {
++    let Some(stem) = file.strip_suffix(".retiring") else { return false };
++    if image(stem) { return true; } // previous releases
++    let Some((name, tag)) = stem.split_once(".wisp-") else { return false };
++    image(name) && tag.len() == 16 && tag.bytes().all(|b| b.is_ascii_hexdigit())
++}
++
++pub fn clear(dir: &Path) {
++    let Ok(items) = fs::read_dir(dir) else { return };
++    for entry in items.flatten() {
++        if entry.file_name().to_str().is_some_and(ours) && entry.file_type().is_ok_and(|t| t.is_file()) {
++            // Another session may still have this exact image open.
++            let _ = fs::remove_file(entry.path());
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_managed_images_with_exact_retirement_names() {
++        assert!(ours("smooth.exe.retiring"));
++        assert!(ours("rs-shell.exe.wisp-00005afa00000103.retiring"));
++        for path in ["smooth.exe", "other.exe.retiring", "smooth.exe.wisp-x.retiring",
++            "custom.exe.wisp-00005afa00000103.retiring", "smooth.exe.wisp-00005afa00000103.retiring.txt",
++            "smooth.exe.wisp-00005afa0000010!.retiring", "config.toml.retiring"] {
++            assert!(!ours(path));
++        }
++    }
++}
 diff --git a/src/selection.rs b/src/selection.rs
 --- a/src/selection.rs
 +++ b/src/selection.rs
@@ -7482,7 +7853,7 @@ diff --git a/src/session_update.rs b/src/session_update.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/session_update.rs
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,151 @@
 +//! Per-user folder routing and an in-session upgrade of our own layout process.
 +use super::*;
 +use winrust_common::{reg,proc};
@@ -7560,11 +7931,23 @@ new file mode 100644
 +    Ok(())
 +}
 +
-+pub fn stop_layout() -> Result<(), String> {
++pub fn stop_layout() -> Result<(), String> { stop_host(true) }
++
++/// A reinstall must not terminate a process or interrupt an unrelated host.
++pub fn pause_layout() -> Result<(), String> {
++    if local(winrust_common::install::layout::HOST).is_some() && local("rs-shell.exe").is_none() {
++        return Err(t!("Не найдена оболочка для перезапуска тайлинга", "The active layout host has no shell to restart it").into());
++    }
++    stop_host(false)
++}
++
++fn stop_host(allow_legacy_exit: bool) -> Result<(), String> {
 +    let file = winrust_common::install::layout::HOST;
 +    let Some(pid) = local(file) else { return Ok(()) };
 +    unsafe {
-+        let h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | 0x00100000, 0, pid);
++        let access = PROCESS_QUERY_LIMITED_INFORMATION | 0x00100000 |
++            if allow_legacy_exit { PROCESS_TERMINATE } else { 0 };
++        let h = OpenProcess(access, 0, pid);
 +        if h.is_null() {
 +            return if local(file) == Some(pid) { Err(std::io::Error::last_os_error().to_string()) } else { Ok(()) };
 +        }
@@ -7576,33 +7959,91 @@ new file mode 100644
 +            let graceful = signal(r"Local\WinRustSmooth.LayoutStop");
 +            if graceful { wake_layout(); }
 +            WaitForSingleObject(h, if graceful { 2200 } else { 0 }) == WAIT_OBJECT_0 ||
-+                (!graceful && TerminateProcess(h, 0) != 0 && WaitForSingleObject(h, 1200) == WAIT_OBJECT_0)
++                (allow_legacy_exit && !graceful && TerminateProcess(h, 0) != 0 && WaitForSingleObject(h, 1200) == WAIT_OBJECT_0)
 +        };
 +        CloseHandle(h);
 +        if !stopped { return Err("Could not stop the layout host in this session".into()); }
 +    }
 +    Ok(())
 +}
-+pub fn replace(path:&Path,tmp:&Path)->std::io::Result<()>{
-+    let Err(original)=fs::rename(tmp,path) else{return Ok(());};
-+    let name=path.file_name().unwrap_or_default().to_string_lossy();
-+    if !matches!(name.as_ref(),"WinRust.exe"|"WinRustSmooth.exe"|"rs-shell.exe"|"smooth.exe"|"cute-borders.exe"|"rust-explorer.exe"|"rs-launcher.exe"|"rs.exe"|"rust-settings.exe"|"rtaskmgr-win32.exe"|"wintools.exe"|"photoview.exe"|"wiztree.exe"|"rs-du.exe"|"rust-shortcuts.exe"|"rs-wallpaper.exe") || !path.is_file(){return Err(original);}
-+    // Keep mapped images valid until their sessions exit. No file copies or backups.
-+    let old=path.with_extension("exe.retiring");
-+    if old.exists(){fs::remove_file(&old)?;}
-+    fs::rename(path,&old)?;
-+    if let Err(e)=fs::rename(tmp,path){
-+        fs::rename(&old,path)?;
-+        return Err(e);
++#[path = "retiring.rs"]
++mod retiring;
++pub(crate) use retiring::clear as clear_retired;
++
++// MoveFileW refuses to overwrite a file. A PID can be reused while an earlier
++// generation is still running, so try a new tag rather than clearing its name.
++fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
++    use std::os::windows::ffi::OsStrExt;
++    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
++    let w = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
++    if unsafe { MoveFileW(w(from).as_ptr(), w(to).as_ptr()) } == 0 {
++        return Err(std::io::Error::last_os_error());
 +    }
-+    let _=fs::remove_file(&old);
 +    Ok(())
 +}
 +
++pub fn replace(path: &Path, tmp: &Path) -> std::io::Result<()> {
++    let Err(original) = fs::rename(tmp, path) else { return Ok(()) };
++    let Some(name) = path.file_name().and_then(|s| s.to_str()) else { return Err(original) };
++    if !retiring::image(name) || !path.is_file() { return Err(original); }
++    static SEQUENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++    for _ in 0..256 {
++        let tag = SEQUENCE.fetch_add(1, Relaxed);
++        let old = path.with_file_name(format!("{name}.wisp-{:08x}{tag:08x}.retiring", std::process::id()));
++        match move_new(path, &old) {
++            Ok(()) => {}
++            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
++            Err(e) => return Err(e),
++        }
++        if let Err(e) = move_new(tmp, path) {
++            move_new(&old, path)?;
++            return Err(e);
++        }
++        // No copies are kept. Windows may only release this mapping at sign-out.
++        let _ = fs::remove_file(old);
++        return Ok(());
++    }
++    Err(original)
++}
 diff --git a/src/ui/actions.rs b/src/ui/actions.rs
 --- a/src/ui/actions.rs
 +++ b/src/ui/actions.rs
-@@ -42,22 +42,6 @@
+@@ -7,7 +7,34 @@
+     InstallAll,
+     Rollback,
+     UpdatePicked,
++    Reinstall,
+ }
++pub(crate) const ID_REINSTALL: usize = 19;
++thread_local! { pub(crate) static REINSTALLING: Cell<bool> = const { Cell::new(false) }; }
++
++pub(crate) fn can_reinstall() -> bool {
++    PAGE.get() == 0 && !UPD_ONLY.get() && rows().any(|i| INSTALLED[i].load(Relaxed)) &&
++        rows().all(|i| INSTALLED[i].load(Relaxed) == SELECTED[i].load(Relaxed))
++}
++
++pub(crate) fn reinstall_dialog() -> Dialog {
++    let has = |key: &str| rows().any(|i| PLUGINS[i].name == key && INSTALLED[i].load(Relaxed));
++    let mut text = t!("Заменим файлы всех установленных компонентов. Настройки, ярлыки и выбранная схема курсоров сохранятся. Сеанс останется открытым.",
++        "Replace all installed component files. Your settings, shortcuts and cursor scheme will stay in place. You will remain signed in.").to_owned();
++    if has(RUST_EXPLORER) || has("smooth") {
++        text.push_str(t!("\n\nНовая оболочка запустится при следующем входе.", "\n\nThe new shell will start at the next sign-in."));
++    }
++    if has("window-tiling") {
++        text.push_str(t!("\nПосле перезапуска тайлинга окна останутся свободными.", "\nTiling restarts now. Windows will stay free until you drop them on a layout."));
++    } else if has("cute-borders") {
++        text.push_str(t!("\nРамки окон перезапустятся сразу.", "\nWindow borders will restart now."));
++    }
++    Dialog {
++        title: t!("Переустановить Wisp?", "Reinstall Wisp?").into(), text,
++        ok: t!("Переустановить", "Reinstall").into(), danger: false, act: Act::Reinstall,
++    }
++}
++
+ pub(crate) struct Dialog {
+     pub(crate) title: String,
+     pub(crate) text: String,
+@@ -42,22 +69,6 @@
      });
  }
  
@@ -7625,7 +8066,7 @@ diff --git a/src/ui/actions.rs b/src/ui/actions.rs
  /// The job ended (WM_DONE): the done page.
  pub(crate) unsafe fn finished(hwnd: HWND) {
      KillTimer(hwnd, 1);
-@@ -73,16 +57,30 @@
+@@ -73,16 +84,30 @@
      apply_steps(h, rm.iter().map(|&i| (i, false)).chain(add.iter().map(|&i| (i, true))).collect(), false)
  }
  
@@ -7660,7 +8101,7 @@ diff --git a/src/ui/actions.rs b/src/ui/actions.rs
                  if install { added.push(PLUGINS[i].title.get()) } else { removed.push(PLUGINS[i].title.get()) }
                  RESULTS.lock().unwrap().push((i, install, None));
              }
-@@ -105,8 +103,14 @@
+@@ -105,8 +130,14 @@
      if !failed.is_empty() {
          return Err(format!("{}.{}", failed.join("; "), if done.is_empty() { String::new() } else { format!(" {done}.") }));
      }
@@ -7677,11 +8118,18 @@ diff --git a/src/ui/actions.rs b/src/ui/actions.rs
  }
  
  /// A purge that has run stays on: unticking it would only delete purge.exe, the apps do not come back.
-@@ -128,7 +132,11 @@
+@@ -127,8 +158,18 @@
+     if !run {
          return;
      }
++    REINSTALLING.set(matches!(d.act, Act::Reinstall));
      match d.act {
 -        Act::Rollback => start(hwnd, PLUGINS.len(), rollback),
++        Act::Reinstall => {
++            if !can_reinstall() { return; }
++            let ids = rows().filter(|&i| INSTALLED[i].load(Relaxed)).collect();
++            start(hwnd, STARTING, move || hybrid::reinstall::selected(ids))
++        }
 +        Act::Rollback => {
 +            let h = hwnd as isize;
 +            let steps = rows().filter(|&i| INSTALLED[i].load(Relaxed)).map(|i| (i,false)).collect::<Vec<_>>();
@@ -7831,7 +8279,13 @@ diff --git a/src/ui/desk.rs b/src/ui/desk.rs
          (0, a) => (tf!("Установить ({a})", "Install ({a})", ar: "تثبيت ({a})", ja: "インストール ({a})", pt: "Instalar ({a})", zh: "安装（{a}）", es: "Instalar ({a})", de: "Installieren ({a})", fr: "Installer ({a})", tr: "Yükle ({a})", tw: "安裝（{a}）", uk: "Установити ({a})"), 0),
          (r, 0) => (tf!("Удалить ({r})", "Remove ({r})", ar: "إزالة ({r})", ja: "削除 ({r})", pt: "Remover ({r})", zh: "移除（{r}）", es: "Quitar ({r})", de: "Entfernen ({r})", fr: "Supprimer ({r})", tr: "Kaldır ({r})", tw: "移除（{r}）", uk: "Видалити ({r})"), 2),
          (r, a) => (tf!("Применить +{a} −{r}", "Apply +{a} −{r}", ar: "تطبيق +{a} −{r}", ja: "適用 +{a} −{r}", pt: "Aplicar +{a} −{r}", zh: "应用 +{a} −{r}", es: "Aplicar +{a} −{r}", de: "Anwenden +{a} −{r}", fr: "Appliquer +{a} −{r}", tr: "Uygula +{a} -{r}", tw: "套用 +{a} −{r}", uk: "Застосувати +{a} −{r}"), 0),
-@@ -118,165 +118,151 @@
+@@ -113,170 +113,174 @@
+     match PAGE.get() {
+         3 => Some((ID_BACK, t!("К параметрам", "Options", ar: "الخيارات", ja: "オプション", pt: "Opções", zh: "选项", es: "Opciones", de: "Zu den Optionen", tr: "Seçenekler", tw: "選項", uk: "До параметрів"))),
+         0 if UPD_ONLY.get() => Some((ID_BACK, t!("Назад", "Back", ar: "رجوع", ja: "戻る", pt: "Voltar", zh: "上一步", es: "Atrás", de: "Zurück", fr: "Retour", tr: "Geri", tw: "上一步", ko: "뒤로", uk: "Назад"))),
++        0 if can_reinstall() => Some((ID_REINSTALL, t!("Переустановить", "Reinstall"))),
+         0 if any_stale() && diff() != (vec![], vec![]) => Some((ID_UPD_PAGE, t!("Обновить…", "Update…", ar: "تحديث…", ja: "更新…", pt: "Atualizar…", zh: "更新…", es: "Actualización.", tw: "更新…", uk: "Оновити…"))), // else the primary button is this one
+         _ => None,
      }
  }
  
@@ -8042,7 +8496,10 @@ diff --git a/src/ui/desk.rs b/src/ui/desk.rs
 -            let (sub, fg) = if let Some(i) = over {
 -                (kept_text(PLUGINS[i].name).unwrap_or(PLUGINS[i].desc.get()).to_string(), SOFT)
 +            let head = if !s.upd && any_stale() && s.add.is_empty() && s.rm.is_empty(){t!("Доступно обновление","Update available")}else if s.upd { t!("Обновление", "Update", ja: "更新", pt: "Atualização", zh: "更新", es: "Actualizar", tw: "更新", uk: "Оновлення") } else { t!("Выберите компоненты", "Choose components", ja: "置き換えたいものをクリックしてください", pt: "Clique no que você quer substituir", zh: "点击想要替换的部分", cs: "Klikněte na to, co chcete nahradit", es: "Haz clic en lo que quieras reemplazar", de: "Klicken Sie auf das, was ersetzt werden soll", fr: "Cliquez sur ce que vous voulez remplacer", tr: "Değiştirmek istediğinize tıklayın", tw: "點選想要取代的部分", ko: "바꾸고 싶은 것을 클릭하세요", uk: "Клацніть те, що хочете замінити", ar: "انقر على ما تريد استبداله") };
-+            let (sub, fg) = if let Some(i) = over.filter(|&i|i<PLUGINS.len()) {
++            let (sub, fg) = if HOVER.get() == Some(ID_REINSTALL) {
++                (t!("Заменим файлы установленных компонентов. Настройки, ярлыки и схема курсоров сохранятся.",
++                    "Replace installed files while keeping your settings, shortcuts and cursor scheme.").to_owned(), SOFT)
++            } else if let Some(i) = over.filter(|&i|i<PLUGINS.len()) {
 +                (match PLUGINS[i].name{
 +                    "cute-borders"=>t!("Скругления, цвет контура и тени окон. Положение окон не меняется.","Rounded corners, borders and shadows. Window positions stay unchanged."),
 +                    "window-tiling"=>t!("Ctrl + Alt + пробел переключает раскладки Dwindle и Master. Перетащите окно на соседнее, чтобы поменять их местами.","Ctrl + Alt + Space switches between Dwindle and Master. Drag a window onto another to swap their positions."),
@@ -8069,6 +8526,20 @@ diff --git a/src/ui/desk.rs b/src/ui/desk.rs
              };
              (head, sub, fg)
          }
++        2 if REINSTALLING.get() => {
++            let detail = s.steps.iter().find(|(i, _)| *i == s.job)
++                .map(|&(i, _)| PLUGINS[i].title.get())
++                .unwrap_or(t!("Подготовка и проверка файлов", "Preparing and verifying files"));
++            (t!("Переустановка Wisp", "Reinstalling Wisp"), detail.to_owned(), SOFT)
++        }
++        3 if REINSTALLING.get() => {
++            if ok { (t!("Wisp переустановлен", "Wisp reinstalled"), msg, SOFT) }
++            else {
++                let reason = over.and_then(|i| s.results.iter().find(|r| r.0 == i))
++                    .and_then(|r| r.2.clone()).unwrap_or(msg);
++                (t!("Переустановка не завершена", "Reinstall incomplete"), reason, red)
++            }
++        }
          2 => {
 -            let head = if all { t!("Удаление WinRust", "Removing WinRust", ar: "جارٍ إزالة WinRust", ja: "WinRust を削除しています", pt: "Removendo a WinRust", zh: "正在移除 WinRust", es: "Quitando WinRust", de: "WinRust wird entfernt", fr: "Désinstallation de WinRust", tr: "WinRust kaldırılıyor", tw: "正在移除 WinRust", uk: "Видалення WinRust") } else { t!("Установка WinRust", "Installing WinRust", ar: "جارٍ تثبيت WinRust", ja: "WinRust をインストールしています", pt: "Instalando a WinRust", zh: "正在安装 WinRust", es: "Instalando WinRust", de: "WinRust wird installiert", fr: "Installation de WinRust", tr: "WinRust yükleniyor", tw: "正在安裝 WinRust", uk: "Установлення WinRust") };
 +            let head = if all { t!("Удаление Wisp", "Removing Wisp", ja: "WinRust を削除しています", pt: "Removendo a WinRust", zh: "正在移除 WinRust", es: "Quitando WinRust", de: "WinRust wird entfernt", fr: "Désinstallation de WinRust", tr: "WinRust kaldırılıyor", tw: "正在移除 WinRust", uk: "Видалення WinRust") } else { t!("Установка Wisp", "Installing Wisp", ja: "WinRust をインストールしています", pt: "Instalando a WinRust", zh: "正在安装 WinRust", es: "Instalando WinRust", de: "WinRust wird installiert", fr: "Installation de WinRust", tr: "WinRust yükleniyor", tw: "正在安裝 WinRust", uk: "Установлення WinRust") };
@@ -8689,7 +9160,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
          }
          (0, ID_UPD_PAGE) => {
              open_update_page();
-@@ -112,16 +146,11 @@
+@@ -112,16 +146,12 @@
              repaint();
          }
          (0, ID_TRY) => {
@@ -8699,8 +9170,10 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
 -                Err(e) => *MSG.lock().unwrap() = (tf!("Ошибка: {e}", "Error: {e}", ar: "خطأ: {e}", ja: "エラー: {e}", pt: "Erro: {e}", zh: "错误：{e}", es: "Error: {e}", de: "Fehler: {e}", fr: "Erreur : {e}", tr: "Hata: {e}", tw: "錯誤：{e}", uk: "Помилка: {e}"), false),
 -            }
 -            repaint();
+-        }
 +            save_sources(hwnd);
-         }
++        }
++        (0, ID_REINSTALL) if can_reinstall() => ask(hwnd, reinstall_dialog()),
          (0, ID_ROLLBACK) => ask(hwnd, Dialog {
 -            title: t!("Удалить WinRust?", "Remove WinRust?", ar: "هل تريد إزالة WinRust؟", ja: "WinRust を削除しますか?", pt: "Remover a WinRust?", zh: "移除 WinRust？", es: "¿Quitar WinRust?", de: "WinRust entfernen?", fr: "Désinstaller WinRust ?", tr: "WinRust kaldırılsın mı?", tw: "要移除 WinRust 嗎？", uk: "Видалити WinRust?").into(),
 -            text: t!("Все компоненты будут удалены. Вернутся поиск Windows, стандартный диспетчер задач, панель задач и обычный Проводник.", "All components will be removed. Windows Search, the stock Task Manager, the taskbar and regular Explorer come back.", ar: "ستُزال كل المكونات. وسيعود Windows Search وإدارة المهام الأصلية وشريط المهام ومستكشف الملفات العادي.", ja: "すべてのコンポーネントが削除されます。Windows 検索、標準のタスク マネージャー、タスクバー、通常のエクスプローラーが元に戻ります。", pt: "Todos os componentes serão removidos. A Pesquisa do Windows, o Gerenciador de Tarefas padrão, a barra de tarefas e o Explorer comum voltam.", zh: "所有组件都将被移除。Windows 搜索、系统自带的任务管理器、任务栏和常规资源管理器都会恢复。", es: "Se quitarán todos los componentes. Vuelven la Búsqueda de Windows, el Administrador de tareas original, la barra de tareas y el Explorador normal.", de: "Alle Komponenten werden entfernt. Die Windows-Suche, der Standard-Task-Manager, die Taskleiste und der normale Explorer kommen zurück.", fr: "Tous les composants seront supprimés. La recherche Windows, le Gestionnaire des tâches, la barre des tâches et l’Explorateur seront restaurés.", tr: "Tüm bileşenler kaldırılacak. Windows Arama, yerleşik Görev Yöneticisi, görev çubuğu ve normal Explorer geri gelecek.", tw: "所有元件都將被移除。Windows Search、系統內建的工作管理員、工作列與標準檔案總管將會還原。", uk: "Усі компоненти буде видалено. Повернуться пошук Windows, стандартний диспетчер завдань, панель завдань і звичайний Провідник.").into(),
@@ -8709,7 +9182,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
              ok: t!("Удалить всё", "Remove all", ar: "إزالة الكل", ja: "すべて削除", pt: "Remover tudo", zh: "全部移除", es: "Quitar todo", de: "Alles entfernen", fr: "Tout supprimer", tr: "Hepsini kaldır", tw: "全部移除", uk: "Видалити все").into(),
              danger: true,
              act: Act::Rollback,
-@@ -146,7 +175,18 @@
+@@ -146,7 +176,18 @@
          (0, ID_MAIN) if UPD_ONLY.get() => {
              ask(hwnd, Dialog {
                  title: t!("Обновить выбранные?", "Update the selected?", ar: "هل تريد تحديث المحددة؟", ja: "選択したものを更新しますか?", pt: "Atualizar os selecionados?", zh: "更新所选项目？", es: "¿Actualizar lo seleccionado?", tw: "要更新所選項目嗎？", uk: "Оновити вибрані?").into(),
@@ -8729,7 +9202,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
                  ok: t!("Обновить", "Update", ar: "التحديث", ja: "更新", pt: "Atualizar", zh: "更新", es: "Actualizar", tw: "更新", uk: "Оновити").into(),
                  danger: false,
                  act: Act::UpdatePicked,
-@@ -163,15 +203,12 @@
+@@ -163,15 +204,12 @@
                      SELECTED[o].store(v, Relaxed);
                  }
                  DRAGGED.set(memory);
@@ -8746,7 +9219,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
              let mut text = String::new();
              if !add.is_empty() {
                  text.push_str(&tf!("Будет установлено: {}.", "To be installed: {}.", ar: "ستُثبّت: {}.", ja: "インストールされるもの: {}。", pt: "Serão instalados: {}.", zh: "将安装：{}。", es: "Se instalará: {}.", de: "Wird installiert: {}.", fr: "À installer : {}.", tr: "Yüklenecek: {}.", tw: "將安裝：{}。", uk: "Буде встановлено: {}.", names(&add)));
-@@ -180,24 +217,15 @@
+@@ -180,24 +218,15 @@
                  if !text.is_empty() {
                      text.push('\n');
                  }
@@ -8774,7 +9247,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
                  (t!("Удалить выбранное?", "Remove the selected?", ar: "هل تريد إزالة المحددة؟", ja: "選択したものを削除しますか?", pt: "Remover os selecionados?", zh: "移除所选项目？", es: "¿Quitar lo seleccionado?", de: "Auswahl entfernen?", fr: "Supprimer les éléments sélectionnés ?", tr: "Seçilenler kaldırılsın mı?", tw: "要移除選取的項目嗎？", uk: "Видалити вибране?"), t!("Удалить", "Remove", ar: "إزالة", ja: "削除", pt: "Remover", zh: "移除", es: "Quitar", de: "Entfernen", fr: "Supprimer", tr: "Kaldır", tw: "移除", uk: "Видалити"), true)
              } else if rm.is_empty() {
                  (t!("Установить выбранное?", "Install the selected?", ar: "هل تريد تثبيت المحددة؟", ja: "選択したものをインストールしますか?", pt: "Instalar os selecionados?", zh: "安装所选项目？", es: "¿Instalar lo seleccionado?", de: "Auswahl installieren?", fr: "Installer les éléments sélectionnés ?", tr: "Seçilenler yüklensin mi?", tw: "要安裝選取的項目嗎？", uk: "Установити вибране?"), t!("Установить", "Install", ar: "تثبيت", ja: "インストール", pt: "Instalar", zh: "安装", es: "Instalar", de: "Installieren", fr: "Installer", tr: "Yükle", tw: "安裝", ko: "설치", uk: "Установити"), false)
-@@ -206,12 +234,6 @@
+@@ -206,12 +235,6 @@
              };
              ask(hwnd, Dialog { title: title.into(), text, ok: ok.into(), danger, act: Act::InstallAll });
          }
@@ -8787,7 +9260,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
          (3, ID_BACK) => {
              reset_selection();
              MSG.lock().unwrap().0.clear();
-@@ -228,12 +250,27 @@
+@@ -228,12 +251,27 @@
  
  pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
      match msg {
@@ -8815,7 +9288,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
                  InvalidateRect(hwnd, null(), 0);
              }
              let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
-@@ -245,6 +282,7 @@
+@@ -245,6 +283,7 @@
          }
          WM_MOUSELEAVE => {
              HOVER.set(None);
@@ -8823,7 +9296,7 @@ diff --git a/src/ui/input.rs b/src/ui/input.rs
              InvalidateRect(hwnd, null(), 0);
          }
          WM_LBUTTONUP => {
-@@ -263,12 +301,15 @@
+@@ -263,12 +302,15 @@
              _ => {}
          },
          WM_LANG_DONE => lang_changed(hwnd, wp != 0),

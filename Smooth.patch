@@ -799,7 +799,39 @@ diff --git a/crates/platform/src/util.rs b/crates/platform/src/util.rs
 diff --git a/crates/platform/src/wins.rs b/crates/platform/src/wins.rs
 --- a/crates/platform/src/wins.rs
 +++ b/crates/platform/src/wins.rs
-@@ -177,7 +177,8 @@
+@@ -91,7 +91,7 @@
+         if !GetPropW(h, w!("ITaskList_Deleted")).is_invalid() || cloaked(h) {
+             return false;
+         }
+-        !matches!(class(h).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
++        !winrust_common::desktop::shell_surface(&class(h))
+     }
+ }
+ 
+@@ -157,6 +157,22 @@
+     }
+ }
+ 
++/// Use the existing desktop batch directly, independent of its keyboard binding.
++pub fn toggle_desktop() {
++    winrust_common::desktop::toggle();
++}
++pub fn can_restore_desktop() -> bool {
++    winrust_common::desktop::can_restore()
++}
++
++pub fn desktop_title(restore: bool) -> &'static str {
++    if restore {
++        winrust_common::t!("Вернуть окна", "Restore windows")
++    } else {
++        winrust_common::t!("Рабочий стол", "Desktop")
++    }
++}
++
+ pub fn foreground() -> isize {
+     unsafe { id(GetForegroundWindow()) }
+ }
+@@ -177,7 +193,8 @@
          let w = hwnd(h);
          // Windows refuses this for programs that run as administrator, but lets us switch to them,
          // which brings them back as well.
@@ -809,7 +841,7 @@ diff --git a/crates/platform/src/wins.rs b/crates/platform/src/wins.rs
              crate::util::earn_foreground();
              SwitchToThisWindow(w, true);
          }
-@@ -294,8 +295,8 @@
+@@ -294,8 +311,8 @@
  pub fn minimize(h: isize) {
      unsafe {
          // A program that runs as administrator does not take this from us, but it does take the command of its own menu.
@@ -855,7 +887,15 @@ diff --git a/crates/shell/src/acts.rs b/crates/shell/src/acts.rs
              Act::None | Act::Slide(_) => {}
              Act::Open(What::Menu(m)) => {
                  // A menu of the bar has nothing to do with the panel that is open next to it.
-@@ -388,19 +392,24 @@
+@@ -117,6 +121,7 @@
+                     self.say(tr("Windows did not allow it"), "");
+                 }
+             }
++            Act::SwitchTo(target) => self.finish_switch(Some(target)),
+             Act::Window(h) => {
+                 self.close(false);
+                 wins::activate(h);
+@@ -388,19 +393,24 @@
                  self.close(false);
                  crate::pick::colour(&self.link);
              }
@@ -895,6 +935,15 @@ diff --git a/crates/shell/src/acts.rs b/crates/shell/src/acts.rs
 diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
 --- a/crates/shell/src/app.rs
 +++ b/crates/shell/src/app.rs
+@@ -201,7 +201,7 @@
+     pub tray_click: Option<(usize, Instant)>,
+     /// Apps being started, how many windows each had before, and how many hops are left.
+     starting: Vec<(String, usize, u32)>,
+-    pub switch_all: Vec<isize>,
++    pub switch_all: Vec<SwitchItem>,
+     // What was copied; see `clips`.
+     pub pasting: Option<crate::clips::Pasting>,
+     pub flight: Option<crate::clips::Flight>,
 @@ -512,6 +512,16 @@
      fn tick(&mut self, t: Tick) {
          match t {
@@ -1109,7 +1158,33 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          for s in &mut self.screens {
              s.reserve(&self.st, on);
          }
-@@ -1464,6 +1559,24 @@
+@@ -1293,6 +1388,15 @@
+         if tasks != st.tasks || list != st.wins {
+             self.dirty |= topic::APPS;
+         }
++        if !self.switch_all.is_empty() {
++            // Preserve the frozen MRU order while dropping closed windows.
++            let alive = |item: &SwitchItem| item.window().is_none_or(|h| owner.contains_key(&h));
++            let selected = st.switch.get(st.selected).copied();
++            self.switch_all.retain(alive);
++            st.switch.retain(alive);
++            st.selected = selected.and_then(|target| st.switch.iter().position(|&v| v == target))
++                .unwrap_or(st.selected.min(st.switch.len().saturating_sub(1)));
++        }
+         st.attention.retain(|h| owner.contains_key(h));
+         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
+         self.activated();
+@@ -1327,6 +1431,9 @@
+         if game != self.game {
+             self.game = game;
+             if game {
++                // The game can take Alt-up away from us. Cancel the pending
++                // choice and its delayed popup before releasing the hook.
++                self.end_switch();
+                 self.close(false);
+                 keys::stop();
+             } else {
+@@ -1464,6 +1571,24 @@
  
      /// Open a panel. `from`: what it belongs to; found out when not given.
      pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
@@ -1134,7 +1209,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          self.clear_tray_menu();
          self.close_menu();
          self.cancel(Tick::Unhover);
-@@ -1554,7 +1667,7 @@
+@@ -1554,7 +1679,7 @@
                          self.after(Tick::Rescan, 0);
                      }
                      Quick::Main => {
@@ -1143,7 +1218,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                      }
                      _ => {}
                  }
-@@ -1570,7 +1683,10 @@
+@@ -1570,7 +1695,10 @@
                  self.st.top.clear();
                  self.later(Tick::Stats, 0);
              }
@@ -1155,7 +1230,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                  let c = &self.st.cfg;
                  for (f, t) in [(Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github)] {
                      self.st.drafts.insert(f, TextBox::new(t));
-@@ -1929,6 +2045,15 @@
+@@ -1929,6 +2057,15 @@
          }
          self.unsaved.config = true;
          self.after(Tick::Save, 400);
@@ -1171,7 +1246,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          if was.look != now.look || was.general.language != now.general.language {
              if was.look.font != now.look.font {
                  self.gfx.shared.set_family(&now.look.font);
-@@ -2022,6 +2147,9 @@
+@@ -2022,6 +2159,9 @@
          self.quit = true;
      }
      fn leave(&mut self) {
@@ -1181,7 +1256,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          self.screen_time();
          self.save();
          audio::stop_listening();
-@@ -2029,7 +2157,8 @@
+@@ -2029,7 +2169,8 @@
          tray::stop();
          self.screens.clear();
          if !self.run.trial {
@@ -1211,7 +1286,36 @@ diff --git a/crates/shell/src/input.rs b/crates/shell/src/input.rs
  use smooth_platform::{audio, clipboard, keys, util, wins};
  use std::sync::atomic::Ordering::Relaxed;
  use std::time::{Duration, Instant};
-@@ -975,6 +976,12 @@
+@@ -253,7 +254,7 @@
+         let spot = hit.and_then(|(_, s, p)| self.screens[n].spot(s, p?)).map(|(s, _)| s.clone());
+         win::text_cursor(spot.as_ref().is_some_and(|s| s.role == Role::Field));
+         // Pointing chooses in the switcher only after the cursor has moved.
+-        if let (Some(What::Switcher), Some(Act::Window(w))) = (self.panel(), spot.as_ref().map(|s| &s.act)) {
++        if let (Some(What::Switcher), Some(Act::SwitchTo(w))) = (self.panel(), spot.as_ref().map(|s| &s.act)) {
+             if self.switch_cursor.is_none() {
+                 if let Some(i) = self.st.switch.iter().position(|x| x == w).filter(|i| *i != self.st.selected) {
+                     self.st.selected = i;
+@@ -456,6 +457,7 @@
+                         Act::App(id) if slot == Slot::Bar(Island::Apps) && self.st.cfg.bar.middle_click_closes => self.act(Act::CloseApp(id), at),
+                         Act::App(id) => self.act(Act::NewWindow(id), at),
+                         Act::Window(w) => self.act(Act::CloseWindow(w), at),
++                        Act::SwitchTo(target) => self.close_switch_item(target),
+                         _ => {}
+                     },
+                 }
+@@ -959,6 +961,11 @@
+ 
+     pub fn key(&mut self, k: keys::Key) {
+         use keys::Key;
++        // The hook posts asynchronously. A final Tab or Alt-up may still be
++        // queued after a full-screen game has taken over the keyboard.
++        if self.game && matches!(k, Key::Switch(_) | Key::SwitchKey(_) | Key::SwitchDone) {
++            return;
++        }
+         let toggle = |a: &mut App, w: What| {
+             if a.panel() == Some(&w) && !a.soft {
+                 a.close(true)
+@@ -975,6 +982,12 @@
                  }
              }
              Key::Search => toggle(self, What::Start),
@@ -1224,6 +1328,117 @@ diff --git a/crates/shell/src/input.rs b/crates/shell/src/input.rs
              Key::Clips => toggle(self, What::Clips),
              Key::Quick => toggle(self, What::Quick(Quick::Main)),
              Key::Tray => {
+@@ -997,11 +1010,14 @@
+                 self.volume_shown();
+             }
+             Key::Switch(back) => {
+-                if self.st.switch.is_empty() {
++                if self.switch_all.is_empty() {
+                     self.windows();
+-                    self.switch_all = self.st.wins.iter().map(|w| w.hwnd).collect();
++                    self.switch_all = crate::views::switcher::targets(
++                        self.st.wins.iter().map(|w| w.hwnd), wins::can_restore_desktop(),
++                    );
+                     self.st.switch = self.switch_all.clone();
+-                    self.st.selected = 0;
++                    let current = self.st.wins.iter().position(|w| !w.minimized && w.hwnd == self.st.active);
++                    self.st.selected = crate::views::switcher::start_index(current, self.st.switch.len(), back);
+                     self.st.drafts.remove(&Field::Filter);
+                     // A quick press switches at once, without showing anything.
+                     self.after(Tick::Switcher, 90);
+@@ -1010,13 +1026,30 @@
+             }
+             Key::SwitchKey(k) => self.switch_key(VIRTUAL_KEY(k)),
+             Key::SwitchDone => {
+-                let to = self.st.switch.get(self.st.selected).copied();
+-                self.end_switch();
+-                if let Some(h) = to {
+-                    wins::activate(h);
+-                }
+-            }
+-        }
++                self.finish_switch(self.st.switch.get(self.st.selected).copied());
++            }
++        }
++    }
++    pub(crate) fn finish_switch(&mut self, target: Option<SwitchItem>) {
++        // Mouse and keyboard share one commit path. A queued Alt-up after a
++        // click cannot toggle the desktop a second time.
++        let target = target.filter(|t| self.st.switch.contains(t));
++        self.end_switch();
++        match target {
++            Some(SwitchItem::Desktop { .. }) => wins::toggle_desktop(),
++            Some(SwitchItem::Window(h)) => wins::activate(h),
++            None => {}
++        }
++    }
++    fn close_switch_item(&mut self, target: SwitchItem) {
++        let Some(hwnd) = target.window() else { return };
++        wins::close(hwnd);
++        let current = self.st.switch.get(self.st.selected).copied();
++        self.st.switch.retain(|x| *x != target);
++        self.switch_all.retain(|x| *x != target);
++        self.st.selected = current.and_then(|item| self.st.switch.iter().position(|v| *v == item))
++            .unwrap_or(self.st.selected.min(self.st.switch.len().saturating_sub(1)));
++        self.dirty |= topic::VIEW;
+     }
+     fn choose(&mut self, by: isize) {
+         let n = self.st.switch.len();
+@@ -1047,12 +1080,8 @@
+             VK_RIGHT => return self.choose(1),
+             VK_UP | VK_DOWN => return self.go_switcher(if k == VK_UP { -1.0 } else { 1.0 }),
+             VK_DELETE => {
+-                if let Some(h) = self.st.switch.get(self.st.selected).copied() {
+-                    wins::close(h);
+-                    self.st.switch.retain(|x| *x != h);
+-                    self.switch_all.retain(|x| *x != h);
+-                    self.st.selected = self.st.selected.min(self.st.switch.len().saturating_sub(1));
+-                    self.dirty |= topic::VIEW;
++                if let Some(target) = self.st.switch.get(self.st.selected).copied() {
++                    self.close_switch_item(target);
+                 }
+                 return;
+             }
+@@ -1078,12 +1107,18 @@
+     fn go_switcher(&mut self, dy: f32) {
+         let Some((n, slot)) = self.front() else { return };
+         let Some(s) = self.screens[n].surface(slot) else { return };
+-        let Some(here) = s.page.out.spots.get(self.st.selected).map(|s| s.r) else { return };
+-        let best = s.page.out.spots.iter().enumerate().filter(|(_, s)| (s.r.y - here.y) * dy > 1.0).min_by(|a, b| {
++        // The optional search field is a spot too, but not a switch target.
++        let tiles = || s.page.out.spots.iter().filter_map(|spot| match &spot.act {
++            Act::SwitchTo(item) => Some((*item, spot.r)),
++            _ => None,
++        });
++        let Some(current) = self.st.switch.get(self.st.selected) else { return };
++        let Some((_, here)) = tiles().find(|(item, _)| item == current) else { return };
++        let best = tiles().filter(|(_, r)| (r.y - here.y) * dy > 1.0).min_by(|a, b| {
+             let d = |r: &Rect| (r.y - here.y).abs() * 10.0 + (r.cx() - here.cx()).abs();
+-            d(&a.1.r).total_cmp(&d(&b.1.r))
++            d(&a.1).total_cmp(&d(&b.1))
+         });
+-        if let Some((i, _)) = best {
++        if let Some(i) = best.and_then(|(target, _)| self.st.switch.iter().position(|v| *v == target)) {
+             self.st.selected = i;
+             self.dirty |= topic::VIEW;
+         }
+@@ -1091,13 +1126,13 @@
+     fn filter_switcher(&mut self) {
+         let q = self.st.draft(Field::Filter).trim().to_string();
+         let st = &self.st;
+-        let fits = |h: &isize| {
++        let fits = |item: &SwitchItem| {
++            let SwitchItem::Window(h) = item else { return crate::views::switcher::desktop_matches(&q) };
+             let Some(w) = st.wins.iter().find(|w| w.hwnd == *h) else { return false };
+             let app = st.owner.get(h).map(|o| st.app_name(o)).unwrap_or_default();
+             q.is_empty() || smooth_core::search::score(&q, &app).max(smooth_core::search::score(&q, &w.title)).is_some()
+         };
+-        let v: Vec<isize> = self.switch_all.iter().filter(|h| fits(h)).copied().collect();
+-        self.st.switch = v;
++        self.st.switch = self.switch_all.iter().copied().filter(fits).collect();
+         self.st.selected = 0;
+         self.dirty |= topic::VIEW | topic::EDIT;
+         if self.waiting(Tick::Switcher) {
 diff --git a/crates/shell/src/jobs.rs b/crates/shell/src/jobs.rs
 --- a/crates/shell/src/jobs.rs
 +++ b/crates/shell/src/jobs.rs
@@ -1673,7 +1888,23 @@ diff --git a/crates/shell/src/render.rs b/crates/shell/src/render.rs
          "home" => What::Home,
          "month" => {
              st.month = true;
-@@ -152,7 +158,12 @@
+@@ -142,6 +148,15 @@
+             What::Home
+         }
+         "switcher" => What::Switcher,
++        "switcher-desktop" | "switcher-restore" => {
++            let restore = name == "switcher-restore";
++            if restore {
++                for w in &mut st.wins { w.minimized = true; }
++            }
++            st.switch = views::switcher::targets(st.wins.iter().take(5).map(|w| w.hwnd), restore);
++            st.selected = st.switch.len() - 1;
++            What::Switcher
++        }
+         "windows" => What::Windows("Notes".into()),
+         "media-preview" | "media-paused" => {
+             let id = "MSEdge";
+@@ -152,7 +167,12 @@
          }
          "carried" => What::Carried(61),
          "quick" => What::Quick(Quick::Main),
@@ -1687,7 +1918,7 @@ diff --git a/crates/shell/src/render.rs b/crates/shell/src/render.rs
              for (id, label) in [
                  ("Microsoft.Windows.Explorer", "Explorer"),
                  (r"C:\Windows\System32\notepad.exe", "Notepad"),
-@@ -180,11 +191,25 @@
+@@ -180,11 +200,25 @@
                      st.code = None;
                      return Some(vec![]);
                  }
@@ -1714,7 +1945,26 @@ diff --git a/crates/shell/src/render.rs b/crates/shell/src/render.rs
          "bluetooth" => What::Quick(Quick::Bluetooth),
          "mixer" | "mixer-empty" => {
              st.mixer = true;
-@@ -585,6 +610,7 @@
+@@ -295,7 +329,8 @@
+             ("pill-timer", Some(v)) => st.timer = Some(Timer { total: 600, ends: Instant::now(), paused: None, focus: false }).map(|t| Timer { ends: t.ends + Duration::from_secs_f32(v), ..t }),
+             ("switcher", Some(v)) => {
+                 st.selected = v as usize;
+-                st.switch.truncate(6);
++                st.switch.truncate(5);
++                st.switch.push(SwitchItem::Desktop { restore: false });
+             }
+             ("search", _) if !value.is_empty() => {
+                 st.drafts.insert(Field::Search, TextBox::new(value));
+@@ -547,7 +582,7 @@
+     }
+     st.active = 21;
+     st.attention.insert(61);
+-    st.switch = st.wins.iter().map(|w| w.hwnd).collect();
++    st.switch = views::switcher::targets(st.wins.iter().map(|w|w.hwnd), false);
+     st.selected = 1;
+     let mut cover = vec![];
+     for y in 0..96u32 {
+@@ -585,6 +620,7 @@
      let wifi = |s: &str, signal, secure, known, connected| os::net::Wifi { ssid: s.into(), signal, secure, known, connected, profile: String::new() };
      let bt = |n: &str, connected, battery| os::net::Bluetooth { name: n.into(), connected, battery };
      st.net = os::net::Net {
@@ -1745,7 +1995,31 @@ diff --git a/crates/shell/src/search.rs b/crates/shell/src/search.rs
 diff --git a/crates/shell/src/state.rs b/crates/shell/src/state.rs
 --- a/crates/shell/src/state.rs
 +++ b/crates/shell/src/state.rs
-@@ -141,6 +141,7 @@
+@@ -138,9 +138,31 @@
+ /// A change to the settings.
+ pub type Change = Rc<dyn Fn(&mut Config)>;
+ 
++/// The desktop is an action, never an HWND to focus, close or register as a thumbnail.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum SwitchItem {
++    Window(isize),
++    Desktop { restore: bool },
++}
++impl SwitchItem {
++    pub fn window(self) -> Option<isize> {
++        match self {
++            Self::Window(h) => Some(h),
++            Self::Desktop { .. } => None,
++        }
++    }
++    pub fn title(self, st: &State) -> Option<&str> {
++        match self {
++            Self::Window(h) => st.wins.iter().find(|w| w.hwnd == h).map(|w| w.title.as_str()),
++            Self::Desktop { restore } => Some(os::wins::desktop_title(restore)),
++        }
++    }
++}
++
  /// What happens when something is clicked.
  #[derive(Clone)]
  pub enum Act {
@@ -1753,7 +2027,15 @@ diff --git a/crates/shell/src/state.rs b/crates/shell/src/state.rs
      None,
      Open(What),
      Toggle(What),
-@@ -218,6 +219,9 @@
+@@ -161,6 +183,7 @@
+     EndTask(String),
+     EndProcess(u32),
+     Window(isize),
++    SwitchTo(SwitchItem),
+     CloseWindow(isize),
+     Media(os::media::Cmd),
+     Timer(i64),
+@@ -218,6 +241,9 @@
      LookForUpdate,
      Update,
      ColorPicker,
@@ -1763,7 +2045,7 @@ diff --git a/crates/shell/src/state.rs b/crates/shell/src/state.rs
      Quit,
      RestartExplorer,
  }
-@@ -364,12 +368,17 @@
+@@ -364,12 +390,17 @@
      pub sound: os::audio::Sound,
      pub mixer: bool,
      pub net: os::net::Net,
@@ -1781,7 +2063,16 @@ diff --git a/crates/shell/src/state.rs b/crates/shell/src/state.rs
      pub stats: os::stats::Stats,
      pub cpu: VecDeque<f32>,
      pub traffic: VecDeque<(f32, f32)>,
-@@ -454,11 +463,16 @@
+@@ -415,7 +446,7 @@
+     pub selected: usize,
+     pub screen_day: i64,
+     pub wifi_ask: Option<String>,
+-    pub switch: Vec<isize>,
++    pub switch: Vec<SwitchItem>,
+     pub monitor: isize,
+     /// The main one of the screens with a bar.
+     pub main: isize,
+@@ -454,11 +485,16 @@
              sound: Default::default(),
              mixer: false,
              net: Default::default(),
@@ -1947,6 +2238,18 @@ diff --git a/crates/shell/src/ui.rs b/crates/shell/src/ui.rs
  }
  
  /// `1,5 GB` style, short.
+diff --git a/crates/shell/src/uia.rs b/crates/shell/src/uia.rs
+--- a/crates/shell/src/uia.rs
++++ b/crates/shell/src/uia.rs
+@@ -146,7 +146,7 @@
+     let chosen = match a.panel() {
+         Some(What::Start) => a.st.results.get(a.st.selected).map(|h| format!("{}, {}", h.title, h.kind)),
+         Some(What::Clips) => a.st.clips.get(a.st.selected).and_then(|id| a.st.stash.get(*id)).map(crate::views::clips::title),
+-        Some(What::Switcher) => a.st.switch.get(a.st.selected).and_then(|h| a.st.wins.iter().find(|w| w.hwnd == *h)).map(|w| w.title.clone()),
++        Some(What::Switcher) => a.st.switch.get(a.st.selected).and_then(|item| item.title(&a.st)).map(str::to_owned),
+         _ => None,
+     };
+     let chosen = chosen.unwrap_or_default();
 diff --git a/crates/shell/src/update.rs b/crates/shell/src/update.rs
 --- a/crates/shell/src/update.rs
 +++ b/crates/shell/src/update.rs
@@ -2110,11 +2413,13 @@ diff --git a/crates/shell/src/views/bar.rs b/crates/shell/src/views/bar.rs
 diff --git a/crates/shell/src/views/mod.rs b/crates/shell/src/views/mod.rs
 --- a/crates/shell/src/views/mod.rs
 +++ b/crates/shell/src/views/mod.rs
-@@ -91,13 +91,13 @@
+@@ -90,14 +90,14 @@
+         What::Clips => LISTS | ICONS | EDIT | VIEW | CLOCK,
          What::Shot => PILL | LISTS | ICONS | VIEW,
          What::Update => UPDATE | VIEW,
-         What::Switcher => VIEW | ICONS | EDIT,
+-        What::Switcher => VIEW | ICONS | EDIT,
 -        What::Quick(_) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER,
++        What::Switcher => VIEW | ICONS | EDIT | APPS | WALL,
 +        What::Quick(_) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER | UPDATE,
          What::Weather => WEATHER,
          What::Windows(_) => APPS | ICONS | PLAYERS | MEDIA,
@@ -2432,6 +2737,134 @@ diff --git a/crates/shell/src/views/settings.rs b/crates/shell/src/views/setting
  fn accent(l: &mut List) {
      let st = l.ui.st;
      let cur = st.cfg.look.accent.clone();
+diff --git a/crates/shell/src/views/switcher.rs b/crates/shell/src/views/switcher.rs
+--- a/crates/shell/src/views/switcher.rs
++++ b/crates/shell/src/views/switcher.rs
+@@ -6,6 +6,40 @@
+ 
+ const PAD: f32 = 16.0;
+ const HEAD: f32 = 32.0;
++
++/// Keep application order intact. The action at the end is immediately
++/// reachable with Alt+Shift+Tab and cannot receive HWND operations.
++pub fn targets(handles: impl Iterator<Item=isize>, restore: bool) -> Vec<SwitchItem> {
++    handles.map(SwitchItem::Window).chain([SwitchItem::Desktop { restore }]).collect()
++}
++
++/// The caller advances once, including the first Tab. If the desktop has
++/// focus, forward must pick the first application, not skip over it.
++pub fn start_index(focused: Option<usize>, count: usize, back: bool) -> usize {
++    focused.unwrap_or_else(|| if back { 0 } else { count.saturating_sub(1) })
++}
++
++pub fn desktop_matches(q: &str) -> bool {
++    let q = q.trim().to_lowercase();
++    ["desktop", "show desktop", "restore windows", "рабочий стол", "показать рабочий стол", "вернуть окна"]
++        .iter().any(|s| s.contains(&q))
++}
++
++fn desktop_preview(ui: &Ui, r: smooth_core::Rect, restore: bool) {
++    let c = ui.c;
++    if let Some(wall) = &ui.st.wallpaper {
++        ui.p.image(wall, r, 11.0, 1.0);
++    } else {
++        ui.p.fill(r, 11.0, c.solid.mix(c.accent, 0.16));
++    }
++    // The monitor emblem remains legible on both bright and dark wallpapers.
++    let d = 50.0_f32.min(r.h * 0.55).min(r.w * 0.50);
++    if d > 6.0 {
++        let badge = r.center(d, d);
++        ui.p.fill(badge, d / 2.0, c.solid.alpha(0.90));
++        ui.p.icon(if restore { g::WINDOW } else { g::SCREEN }, badge, d * 0.46, c.text);
++    }
++}
+ 
+ /// Columns and tile size for `n` windows on this screen.
+ fn grid(n: usize, ctx: Ctx) -> (usize, f32, f32) {
+@@ -47,30 +81,37 @@
+     }
+     let (cols, w, h) = grid(st.switch.len(), ui.ctx);
+     let left = a.cx() - cols as f32 * w / 2.0;
+-    for (i, hwnd) in st.switch.iter().enumerate() {
+-        let Some(win) = st.wins.iter().find(|x| x.hwnd == *hwnd) else { continue };
+-        let id = st.owner.get(hwnd).cloned().unwrap_or_default();
++    for (i, &target) in st.switch.iter().enumerate() {
++        let Some(title) = target.title(st) else { continue };
+         let r = rect(left + (i % cols) as f32 * w, a.y + (i / cols) as f32 * h, w, h).inset(4.0, 4.0);
+         let on = i == st.selected;
+-        if on {
+-            ui.out.ring = Some((r, 16.0));
+-        }
+-        let s = ui.spot(r, &win.title, 16.0, Act::Window(*hwnd));
++        if on { ui.out.ring = Some((r, 16.0)); }
++        let s = ui.spot(r, title, 16.0, Act::SwitchTo(target));
+         s.role = Role::Radio(on);
+         s.glow = None;
+         let mut t = rect(r.x + 10.0, r.y + 5.0, r.w - 14.0, 22.0);
+-        ui.picture(&IconRef::App(id.clone()), t.cut_left(18.0).center(17.0, 17.0));
++        let icon = t.cut_left(18.0).center(17.0, 17.0);
+         t.cut_left(7.0);
+         if i < 9 {
+             ui.center(&(i + 1).to_string(), t.cut_right(18.0), 11.0, 600, c.faint);
+         }
+-        ui.text(&win.title, t, 12.0, if on { 600 } else { 400 }, if on { c.text } else { c.dim });
++        ui.text(title, t, 12.0, if on { 600 } else { 400 }, if on { c.text } else { c.dim });
+         let shot = rect(r.x + 7.0, r.y + 30.0, r.w - 14.0, r.h - 37.0);
+-        ui.p.fill(shot, 11.0, c.card);
+-        if win.minimized {
+-            ui.picture(&IconRef::App(id), shot.center(48.0, 48.0));
+-        } else {
+-            ui.out.thumbs.push((*hwnd, shot));
++        match target {
++            SwitchItem::Desktop { restore } => {
++                ui.p.icon(g::SCREEN, icon, 15., c.text);
++                desktop_preview(ui, shot, restore);
++            }
++            SwitchItem::Window(hwnd) => {
++                let id = st.owner.get(&hwnd).cloned().unwrap_or_default();
++                ui.picture(&IconRef::App(id.clone()), icon);
++                ui.p.fill(shot, 11.0, c.card);
++                if st.wins.iter().any(|w|w.hwnd == hwnd && w.minimized) {
++                    ui.picture(&IconRef::App(id), shot.center(48.0, 48.0));
++                } else {
++                    ui.out.thumbs.push((hwnd, shot));
++                }
++            }
+         }
+     }
+ }
+@@ -78,6 +119,31 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    #[test]
++    fn desktop_has_no_window_handle_and_preserves_mru_order() {
++        use SwitchItem::*;
++        let list = targets([32, 98, 41].into_iter(), false);
++        assert_eq!(list, [Window(32), Window(98), Window(41), Desktop { restore:false }]);
++        assert_eq!(list[3].window(), None);
++        assert_eq!(targets(std::iter::empty(), true), [Desktop { restore:true }]);
++    }
++    #[test]
++    fn both_directions_work_from_a_window_and_from_the_desktop() {
++        let next = |focused, back| {
++            let start = start_index(focused, 4, back);
++            if back { (start+3)%4 } else { (start+1)%4 }
++        };
++        assert_eq!(next(Some(0), false), 1);
++        assert_eq!(next(Some(0), true), 3);
++        assert_eq!(next(None, false), 0);
++        assert_eq!(next(None, true), 3);
++        assert_eq!(start_index(None,1,false),0);
++    }
++    #[test]
++    fn the_desktop_can_be_filtered_in_both_languages() {
++        for q in ["", "desk", "Desktop", "Рабочий", "стол", "Вернуть окна"] { assert!(desktop_matches(q)); }
++        assert!(!desktop_matches("Calc"));
++    }
+     #[test]
+     fn any_number_of_windows_fits_the_screen() {
+         for (w, h) in [(1920.0, 1080.0), (1366.0, 768.0), (1080.0, 1920.0), (2560.0, 1440.0)] {
 diff --git a/crates/shell/src/views/welcome.rs b/crates/shell/src/views/welcome.rs
 --- a/crates/shell/src/views/welcome.rs
 +++ b/crates/shell/src/views/welcome.rs

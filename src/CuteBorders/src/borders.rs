@@ -59,7 +59,7 @@ impl Look {
         let tint=!high_contrast && colors.0<=0xffffff && (opacity!=0||val!=0);
         let tone=if light{0x111111}else{0xffffff};
         // Preserve explicit colours. A linked rim takes a little of the panel tint.
-        let active=if manual||colors.0>0xffffff{colors.0}else{mix(line,colors.0,0.82)};
+        let active=if manual||colors.0>0xffffff{colors.0}else{mix(line,colors.0,0.66)};
         let strength=text("smooth.shadow").trim().parse::<u8>().ok().filter(|v|*v<=100).unwrap_or(50);
         Self{active,tint,shadow:if high_contrast{0}else{strength},dark:!light,passive:colors.1,base:line,hover:if colors.0>0xffffff{line}else{mix(colors.0,tone,0.36)},
              motion,high_contrast}
@@ -83,12 +83,16 @@ unsafe fn set_corner(h:HWND,c:i32)->bool{
     DwmSetWindowAttribute(h,DWMWA_WINDOW_CORNER_PREFERENCE as u32,(&c as *const i32).cast(),4)>=0
 }
 
-// Corners belong to the visual module, including in a session without tiling.
-// If the application changes its own preference, leave that decision in place.
-unsafe fn round_window(h:HWND)->Option<i32>{
-    if GetWindowLongW(h,GWL_STYLE) as u32 & WS_THICKFRAME==0{return None;}
-    let original=corner(h)?;
-    (original!=DWMWCP_ROUND && set_corner(h,DWMWCP_ROUND)).then_some(original)
+// Some apps rebuild their non-client area on restore or a DPI change.
+// Retry on the existing slow refresh, never on each animation frame.
+fn corner_needed(current:Option<i32>,owned:bool)->bool{
+    current.map_or(!owned,|c|c!=DWMWCP_ROUND)
+}
+unsafe fn round_window(h:HWND,original:&mut Option<i32>){
+    let current=corner(h);
+    if corner_needed(current,original.is_some()) && set_corner(h,DWMWCP_ROUND){
+        *original=Some(current.unwrap_or(DWMWCP_DEFAULT));
+    }
 }
 struct Rim{
     corner:Option<i32>,
@@ -114,19 +118,15 @@ unsafe fn apply(h:HWND,c:u32)->bool{
 unsafe fn eligible(h:HWND)->bool{
     if IsWindowVisible(h)==0||IsZoomed(h)!=0||IsIconic(h)!=0{return false;}
     let style=GetWindowLongW(h,GWL_STYLE)as u32;
-    if style&WS_CAPTION!=WS_CAPTION || style&WS_CHILD!=0 ||
-       GetWindowLongW(h,GWL_EXSTYLE)as u32&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE)!=0{return false;}
+    if !native::framed(style) ||
+       GetWindowLongW(h,GWL_EXSTYLE)as u32&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT)!=0{return false;}
     let mut name=[0u16;48];
     let n=GetClassNameW(h,name.as_mut_ptr(),48).max(0) as usize;
-    if name[..n].iter().copied().take(11).eq("SmoothShell".encode_utf16()){return false;}
-    let mut r=RECT::default();
-    let mut info=MONITORINFO::default();info.cbSize=std::mem::size_of::<MONITORINFO>()as u32;
-    if GetMonitorInfoW(MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST),&mut info)!=0 &&
-        DwmGetWindowAttribute(h,DWMWA_EXTENDED_FRAME_BOUNDS as u32,(&mut r as *mut RECT).cast(),16)==0{
-        let m=info.rcMonitor;
-        if r.left<=m.left&&r.top<=m.top&&r.right>=m.right&&r.bottom>=m.bottom{return false;}
-    }
-    true
+    let class=&name[..n];
+    if class.iter().copied().take(11).eq("SmoothShell".encode_utf16()) ||
+       ["Progman","WorkerW","Shell_TrayWnd","Shell_SecondaryTrayWnd","Windows.UI.Core.CoreWindow"]
+           .iter().any(|s|class.iter().copied().eq(s.encode_utf16())){return false;}
+    native::restored(h).is_some()
 }
 #[derive(Default)]
 pub struct Borders{
@@ -142,7 +142,7 @@ impl Borders{
             if owner(h)!=r.owner{return;}
             if can_reset(r.original,r.shown,color(h)){apply(h,r.original);}
             if let Some(before)=r.corner{
-                if corner(h)==Some(DWMWCP_ROUND){set_corner(h,before);}
+                if corner(h).is_none_or(|c|c==DWMWCP_ROUND){set_corner(h,before);}
             }
         }
     }
@@ -152,9 +152,9 @@ impl Borders{
     }
     pub unsafe fn refresh(&mut self,active:HWND,look:Look){
         let mut windows=Vec::<HWND>::new();
-        EnumWindows(Some(collect),(&mut windows as *mut Vec<HWND>) as isize);
+        if EnumWindows(Some(collect),(&mut windows as *mut Vec<HWND>) as isize)==0{return;}
         for h in self.rims.keys().copied().filter(|h|!windows.contains(h)).collect::<Vec<_>>(){self.release(h);}
-        for h in windows{self.retarget(h,active,look);}
+        for h in windows{self.update(h,active,look,true);}
     }
     pub unsafe fn drag(&mut self,next:Option<HWND>,active:HWND,look:Look){
         if self.target==next{return;}
@@ -162,6 +162,9 @@ impl Borders{
         for h in prior.into_iter().chain(next){self.retarget(h,active,look);}
     }
     pub unsafe fn retarget(&mut self,h:HWND,active:HWND,look:Look){
+        self.update(h,active,look,false);
+    }
+    unsafe fn update(&mut self,h:HWND,active:HWND,look:Look,verify:bool){
         if h.is_null(){return;}
         if look.high_contrast||!eligible(h){self.release(h);return;}
         let id=owner(h);
@@ -169,10 +172,17 @@ impl Borders{
         if self.rims.get(&h).is_some_and(|r|r.owner!=id){self.release(h);}
         let goal=look.pick(h,active,self.target);
         let now=Instant::now();
+        let fresh=!self.rims.contains_key(&h);
         let r=self.rims.entry(h).or_insert_with(||{
             let original=color(h).unwrap_or(DWMWA_COLOR_DEFAULT);
-            Rim{corner:round_window(h),owner:id,original,shown:original,from:original,to:original,start:now,duration:Duration::ZERO}
+            Rim{corner:None,owner:id,original,shown:original,from:original,to:original,start:now,duration:Duration::ZERO}
         });
+        if fresh || verify{round_window(h,&mut r.corner);}
+        if verify && !fresh && !self.live.contains(&h){
+            // Preserve the app's latest colour for cleanup when changing state.
+            if let Some(c)=color(h).filter(|&c|c!=r.shown){r.original=c;r.shown=c;}
+            if r.to==goal && r.shown!=goal && apply(h,goal){r.shown=goal;}
+        }
         if r.to==goal && !(look.motion.reduced&&self.live.contains(&h)){return;}
         r.from=r.shown;
         r.to=goal;
@@ -187,7 +197,7 @@ impl Borders{
         let now=Instant::now();
         self.live.retain(|&h|{
             let Some(r)=self.rims.get_mut(&h) else{return false};
-            if owner(h)!=r.owner || IsZoomed(h)!=0 || IsIconic(h)!=0{return false;}
+            if owner(h)!=r.owner || !eligible(h){return false;}
             let t=now.duration_since(r.start).as_secs_f32()/r.duration.as_secs_f32();
             let c=sample(r.from,r.to,look.base,t);
             if c!=r.shown{
@@ -201,6 +211,17 @@ impl Borders{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]fn restored_chrome_and_write_only_corner_preferences(){
+        assert!(corner_needed(Some(DWMWCP_DONOTROUND),true));
+        assert!(corner_needed(Some(DWMWCP_DEFAULT),true));
+        assert!(!corner_needed(Some(DWMWCP_ROUND),false));
+        assert!(corner_needed(None,false));
+        assert!(!corner_needed(None,true));
+        assert!(native::framed(WS_CAPTION));
+        assert!(native::framed(WS_THICKFRAME|WS_MAXIMIZEBOX));
+        assert!(!native::framed(WS_POPUP));
+        assert!(!native::framed(WS_CHILD|WS_CAPTION));
+    }
     #[test]fn write_only_border_resets_without_clobbering_readable_override(){
         assert!(can_reset(DWMWA_COLOR_DEFAULT,0x121314,None));
         assert!(!can_reset(DWMWA_COLOR_DEFAULT,DWMWA_COLOR_DEFAULT,None));

@@ -39,7 +39,9 @@ struct Style{reach:i32,corner:i32,amount:u8,dark:bool}
 impl Style{
     fn new(dpi:u32,amount:u8,dark:bool)->Self{
         let px=|dip:u32|((dip*dpi.clamp(72,480)+48)/96) as i32;
-        Self{reach:px(34),corner:px(22),amount:amount.min(100),dark}
+        // DWMWCP_ROUND follows the native eight-DIP frame. The 22-DIP
+        // radius of a Smooth panel would pull the shadow off the window.
+        Self{reach:px(34),corner:px(8),amount:amount.min(100),dark}
     }
     fn offset(self)->i32{(self.reach as f32*0.18).round() as i32}
     // Smooth GlassStyle's soft penumbra plus its shorter contact term.
@@ -56,13 +58,13 @@ impl Style{
         [
             Rect{x:x-s,y:y-s+dy,w:w+2*s,h:s-dy},
             Rect{x:x-s,y:y+h,w:w+2*s,h:s+dy},
-            Rect{x:x-s,y,w:s,h},
-            Rect{x:x+w,y,w:s,h},
+            Rect{x:x-s,y,w:s+self.corner,h},
+            Rect{x:x+w-self.corner,y,w:s+self.corner,h},
         ]
     }
 }
 
-struct Mask{style:Style,stride:usize,pixels:Vec<u32>}
+struct Mask{style:Style,stride:usize,pixels:Vec<u32>,cutout:Vec<u8>}
 impl Mask{
     fn new(style:Style)->Self{
         // One rounded corner mirrored across a single stretch column. Premultiplied black.
@@ -79,10 +81,19 @@ impl Mask{
                 pixels[y*stride+n+x]=px;
             }
         }
-        Self{style,stride,pixels}
+        // Falloff moves down with the light. The hole stays exactly on the
+        // visible frame, including the small wedges outside its four arcs.
+        let c=style.corner as usize;
+        let cutout=(0..c*c).map(|i|{
+            let dx=(c-i%c) as f32-0.5;
+            let dy=(c-i/c) as f32-0.5;
+            ((dx.hypot(dy)-c as f32+0.5).clamp(0.,1.)*255.).round() as u8
+        }).collect();
+        Self{style,stride,pixels,cutout}
     }
     fn paint(&self,index:usize,body:Rect,band:Rect,stride:usize,dst:&mut [u32]){
         let s=self.style.reach as usize;
+        let c=self.style.corner as usize;
         let n=self.stride/2;
         let w=band.w as usize;
         for (i,out) in dst.chunks_exact_mut(stride).take(band.h as usize).enumerate(){
@@ -95,8 +106,26 @@ impl Mask{
                     out[n..w-n].fill(row[n]);
                     out[w-n..w].copy_from_slice(&row[n+1..]);
                 }
-                2=>out[..s].copy_from_slice(&row[..s]),
-                _=>out[..s].copy_from_slice(&row[self.stride-s..]),
+                _=>{
+                    let left=index==2;
+                    let start=if left{0}else{self.stride-n};
+                    let src=&row[start..start+n];
+                    if left{
+                        out[..s].copy_from_slice(&src[..s]);
+                        out[s..n].fill(0);
+                    }else{
+                        out[c..n].copy_from_slice(&src[c..]);
+                        out[..c].fill(0);
+                    }
+                    let near=i.min(body.h as usize-1-i);
+                    if near<c{
+                        for x in 0..c{
+                            let col=if left{s+x}else{c-1-x};
+                            let a=(src[col]>>24)*u32::from(self.cutout[near*c+x]);
+                            out[col]=((a+127)/255)<<24;
+                        }
+                    }
+                }
             }
         }
     }
@@ -161,7 +190,7 @@ unsafe fn source(h:HWND,amount:u8,dark:bool)->Option<(u32,Rect,Style)>{
     let ex=GetWindowLongW(h,GWL_EXSTYLE)as u32;
     if ex&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT|WS_EX_TOPMOST)!=0{return None;}
     let flags=GetWindowLongW(h,GWL_STYLE)as u32;
-    if flags&WS_CAPTION!=WS_CAPTION || flags&WS_CHILD!=0 || !GetWindow(h,GW_OWNER).is_null(){return None;}
+    if !native::framed(flags) || !GetWindow(h,GW_OWNER).is_null(){return None;}
     let mut pid=0;
     if GetWindowThreadProcessId(h,&mut pid)==0||pid==GetCurrentProcessId(){return None;}
     let mut name=[0u16;64];
@@ -170,16 +199,7 @@ unsafe fn source(h:HWND,amount:u8,dark:bool)->Option<(u32,Rect,Style)>{
     if class.iter().copied().take(11).eq("SmoothShell".encode_utf16()) ||
         ["Progman","WorkerW","Shell_TrayWnd","Shell_SecondaryTrayWnd","Windows.UI.Core.CoreWindow","#32770"]
           .iter().any(|s|class.iter().copied().eq(s.encode_utf16())){return None;}
-    let mut cloaked=0u32;
-    if DwmGetWindowAttribute(h,DWMWA_CLOAKED as u32,(&mut cloaked as *mut u32).cast(),4)<0||cloaked!=0{return None;}
-    let mut b=RECT::default();
-    if DwmGetWindowAttribute(h,DWMWA_EXTENDED_FRAME_BOUNDS as u32,(&mut b as *mut RECT).cast(),16)<0{return None;}
-    let m=MonitorFromWindow(h,MONITOR_DEFAULTTONULL);
-    let mut mi=MONITORINFO::default();
-    mi.cbSize=std::mem::size_of::<MONITORINFO>() as u32;
-    if m.is_null()||GetMonitorInfoW(m,&mut mi)==0{return None;}
-    let screen=mi.rcMonitor;
-    if b.left<=screen.left&&b.top<=screen.top&&b.right>=screen.right&&b.bottom>=screen.bottom{return None;}
+    let (m,b)=native::restored(h)?;
     let (mut dx,mut dy)=(96,96);
     if GetDpiForMonitor(m,MDT_EFFECTIVE_DPI,&mut dx,&mut dy)<0{dx=96;}
     let style=Style::new(dx,amount,dark);
@@ -293,11 +313,11 @@ mod tests{
                 let a=s.bands(r);
                 let mut total=0;
                 for (i,&b) in a.iter().enumerate(){
-                    assert!(!overlap(b,r));
+                    if i<2{assert!(!overlap(b,r));}
                     assert!(a[i+1..].iter().all(|&c|!overlap(b,c)));
                     total+=b.w*b.h;
                 }
-                assert_eq!(total,(r.w+2*s.reach)*(r.h+2*s.reach)-r.w*r.h);
+                assert_eq!(total,(r.w+2*s.reach)*(r.h+2*s.reach)-(r.w-2*s.corner)*r.h);
             }
         }
     }
@@ -316,7 +336,12 @@ mod tests{
                         let dy=b.y+y-r.y-s.offset();
                         let side=|p:i32,size:i32|((p as f32+0.5-size as f32*0.5).abs()-size as f32*0.5+s.corner as f32).max(0.);
                         let d=side(dx,r.w).hypot(side(dy,r.h))-s.corner as f32;
-                        assert_eq!(data[y as usize*stride+x as usize],(s.alpha(d)as u32)<<24);
+                        let edge=side(dx,r.w).hypot(side(dy+s.offset(),r.h))-s.corner as f32;
+                        let coverage=(edge+0.5).clamp(0.,1.);
+                        let actual=data[y as usize*stride+x as usize]>>24;
+                        let expected=(f32::from(s.alpha(d))*coverage).round() as u32;
+                        assert!(actual.abs_diff(expected)<=1);
+                        if coverage==0.{assert_eq!(actual,0);}
                     }
                 }
             }
@@ -324,7 +349,9 @@ mod tests{
     }
     #[test]fn strength_and_dpi_match_smooth(){
         let s=Style::new(96,50,true);
-        assert_eq!((s.reach,s.corner,s.offset()),(34,22,6));
+        assert_eq!((s.reach,s.corner,s.offset()),(34,8,6));
+        assert_eq!(Style::new(144,50,true).corner,12);
+        assert_eq!(Style::new(192,50,true).corner,16);
         assert_eq!(Style::new(96,0,true).alpha(0.),0);
         assert_eq!(s.alpha(34.),0);
         assert!(s.alpha(0.)>s.alpha(4.)&&s.alpha(4.)>s.alpha(12.));

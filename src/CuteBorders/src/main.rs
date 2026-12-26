@@ -56,6 +56,8 @@ pub fn hex_to_colorref(hex: &str) -> u32 {
 }
 
 #[allow(dead_code)] mod layout;
+mod native;
+mod zone;
 mod tiles;
 mod borders;
 mod tint;
@@ -65,7 +67,7 @@ mod wall;
 const DEFAULT:&str=include_str!("data/config.yaml");
 unsafe extern "system" fn collect(h:HWND, lp:LPARAM)->i32{
     if IsWindowVisible(h)!=0 && GetWindowLongW(h,GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW==0
-       && GetWindowLongW(h,GWL_STYLE) as u32 & WS_CAPTION != 0 {
+       && native::framed(GetWindowLongW(h,GWL_STYLE) as u32) {
         (*(lp as *mut Vec<HWND>)).push(h);
     }
     1
@@ -91,7 +93,7 @@ impl Components{
     }
 }
 #[derive(Copy,Clone)]
-enum Action{Grab(bool),Minimize(bool)}
+enum Action{Destroy,Grab(bool),Minimize(bool)}
 thread_local!{
     static TILING:Cell<bool>=const{Cell::new(false)};
     static ACTIONS:RefCell<Vec<(HWND,Action)>>=const{RefCell::new(vec![])};
@@ -103,6 +105,7 @@ unsafe extern "system" fn changed(_:HWINEVENTHOOK,ev:u32,h:HWND,obj:i32,child:i3
 
     if TILING.get(){
         let action=match ev{
+            EVENT_OBJECT_DESTROY=>Some(Action::Destroy),
             EVENT_SYSTEM_MOVESIZESTART|EVENT_SYSTEM_MOVESIZEEND=>Some(Action::Grab(ev==EVENT_SYSTEM_MOVESIZESTART)),
             EVENT_SYSTEM_MINIMIZESTART|EVENT_SYSTEM_MINIMIZEEND=>Some(Action::Minimize(ev==EVENT_SYSTEM_MINIMIZESTART)),
             _=>None,
@@ -226,6 +229,7 @@ fn main(){
         let pacer=pacer();
         let mut waiting=None;
         let mut last_drag=None;
+        let mut pending_grab:Option<(HWND,u32)>=None;
         let mut tint=tint::Tint::default();
         let mut shadows=shadows::Shadows::default();
         let notified=wall::refresh();
@@ -242,6 +246,7 @@ fn main(){
                     if enabled.tiling && !requested.tiling{
                         release_keys(&mut keys,&mut mode_key);
                         state=tiles::Tiles::default();
+                        pending_grab=None;
                         next=None;settle=None;native_check=None;
                         ACTIONS.with_borrow_mut(Vec::clear);
                         if let Some(style)=look{borders.drag(None,active,style);}
@@ -263,6 +268,7 @@ fn main(){
                     if monitors!=changed{monitors=changed;next=Some(now);}
                     // During live upgrades the outgoing instance still owns this key for a moment.
                     if !mode_key { mode_key=RegisterHotKey(std::ptr::null_mut(),9,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_SPACE.into())!=0; }
+                    state.scale=zone::Scale::parse(&std::fs::read_to_string(root.join("layout.zone")).unwrap_or_default());
                     if let Ok(mode)=std::fs::read_to_string(root.join("layout.mode")){
                         if matches!(mode.trim(),"Dwindle"|"Master")&&state.master!=(mode.trim()=="Master"){state.toggle();next=Some(now);}
                     }
@@ -304,10 +310,8 @@ fn main(){
 
                     }
                     let current_look=borders::Look::read(&root,colors);
-                    if look!=Some(current_look){
-                        look=Some(current_look);
-                        borders.refresh(active,current_look);
-                    }
+                    look=Some(current_look);
+                    borders.refresh(active,current_look);
                     shadows.set_dark(current_look.dark);
                     shadows.refresh(current_look.shadow);
                     if enabled.tiling{state.set_motion(current_look.motion);}
@@ -316,8 +320,8 @@ fn main(){
                 }
                 let mode=if !enabled.tiling{"Off"}else if state.master{"Master"}else{"Dwindle"};
                 let visual=if enabled.borders{"Native DWM border"}else{"Borders off"};
-                let status=format!("Wisp 0.16\n{mode} · {} px\nWallpaper reload {notified}\nWork area {} {} {} {}\nTiled windows {}\nAccent {:06x} / {:08x}\n{visual}\nCtrl+Alt+Space {mode_key}\nHotkeys {:?}",
-                    if enabled.tiling{12}else{0},prev.left,prev.top,prev.right,prev.bottom,state.count(),colors.0,colors.1,keys);
+                let status=format!("Wisp 0.17\n{mode} · {} px\nWallpaper reload {notified}\nWork area {} {} {} {}\nDrop zone {:?}\nTiled windows {}\nAccent {:06x} / {:08x}\n{visual}\nCtrl+Alt+Space {mode_key}\nHotkeys {:?}",
+                    if enabled.tiling{12}else{0},prev.left,prev.top,prev.right,prev.bottom,state.scale,state.count(),colors.0,colors.1,keys);
                 if report!=status{let _=std::fs::write(root.join("layout-status.txt"),&status);report=status;}
                 check=now+Duration::from_millis(950);
             }
@@ -333,18 +337,18 @@ fn main(){
                 waiting=None;
                 let moving=enabled.tiling && state.moving();
                 if moving && state.advance(){next=Some(Instant::now());}
+                let zone=if enabled.tiling{state.preview()}else{None};
+                let effect=look.map(|v|v.hover).unwrap_or_else(||if zone.is_some(){system_accent()}else{0});
+                tint.update(zone,effect,state.motion(),look.is_none_or(|s|s.dark));
                 if let Some(style)=look{
                     if state.drag.is_some()||last_drag.is_some(){
-                        last_drag=state.swap_target();
+                        last_drag=zone.filter(|z|z.hot.is_some()&&style.tint).and(state.drag.map(|d|d.0));
                         borders.drag(last_drag,active,style);
-                    }
-                    if last_drag.is_some()||tint.moving(){
-                        tint.update(last_drag,style.hover,style.motion,style.tint);
                     }
                     if moving && style.shadow>0{shadows.follow(style.shadow);}
                     if borders.moving(){borders.advance(style);}
                 }
-                if state.moving()||borders.moving()||(look.is_some()&&state.drag.is_some())||tint.moving(){
+                if state.moving()||borders.moving()||state.drag.is_some()||tint.moving(){
                     // A lost frame notification cannot leave a transition half finished.
                     let requested=pacer.as_ref().is_some_and(|p|p.try_send(()).is_ok());
                     waiting=Some(Instant::now()+Duration::from_millis(if requested{55}else{8}));
@@ -359,17 +363,29 @@ fn main(){
             let mut msg=std::mem::zeroed();
             while PeekMessageW(&mut msg,std::ptr::null_mut(),0,0,PM_REMOVE)!=0{
                 if msg.message==FRAME{waiting=None;continue;}
-                if msg.message==WM_HOTKEY && enabled.tiling && (1..=9).contains(&msg.wParam){if msg.wParam==9{state.toggle();let _=std::fs::write(root.join("layout.mode"),if state.master{"Master"}else{"Dwindle"});}else{state.key(msg.wParam);}next=Some(Instant::now());}
+                if msg.message==WM_HOTKEY && enabled.tiling && (1..=9).contains(&msg.wParam){if msg.wParam==9{state.toggle();let _=std::fs::write(root.join("layout.mode"),if state.master{"Master"}else{"Dwindle"});}else{state.key(msg.wParam);if matches!(msg.wParam,2|4){native_check=Some(Instant::now()+tiles::NATIVE_SETTLE);}}next=Some(Instant::now());}
                 else{TranslateMessage(&msg);DispatchMessageW(&msg);}
             }
 
             for (h,action) in ACTIONS.with(|v|v.take()){
                 match action{
-                    Action::Grab(true)=>state.begin(h),
+                    Action::Destroy=>{if pending_grab.is_some_and(|(w,_)|w==h){pending_grab=None;}if state.manages(h)||state.drag.is_some_and(|(w,_)|w==h){state.forget(h);next=Some(Instant::now());}}
+                    Action::Grab(true)=>{
+                        // Windows may emit MOVE before restoring a maximised title bar.
+                        let mut owner=0;
+                        GetWindowThreadProcessId(h,&mut owner);
+                        pending_grab=(IsZoomed(h)!=0 && owner!=0).then_some((h,owner));
+                        state.begin(h);waiting=None;
+                    },
                     Action::Grab(false) if state.drag.is_some_and(|(win,_)|win==h)=>{
-                        state.end();
+                        pending_grab=None;
+                        if let Some(master)=state.end(){
+                            let _=std::fs::write(root.join("layout.mode"),if master{"Master"}else{"Dwindle"});
+                        }
+                        waiting=None;
                         next=Some(Instant::now());
                     }
+                    Action::Grab(false)=>{pending_grab=None;},
                     Action::Minimize(entering)=>{
                         // Native minimize and restore events can precede the new IsIconic state.
                         // Reflow neighbours immediately, then verify once after the compositor settles.
@@ -378,13 +394,21 @@ fn main(){
                         next=Some(at);
                         native_check=Some(at+tiles::NATIVE_SETTLE);
                     }
-                    _=>{}
+                }
+            }
+            if let Some((h,owner))=pending_grab{
+                let mut id=0;
+                GetWindowThreadProcessId(h,&mut id);
+                if owner!=id || IsIconic(h)!=0{pending_grab=None;}
+                else if native::normal(h){
+                    state.begin(h);
+                    if state.drag.is_some(){waiting=None;pending_grab=None;}
                 }
             }
             let current=GetForegroundWindow();
             let mut dirty=DIRTY.with(|v|v.take());
             if current!=active{dirty.insert(active);dirty.insert(current);active=current;}
-            if enabled.tiling && next.is_none() && dirty.iter().any(|&h|!state.animating(h)){
+            if enabled.tiling && next.is_none() && dirty.iter().any(|&h|state.manages(h)&&!state.animating(h)){
                 next=Some(Instant::now()+Duration::from_millis(16));
             }
             if let Some(style)=look{

@@ -7,7 +7,7 @@ use std::time::{Duration,Instant};
 use smooth_motion::{Motion,Spring};
 fn rect(r:RECT)->Rect{[r.left,r.top,r.right,r.bottom]}
 fn size(r:Rect)->[i32;2]{[r[2].saturating_sub(r[0]),r[3].saturating_sub(r[1])]}
-fn inside(r:Rect,x:i32,y:i32)->bool{x>=r[0]&&x<r[2]&&y>=r[1]&&y<r[3]}
+#[cfg(test)] fn inside(r:Rect,x:i32,y:i32)->bool{x>=r[0]&&x<r[2]&&y>=r[1]&&y<r[3]}
 unsafe fn pid(h:HWND)->u32{let mut p=0;GetWindowThreadProcessId(h,&mut p);p}
 unsafe fn frame(h:HWND)->Option<(Rect,Rect)>{
     let(mut raw,mut f)=(RECT::default(),RECT::default());
@@ -23,17 +23,27 @@ unsafe fn monitor(h:HWND)->Option<(isize,Rect,Rect,i32)>{
 }
 // This process is per-monitor DPI aware. Work area, DWM bounds and gaps are all physical pixels.
 const GAP:i32=12;
+unsafe fn work_for(id:isize)->Option<Rect>{
+    let mut info=MONITORINFO::default();
+    info.cbSize=std::mem::size_of::<MONITORINFO>() as u32;
+    (GetMonitorInfoW(id as HMONITOR,&mut info)!=0).then(||rect(info.rcWork))
+}
+fn released(now:Rect,work:Rect,dim:[i32;2],was:u32,dpi:u32,pt:[i32;2])->Rect{
+    let extent=|i:usize|((dim[i] as i64*dpi as i64/was.max(1)as i64).clamp(1,size(work)[i].max(1)as i64))as i32;
+    let (w,h)=(extent(0),extent(1));
+    let fraction=((pt[0]-now[0])as f64/size(now)[0].max(1)as f64).clamp(0.,1.);
+    let x=(pt[0]-(fraction*w as f64).round() as i32).clamp(work[0],(work[2]-w).max(work[0]));
+    let y=now[1].clamp(work[1],(work[3]-h).max(work[1]));
+    [x,y,x+w,y+h]
+}
 // IsIconic and visible bounds may lag the WinEvent. Never animate the actual
 // minimize or restore with SetWindowPos: those transitions belong to Windows.
 pub const NATIVE_SETTLE:Duration=Duration::from_millis(220);
-fn native(rect:Rect,screen:Rect,zoomed:bool,iconic:bool)->bool{
-    iconic||zoomed||(rect[0]<=screen[0]&&rect[1]<=screen[1]&&rect[2]>=screen[2]&&rect[3]>=screen[3])
-}
 unsafe fn candidate(h:HWND)->bool{
     if IsIconic(h)!=0||IsZoomed(h)!=0||IsWindowVisible(h)==0||IsHungAppWindow(h)!=0||!GetWindow(h,GW_OWNER).is_null(){return false;}
     let style=GetWindowLongW(h,GWL_STYLE) as u32;
     let ext=GetWindowLongW(h,GWL_EXSTYLE) as u32;
-    if style&WS_CHILD!=0 || style&WS_THICKFRAME==0 || style&WS_MAXIMIZEBOX==0 ||
+    if style&WS_CHILD!=0 || style&WS_THICKFRAME==0 || style&WS_MAXIMIZEBOX==0 || style&WS_CAPTION!=WS_CAPTION ||
        ext&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TOPMOST)!=0 || GetWindowTextLengthW(h)==0{return false;}
     let mut name=[0u16;80];
     let n=GetClassNameW(h,name.as_mut_ptr(),80);
@@ -41,17 +51,7 @@ unsafe fn candidate(h:HWND)->bool{
     if class.iter().copied().take(11).eq("SmoothShell".encode_utf16())
         || ["Progman","WorkerW","#32770","Shell_TrayWnd","Windows.UI.Core.CoreWindow","WinRust","rs_launcher"]
             .iter().any(|s|class.len()==s.len()&&class.iter().copied().eq(s.encode_utf16())){return false;}
-    let mut off=0u32;
-    DwmGetWindowAttribute(h,DWMWA_CLOAKED as u32,(&mut off as *mut u32).cast(),4);
-    if off!=0{return false;}
-    let Some((_,screen,_,_))=monitor(h) else{return false;};
-    let Some((f,_))=frame(h) else{return false;};
-    if native(f,screen,IsZoomed(h)!=0,IsIconic(h)!=0){return false;}
-    style&WS_CAPTION==WS_CAPTION && size(f).iter().all(|&x|x>0)
-}
-unsafe extern "system" fn enumerate(h:HWND,p:isize)->i32{
-    if candidate(h){(*(p as *mut Vec<HWND>)).push(h);}
-    1
+    native::restored(h).is_some()
 }
 fn margin(f:Rect,o:Rect)->Rect{
     std::array::from_fn(|i|if i<2{o[i].saturating_sub(f[i]).clamp(-24,0)}else{o[i].saturating_sub(f[i]).clamp(0,24)})
@@ -64,13 +64,15 @@ unsafe fn place(frame:&[(HWND,Rect)]){
         let mut batch=BeginDeferWindowPos(frame.len() as i32);
         for &(h,[x,y,w,t]) in frame{
             if batch.is_null(){break;}
-            batch=DeferWindowPos(batch,h,null_mut(),x,y,w,t,flags);
+            if native::normal(h) && GetWindowLongW(h,GWL_STYLE) as u32 & WS_CAPTION==WS_CAPTION{
+                batch=DeferWindowPos(batch,h,null_mut(),x,y,w,t,flags);
+            }
         }
         if !batch.is_null() && EndDeferWindowPos(batch)!=0{return;}
     }
     // A closing window invalidates the batch. Still place the other windows.
     for &(h,[x,y,w,t]) in frame{
-        if IsWindow(h)!=0 && IsZoomed(h)==0 && IsIconic(h)==0 {
+        if native::normal(h) && GetWindowLongW(h,GWL_STYLE) as u32 & WS_CAPTION==WS_CAPTION{
             SetWindowPos(h,null_mut(),x,y,w,t,flags);
         }
     }
@@ -159,8 +161,22 @@ pub struct Tiles{
     minimizing:HashMap<HWND,(u32,Instant)>,
     pub master:bool,pub drag:Option<(HWND,Rect)>,drag_start:Option<Grab>,
     monitors:HashMap<HWND,isize>,
+    pub scale:zone::Scale,
+    // Only accepted drops create membership. Save the visible pre-tile size, not an HWND's raw resize margin.
+    floating:HashMap<HWND,([i32;2],u32)>,
+    drop_monitor:HashMap<HWND,isize>,
+    anchor:Option<[i32;2]>,
 }
 impl Tiles{
+    pub fn motion(&self)->Motion{self.motion}
+    pub fn manages(&self,h:HWND)->bool{self.order.iter().any(|w|w.0==h)}
+    pub fn forget(&mut self,h:HWND){
+        self.order.retain(|w|w.0!=h);
+        self.transitions.remove(&h);self.submitted.remove(&h);self.last.remove(&h);
+        self.monitors.remove(&h);self.minimizing.remove(&h);self.mins.remove(&h);
+        self.floating.remove(&h);self.drop_monitor.remove(&h);
+        if self.drag.is_some_and(|(w,_)|w==h){self.drag=None;self.drag_start=None;self.anchor=None;}
+    }
     pub fn count(&self)->usize{self.last.len()}
     pub fn moving(&self)->bool{!self.transitions.is_empty()}
     pub fn animating(&self,h:HWND)->bool{self.transitions.contains_key(&h)}
@@ -227,55 +243,80 @@ impl Tiles{
         self.transitions.remove(&h);
         self.submitted.remove(&h);
         self.drag_start=Some(Grab{owner,monitor:m,visible});
+        let mut pt=POINT::default();
+        self.anchor=(GetCursorPos(&mut pt)!=0).then_some([pt.x,pt.y]);
         self.drag=Some((h,slot));
     }
-    /// Use exactly the same target for the focus preview and the eventual drop.
-    pub unsafe fn swap_target(&self)->Option<HWND>{
+    // A manual resize must never be mistaken for a drop. On a different-DPI display
+    // Windows can proportionally scale a move, so use the pointer translation as well.
+    unsafe fn translated(&self,h:HWND,start:Grab,now:Rect,m:isize)->bool{
+        if start.moved(now){return true;}
+        if start.monitor==m{return false;}
+        let Some([x,y])=self.anchor else{return false;};
+        let mut pt=POINT::default();
+        GetCursorPos(&mut pt)!=0 && (x.abs_diff(pt.x)>4 || y.abs_diff(pt.y)>4) &&
+          now[0].abs_diff(start.visible[0])>2 && now[2].abs_diff(start.visible[2])>2 && pid(h)==start.owner
+    }
+    pub unsafe fn preview(&self)->Option<zone::Zone>{
         let (h,_)=self.drag?;
         let start=self.drag_start?;
+        if !candidate(h)||start.owner!=pid(h){return None;}
         let (now,_)=frame(h)?;
-        if !start.moved(now) || !start.same_slot(pid(h),monitor(h)?.0) || !candidate(h){return None;}
-        let mut pt=POINT::default();
-        if GetCursorPos(&mut pt)==0{return None;}
-        self.order.iter().find_map(|&(other,id)|{
-            if other==h || !self.last.contains_key(&other) || pid(other)!=id {return None;}
-            // Use the actual visible tile, not a future destination behind it.
-            let (visible,_)=frame(other)?;
-            (inside(visible,pt.x,pt.y) && monitor(other)?.0==start.monitor && candidate(other)).then_some(other)
-        })
+        if !self.translated(h,start,now,monitor(h)?.0){return None;}
+        zone::Zone::cursor(h,self.scale)
     }
-    pub unsafe fn end(&mut self){
-        let target=self.swap_target();
-        let Some((h,was))=self.drag.take() else{return;};
-        let Some(start)=self.drag_start.take() else{return;};
-        if !candidate(h){return;}
-        let Some((m,_,_,_))=monitor(h) else{return;};
-        // DPI changes across screens alter the visible size. Leave both splits alone.
-        if !start.same_slot(pid(h),m){return;}
-        let Some((now,_))=frame(h) else{return;};
-        if let Some(to)=target{
-            if let (Some(i),Some(j))=(self.order.iter().position(|w|w.0==h),self.order.iter().position(|w|w.0==to)){self.order.swap(i,j);}
-        }else if self.last.contains_key(&h){
+    pub unsafe fn end(&mut self)->Option<bool>{
+        let (h,was)=self.drag.take()?;
+        let start=self.drag_start.take()?;
+        if !candidate(h)||start.owner!=pid(h){return None;}
+        let (m,_,work,_)=monitor(h)?;
+        let (now,raw)=frame(h)?;
+        if self.translated(h,start,now,m){
+            if let Some(zone::Zone{hot:Some(mode),screen,..})=zone::Zone::cursor(h,self.scale){
+                if !self.manages(h){
+                    self.floating.insert(h,(size(now),GetDpiForWindow(h).max(1)));
+                    self.order.push((h,start.owner));
+                }
+                // Prefer the pointer's monitor for the first pass, even when most of
+                // the dragged frame is still on the other one.
+                self.drop_monitor.insert(h,screen);
+                if self.master!=(mode==Mode::Master){self.toggle();}
+                return Some(self.master);
+            }
+            let old=self.floating.get(&h).copied();
+            self.forget(h);
+            if let Some((dim,dpi))=old{
+                let mut pt=POINT::default();
+                if GetCursorPos(&mut pt)==0{pt.x=now[0]+size(now)[0]/2;pt.y=now[1];}
+                if native::restored(h).is_some(){
+                    let r=released(now,work,dim,dpi,GetDpiForWindow(h).max(1),[pt.x,pt.y]);
+                    let edge=margin(now,raw);
+                    let target:Rect=std::array::from_fn(|i|r[i].saturating_add(edge[i]));
+                    let [w,height]=size(target);
+                    if r!=now && w>60 && height>45{place(&[(h,[target[0],target[1],w,height])]);}
+                }
+            }
+        }else if start.same_slot(start.owner,m)&&self.last.contains_key(&h){
             let g=self.groups.entry(m).or_default();
             for (node,pct) in layout::resized(&g.cuts,was,start.split_edges(was,now)){
                 if node==0{g.ratio=pct;}else if node<16{g.shares[node]=pct as u8;}
             }
         }
+        None
     }
     pub unsafe fn key(&mut self,key:usize){
         if self.drag.is_some(){return;}
         let h=GetForegroundWindow();
-        if key==4 && IsZoomed(h)!=0 && self.order.iter().any(|&(w,id)|w==h&&pid(h)==id){
-            PostMessageW(h,WM_SYSCOMMAND,SC_RESTORE as usize,0);
+        if key==2 || key==4{
+            let Some(command)=native::command(h,key==2) else{return;};
+            if PostMessageW(h,WM_SYSCOMMAND,command as usize,0)!=0{
+                // The app processes this asynchronously. Stop any in-flight
+                // tile before the next poll can race the native animation.
+                self.minimize(h,command!=SC_RESTORE,Instant::now());
+            }
             return;
         }
         if !candidate(h){return;}
-        if key==2 || key==4{
-            self.transitions.remove(&h);
-            let command=if key==2{SC_MAXIMIZE}else{SC_MINIMIZE};
-            PostMessageW(h,WM_SYSCOMMAND,command as usize,0);
-            return;
-        }
         let Some((m,_,_,_))=monitor(h) else{return;};
         let pairs:Vec<_>=self.order.iter().enumerate().filter_map(|(i,&(w,_))|{
             if !self.last.contains_key(&w) || monitor(w)?.0!=m || !candidate(w){return None;} Some((i,*self.last.get(&w)?))
@@ -291,19 +332,27 @@ impl Tiles{
             if self.drag_start.is_some_and(|g|g.owner==pid(h))&&candidate(h){return false;}
             self.drag=None;self.drag_start=None;
         }
-        let mut open=Vec::<HWND>::new();
-        if EnumWindows(Some(enumerate),(&mut open as *mut Vec<HWND>) as isize)==0{return false;}
+        // This is deliberately a positive list. Enumerating the desktop here caused
+        // every ordinary application to be captured on open, focus and restore.
+        let dead=self.order.iter().filter_map(|&(h,owner)|
+            (IsWindow(h)==0||pid(h)!=owner).then_some(h)).collect::<Vec<_>>();
+        for h in dead{self.forget(h);}
+        let mut open=self.order.iter().filter_map(|&(h,_)|candidate(h).then_some(h)).collect::<Vec<_>>();
         if !self.minimizing.is_empty(){
             let now=Instant::now();
             self.minimizing.retain(|&h,&mut (id,until)|now<until && pid(h)==id);
             open.retain(|h|!self.minimizing.contains_key(h));
         }
         // Preserve each slot while Windows animates or hides its owner, but never tile those handles.
-        self.order.retain(|&(h,id)|IsWindow(h)!=0 && pid(h)==id);
+        self.drop_monitor.retain(|h,_|open.contains(h));
         self.monitors.retain(|h,_|open.contains(h));
         for &h in &open{
             let Some((m,_,_,_))=monitor(h) else{continue;};
-            if self.monitors.insert(h,m)!=Some(m) || !self.order.iter().any(|w|w.0==h){
+            let m=match self.drop_monitor.get(&h).copied(){
+                Some(id) if m!=id && work_for(id).is_some()=>id,
+                _=>{self.drop_monitor.remove(&h);m}
+            };
+            if self.monitors.insert(h,m)!=Some(m){
                 self.transitions.remove(&h);
                 self.last.remove(&h);
                 self.submitted.remove(&h);
@@ -317,9 +366,6 @@ impl Tiles{
         self.transitions.retain(|h,_|open.contains(h));
         let mut by_screen:HashMap<isize,Vec<HWND>>=HashMap::new();
         let mut retry=false;
-        for &h in &open {
-            if !self.order.iter().any(|w|w.0==h){self.order.push((h,pid(h)));}
-        }
         for &(h,_) in &self.order{
             if !open.contains(&h){continue;}
             let Some(&m)=self.monitors.get(&h) else{continue;};
@@ -327,7 +373,8 @@ impl Tiles{
         }
         let start=Instant::now();
         for(m,wins) in by_screen {
-            let Some((_,_,work,gap))=monitor(wins[0]) else{continue;};
+            let Some(work)=work_for(m) else{continue;};
+            let gap=GAP;
             let g=self.groups.entry(m).or_default();
             let spring=g.reflow(wins.len(),self.motion);
             if settle && !membership_changed{
@@ -363,6 +410,21 @@ impl Tiles{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn free_by_default_and_window_lifetime(){
+        let mut t=Tiles::default();
+        let h=123usize as HWND;
+        assert!(!t.manages(h));
+        t.order.push((h,5));t.floating.insert(h,([900,700],96));
+        t.last.insert(h,[12,12,1000,600]);
+        t.toggle();
+        assert!(t.manages(h));
+        t.forget(h);
+        assert!(!t.manages(h)&&t.floating.is_empty()&&t.last.is_empty());
+    }
+    #[test]fn detach_preserves_grab_and_restores_physical_size(){
+        assert_eq!(released([0,30,1800,990],[0,0,1920,1040],[800,600],96,96,[450,38]),[250,30,1050,630]);
+        assert_eq!(released([-2400,40,-1400,1010],[-2560,0,0,1400],[800,600],96,144,[-1900,60]),[-2500,40,-1300,940]);
+    }
     #[test]fn minimizing_and_returning_share_a_screen_spring(){
         let m=Motion::default();
         let mut group=Group::default();
@@ -451,14 +513,6 @@ impl Tiles{
         let tr=Transition::new(a,b,[0;4],1,now,Motion::default().follow(),None);
         assert_eq!(tr.sample(now).0,a);
         assert_eq!(tr.sample(now+Duration::from_millis(500)).0,b);
-    }
-    #[test]fn native_states_are_excluded(){
-        let m=[-1920,0,0,1080];
-        let w=[-1920,0,0,1026];
-        assert!(native(m,m,false,false));
-        assert!(native(w,m,true,false));
-        assert!(native(w,m,false,true));
-        assert!(!native(w,m,false,false));
     }
     #[test]fn gaps_are_counted_once(){
         for scale in [1.,1.25,1.5,2.]{
