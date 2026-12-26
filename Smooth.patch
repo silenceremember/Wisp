@@ -347,11 +347,12 @@ diff --git a/crates/platform/src/net.rs b/crates/platform/src/net.rs
      Refresh,
      /// Look around for networks and devices.
      Scan,
-@@ -264,7 +270,14 @@
+@@ -264,7 +270,15 @@
          let mut cmd = Cmd::Refresh;
          loop {
              let scan = matches!(cmd, Cmd::Scan);
-+            let sharing=matches!(cmd,Cmd::Sharing(_) | Cmd::SharingStatus | Cmd::Refresh | Cmd::Scan);
++            let sharing_only = matches!(cmd, Cmd::SharingStatus);
++            let sharing = sharing_only || matches!(cmd, Cmd::Sharing(_) | Cmd::Refresh | Cmd::Scan);
              match cmd {
 +                Cmd::Sharing(on)=>{
 +                    net.sharing_reply=net.sharing_reply.wrapping_add(1);
@@ -362,14 +363,42 @@ diff --git a/crates/platform/src/net.rs b/crates/platform/src/net.rs
                  Cmd::WifiPower(on) => power(RadioKind::WiFi, on),
                  Cmd::BluetoothPower(on) => power(RadioKind::Bluetooth, on),
                  Cmd::Connect(ssid, pw) => {
-@@ -296,6 +309,7 @@
+@@ -296,9 +310,12 @@
                  },
                  _ => {}
              }
+-            status(&mut net);
+-            let on = |k| radio(k).map(|r| r.State().is_ok_and(|s| s == RadioState::On));
+-            (net.wifi, net.bluetooth) = (on(RadioKind::WiFi), on(RadioKind::Bluetooth));
 +            if sharing { net.sharing=sharing::query(); }
-             status(&mut net);
-             let on = |k| radio(k).map(|r| r.State().is_ok_and(|s| s == RadioState::On));
-             (net.wifi, net.bluetooth) = (on(RadioKind::WiFi), on(RadioKind::Bluetooth));
++            if !sharing_only {
++                status(&mut net);
++                let on = |k| radio(k).map(|r| r.State().is_ok_and(|s| s == RadioState::On));
++                (net.wifi, net.bluetooth) = (on(RadioKind::WiFi), on(RadioKind::Bluetooth));
++            }
+             if scan {
+                 if let Some(w) = Wlan::open() {
+                     unsafe { WlanScan(w.handle, &w.interface, None, None, None) };
+@@ -313,9 +330,17 @@
+                 last = Some(net.clone());
+                 post(net.clone());
+             }
+-            cmd = match rx.recv() {
++            // Windows may turn off an idle hotspot without changing the network profile.
++            // Refresh only the tethering state while the network panel is closed.
++            let wait = match net.sharing {
++                Hotspot::Switching => 1,
++                Hotspot::On => 5,
++                _ => 15,
++            };
++            cmd = match rx.recv_timeout(Duration::from_secs(wait)) {
+                 Ok(c) => c,
+-                Err(_) => break,
++                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Cmd::SharingStatus,
++                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+             };
+         }
+     });
 diff --git a/crates/platform/src/taskbar.rs b/crates/platform/src/taskbar.rs
 --- a/crates/platform/src/taskbar.rs
 +++ b/crates/platform/src/taskbar.rs
@@ -675,7 +704,19 @@ diff --git a/crates/shell/src/main.rs b/crates/shell/src/main.rs
 diff --git a/crates/shell/src/render.rs b/crates/shell/src/render.rs
 --- a/crates/shell/src/render.rs
 +++ b/crates/shell/src/render.rs
-@@ -185,6 +185,20 @@
+@@ -83,6 +83,11 @@
+     let island = |s: &str| Island::ALL.iter().copied().find(|i| format!("{i:?}").to_lowercase() == s);
+     Some(vec![match name {
+         "bar" => return Some(vec![]),
++        "bar-hotspot" | "status-hotspot" | "status-off" => {
++            if name != "status-off" { st.net.sharing = os::net::Hotspot::On; }
++            if name == "bar-hotspot" { return Some(vec![]); }
++            What::Island(Island::Status)
++        }
+         "home" => What::Home,
+         "month" => {
+             st.month = true;
+@@ -185,6 +190,20 @@
              }
          }
          "wifi" => What::Quick(Quick::Wifi),
@@ -696,7 +737,7 @@ diff --git a/crates/shell/src/render.rs b/crates/shell/src/render.rs
          "bluetooth" => What::Quick(Quick::Bluetooth),
          "mixer" | "mixer-empty" => {
              st.mixer = true;
-@@ -585,6 +599,7 @@
+@@ -585,6 +604,7 @@
      let wifi = |s: &str, signal, secure, known, connected| os::net::Wifi { ssid: s.into(), signal, secure, known, connected, profile: String::new() };
      let bt = |n: &str, connected, battery| os::net::Bluetooth { name: n.into(), connected, battery };
      st.net = os::net::Net {
@@ -811,7 +852,7 @@ diff --git a/crates/shell/src/update.rs b/crates/shell/src/update.rs
 diff --git a/crates/shell/src/views/bar.rs b/crates/shell/src/views/bar.rs
 --- a/crates/shell/src/views/bar.rs
 +++ b/crates/shell/src/views/bar.rs
-@@ -277,6 +277,22 @@
+@@ -277,11 +277,38 @@
                      s.detail = detail;
                  }
              };
@@ -834,6 +875,22 @@ diff --git a/crates/shell/src/views/bar.rs b/crates/shell/src/views/bar.rs
              if let Some(w) = &st.weather {
                  chunk(f, tr("Weather"), degrees(st, w.temp), Act::Toggle(What::Weather), &mut |f| {
                      f.text(sky_glyph(w.sky, w.day), 14.0, 400, c.text);
+                     f.gap(5.0);
+                     f.text(&degrees(st, w.temp), 13.0, 600, c.text);
++                });
++            }
++            if st.net.sharing == smooth_platform::net::Hotspot::On {
++                f.add(32.0, |ui, r| {
++                    let button = r.center(32.0, 32.0);
++                    ui.p.fill(button, 16.0, c.accent.alpha(0.18));
++                    ui.p.icon(g::HOTSPOT, button, 16.0, c.accent);
++                    let spot = ui.spot(button, "Hotspot", 16.0, Act::Toggle(What::Quick(Quick::Wifi)));
++                    spot.tip = Some("Hotspot is on".into());
++                    spot.detail = "Sharing internet over Wi-Fi".into();
++                    spot.alt = Act::Url("ms-settings:network-status".into());
+                 });
+             }
+             let now = format!("{}, {}", if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name }, percent(st.sound.volume));
 diff --git a/crates/shell/src/views/mod.rs b/crates/shell/src/views/mod.rs
 --- a/crates/shell/src/views/mod.rs
 +++ b/crates/shell/src/views/mod.rs
@@ -849,26 +906,27 @@ diff --git a/crates/shell/src/views/mod.rs b/crates/shell/src/views/mod.rs
 diff --git a/crates/shell/src/views/quick.rs b/crates/shell/src/views/quick.rs
 --- a/crates/shell/src/views/quick.rs
 +++ b/crates/shell/src/views/quick.rs
-@@ -9,6 +9,7 @@
+@@ -9,6 +9,8 @@
  
  const W: f32 = 384.0;
  const PAD: f32 = 16.0;
-+const HOTSPOT_HEIGHT: f32 = 56.0;
++const NETWORK_BUTTON: f32 = 36.0;
++const NETWORK_GAP: f32 = 8.0;
  const TRAY_COLS: usize = 8;
  
  fn tray(st: &State) -> Vec<usize> {
-@@ -57,7 +58,9 @@
+@@ -57,7 +59,9 @@
              let n = tray(st).len().div_ceil(TRAY_COLS) as f32;
              PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 2.0 * 66.0 + 8.0 + 12.0 + if n > 0.0 { 28.0 + n * 42.0 + 8.0 } else { 0.0 } + 36.0
          }
 -        Quick::Wifi | Quick::Bluetooth => 440.0,
 +        // Keep the same amount of space for networks as before the hotspot row.
-+        Quick::Wifi => 440.0 + HOTSPOT_HEIGHT,
++        Quick::Wifi => 440.0 + NETWORK_BUTTON + NETWORK_GAP,
 +        Quick::Bluetooth => 440.0,
          Quick::Tray => (PAD * 2.0 + 48.0 + tray(st).len().max(1) as f32 * 46.0).min(500.0),
          Quick::Sound => (PAD * 2.0 + 48.0 + 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)).min(620.0),
          Quick::Power => PAD * 2.0 + 48.0 + if st.battery.is_some() { 76.0 } else { 0.0 } + if st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 } + 28.0 + st.plans.len() as f32 * 42.0 + 44.0,
-@@ -148,19 +151,16 @@
+@@ -148,19 +152,16 @@
      let n = &st.net;
      let row = a.cut_top(62.0).columns(2, 8.0);
      let name = if n.name.is_empty() { tr("Not connected") } else { &n.name };
@@ -896,61 +954,85 @@ diff --git a/crates/shell/src/views/quick.rs b/crates/shell/src/views/quick.rs
          ),
      }
      let bt = n.bluetooth.unwrap_or(false);
-@@ -269,10 +269,53 @@
+@@ -269,13 +270,54 @@
      }
  }
  
-+fn hotspot(ui: &mut Ui, a: &mut Rect) {
++fn network_footer(a: &mut Rect) -> (Rect, Rect) {
++    let settings = a.cut_bottom(NETWORK_BUTTON);
++    a.cut_bottom(NETWORK_GAP);
++    let hotspot = a.cut_bottom(NETWORK_BUTTON);
++    a.cut_bottom(10.0);
++    (hotspot, settings)
++}
++
++fn hotspot(ui: &mut Ui, row: Rect) {
 +    use smooth_platform::net::Hotspot;
 +    let (st, c) = (ui.st, ui.c);
 +    let state = st.net.sharing;
 +    let busy = st.sharing_pending || state == Hotspot::Switching;
 +    let on = state == Hotspot::On;
-+    let mut row = a.cut_top(HOTSPOT_HEIGHT - 8.0);
-+    a.cut_top(8.0);
-+    ui.p.fill(row, 15.0, if on { c.accent.alpha(0.18) } else { c.card });
-+    let toggle = row.cut_right(56.0);
-+    let icon = row.cut_left(44.0);
-+    ui.p.icon(g::HOTSPOT, icon, 17.0, if on { c.accent } else { c.text });
-+    let settings = row.cut_right(40.0).center(34.0, 34.0);
++    let available = state.checked().is_some();
 +    let details = || Act::Url("ms-settings:network-status".into());
++    let label = if busy { "Switching hotspot" } else if !available { "Hotspot unavailable" } else { "Hotspot" };
++    let radius = (row.h / 2.0).min(14.0);
++    ui.p.fill(row, radius, if on { c.accent.alpha(0.22) } else { c.track });
++    ui.center(label, row.inset(90.0, 0.0), 13.0, 600, c.text);
++    let mut hit = row;
++    let toggle = hit.cut_right(58.0);
++    let settings = hit.cut_right(36.0);
++    let icon = rect(row.x + 4.0, row.y, row.h, row.h);
++    ui.p.icon(g::HOTSPOT, icon, 16.0, if on { c.accent } else { c.text });
 +    ui.icon_button(settings, g::SETTINGS, "Hotspot settings", details()).tip = Some("Network name and password".into());
-+    let note = if busy { Some("Switching") } else if state == Hotspot::Unavailable {
-+        Some("No connection to share")
-+    } else { st.net.sharing_error.as_deref() };
-+    if let Some(note) = note {
-+        let mut label = row.inset(0.0, 5.0);
-+        ui.text("Hotspot", label.cut_top(20.0), 13.0, 600, c.text);
-+        ui.text(note, label, 11.5, 400, c.dim);
-+    } else {
-+        ui.text("Hotspot", row, 13.0, 600, c.text);
-+    }
-+    if busy {
-+        return;
-+    }
-+    if state.checked().is_some() {
-+        ui.toggle(toggle, 8.0, 12.0, on, "Hotspot", Act::Hotspot);
++    if busy { return; }
++    if available {
++        ui.toggle(toggle, 8.0, radius, on, "Hotspot", Act::Hotspot);
 +    } else {
 +        ui.p.icon(g::RIGHT, toggle, 13.0, c.dim);
-+        ui.spot(toggle, "Network settings", 12.0, details());
++        ui.spot(toggle, "Network settings", radius, details());
 +    }
-+    let hit = rect(icon.x, icon.y, row.right() - icon.x, icon.h);
-+    let button = ui.spot(hit, "Hotspot", 15.0, if state.checked().is_some() { Act::Hotspot } else { details() });
++    let button = ui.spot(hit, label, radius, if available { Act::Hotspot } else { details() });
 +    button.alt = details();
-+    button.tip = Some(note.unwrap_or(if on { "Stop sharing Wi-Fi" } else { "Share internet over Wi-Fi" }).into());
++    let tip = if !available { "No connection to share" } else if on { "Stop sharing Wi-Fi" } else { "Share internet over Wi-Fi" };
++    button.tip = Some(st.net.sharing_error.as_deref().unwrap_or(tip).into());
 +}
 +
  fn wifi(ui: &mut Ui, mut a: Rect) {
      let st = ui.st;
      let on = st.net.wifi.unwrap_or(false);
 -    head(ui, &mut a, "Wi-Fi", st.net.wifi.map(|on| (on, Act::Wifi(!on))));
+-    let foot = a.cut_bottom(36.0);
 +    let mut header = a.cut_top(48.0);
 +    header.cut_right(8.0);
 +    head(ui, &mut header, "Wi-Fi", st.net.wifi.map(|on| (on, Act::Wifi(!on))));
-+    hotspot(ui, &mut a);
-     let foot = a.cut_bottom(36.0);
++    let (sharing, foot) = network_footer(&mut a);
++    hotspot(ui, sharing);
      ui.button(foot, None, tr("Network settings"), Kind::Normal, Act::Url("ms-settings:network-wifi".into()));
-     a.cut_bottom(10.0);
+-    a.cut_bottom(10.0);
+     if !on {
+         ui.empty(a, g::WIFI[0], tr("Wi-Fi is off"), "");
+     } else if st.net.blocked {
+@@ -469,6 +511,20 @@
+     use super::*;
+ 
+     #[test]
++    fn network_footer_matches_and_reserves_space_for_the_list() {
++        for height in [440.0, 484.0] {
++            let mut list = rect(PAD, PAD, W - 2.0 * PAD, height - 2.0 * PAD);
++            list.cut_top(48.0);
++            let (sharing, settings) = network_footer(&mut list);
++            assert_eq!((sharing.x, sharing.w, sharing.h), (settings.x, settings.w, settings.h));
++            assert_eq!((settings.w, settings.h), (352.0, 36.0));
++            assert_eq!(settings.y - sharing.bottom(), 8.0);
++            assert_eq!(sharing.y - list.bottom(), 10.0);
++            assert_eq!(settings.bottom(), height - PAD);
++        }
++    }
++
++    #[test]
+     fn mixer_keeps_volume_and_tray_in_place() {
+         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+         let mut st = State::new(Default::default(), look);
 diff --git a/crates/shell/src/views/settings.rs b/crates/shell/src/views/settings.rs
 --- a/crates/shell/src/views/settings.rs
 +++ b/crates/shell/src/views/settings.rs
