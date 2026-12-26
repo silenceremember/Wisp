@@ -14,4 +14,4 @@ Open the generated EXE under `outputs` and select components. The status chip in
 ## Components
 The two patches are applied to the original Git archives. Full source snapshots and license notices are included in the installer. Smooth and its changes are GPLv3, WinRust is MIT or Apache 2.0, CuteBorders is MIT. Cursor resources are separate from these software licenses.
 
-[Инструкция на русском](README-0.7.txt)
+[Инструкция на русском](README-0.8.txt)

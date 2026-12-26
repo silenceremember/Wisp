@@ -134,7 +134,7 @@ fn main(){
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let mut keys=["busy";8];
         let mut last_system=None;let mut last_theme=None;
-        let mode_key=RegisterHotKey(std::ptr::null_mut(),9,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_SPACE.into())!=0;
+        let mut mode_key=false;
         let mut last=None;
         let mut active=GetForegroundWindow();
         let hooks=[EVENT_SYSTEM_FOREGROUND,EVENT_OBJECT_SHOW,EVENT_OBJECT_HIDE,EVENT_OBJECT_DESTROY,EVENT_OBJECT_UNCLOAKED,
@@ -153,6 +153,8 @@ fn main(){
         loop {
             let now=Instant::now();
             if now>=check{
+                // During live upgrades the outgoing instance still owns this key for a moment.
+                if !mode_key { mode_key=RegisterHotKey(std::ptr::null_mut(),9,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_SPACE.into())!=0; }
                 let stamp=path.metadata().ok().and_then(|m|m.modified().ok());
                 let theme=root.join("appearance.ini");
                 let stamp2=theme.metadata().ok().and_then(|m|m.modified().ok());
@@ -186,7 +188,7 @@ fn main(){
                     if (work.left,work.top,work.right,work.bottom)!=(prev.left,prev.top,prev.right,prev.bottom){prev=work;next=Some(now);}
                 }
                 let mode=if state.master{"Master"}else{"Dwindle"};
-                let status=format!("WinRustSmooth 0.7\n{mode} · 12 DIP\nWallpaper reload {notified}\nWork area {} {} {} {}\nTiled windows {}\nAccent {:06x} / {:08x}\nNative DWM border\nCtrl+Alt+Space {mode_key}\nHotkeys {:?}",prev.left,prev.top,prev.right,prev.bottom,state.count(),colors.0,colors.1,keys);
+                let status=format!("WinRustSmooth 0.8\n{mode} · 12 DIP\nWallpaper reload {notified}\nWork area {} {} {} {}\nTiled windows {}\nAccent {:06x} / {:08x}\nNative DWM border\nCtrl+Alt+Space {mode_key}\nHotkeys {:?}",prev.left,prev.top,prev.right,prev.bottom,state.count(),colors.0,colors.1,keys);
                 if report!=status{let _=std::fs::write(root.join("layout-status.txt"),&status);report=status;}
                 check=now+Duration::from_secs(2);
             }
