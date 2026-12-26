@@ -26,7 +26,7 @@ Windows Preferences reads 17 visual effects from the current account. Change the
 
 The Colours tab shows the current Windows palette. Choose a shared preset or a custom colour, or keep following Windows. Separate overrides remain available for the shell, borders, setup and three cursor colours. Only Apply to Windows writes the accent to the system profile, which switches off wallpaper-based automatic accent selection.
 
-The four panes of Start use the live Smooth accent with a lightness adjustment where contrast requires it. The animated Wisp disc in setup uses a Direct3D 11 compute shader. A small Rust renderer provides the same lighting in Smooth and on machines without a compatible GPU. Reduced motion keeps the lighting still. The Windows file icon is a static multi-resolution resource.
+The four panes of Start use the live Smooth accent with a lightness adjustment where contrast requires it. A Direct3D 11 compute shader draws the Wisp mark from two moving tangent arcs and an animated contour. The eight-second loop uses the selected accent. The same equations run in Rust on the Smooth surfaces and on machines without a compatible GPU. Reduced motion keeps the original silhouette still. The Windows file icon is a static multi-resolution resource.
 
 CuteBorders and Window Tiling are independent choices. They share one host only while either is enabled. Existing installations keep both until changed. The internal WinRustSmooth directory is retained so updates preserve local preferences. The source for Wisp branding is under src/Wisp/brand. Run export.ps1 there to regenerate the ICO from the original artwork.
 
