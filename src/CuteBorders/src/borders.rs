@@ -11,6 +11,8 @@ pub struct Look {
     base:u32,
     pub hover:u32,
     pub tint:bool,
+    pub shadow:u8,
+    pub dark:bool,
     high_contrast:bool,
 }
 pub(super) fn mix(a:u32,b:u32,t:f32)->u32 {
@@ -52,7 +54,8 @@ impl Look {
         let tone=if light{0x111111}else{0xffffff};
         // Preserve explicit colours. A linked rim takes a little of the panel tint.
         let active=if manual||colors.0>0xffffff{colors.0}else{mix(line,colors.0,0.82)};
-        Self{active,tint,passive:colors.1,base:line,hover:if colors.0>0xffffff{line}else{mix(colors.0,tone,0.36)},
+        let strength=text("smooth.shadow").trim().parse::<u8>().ok().filter(|v|*v<=100).unwrap_or(50);
+        Self{active,tint,shadow:if high_contrast{0}else{strength},dark:!light,passive:colors.1,base:line,hover:if colors.0>0xffffff{line}else{mix(colors.0,tone,0.36)},
              motion:motion(&text("smooth.motion"),animations==0||high_contrast),high_contrast}
     }
     fn pick(self,h:HWND,active:HWND,target:Option<HWND>)->u32{
@@ -190,7 +193,7 @@ mod tests {
         assert_eq!(sample(c,0x101010,0x202020,1.),0x101010);
     }
     #[test]fn drop_feedback_moves_between_tiles_and_leaves_focus_intact(){
-        let l=Look{motion:Motion::default(),active:0xabcdef,passive:DWMWA_COLOR_NONE,base:0,hover:0x888888,tint:true,high_contrast:false};
+        let l=Look{motion:Motion::default(),active:0xabcdef,passive:DWMWA_COLOR_NONE,base:0,hover:0x888888,tint:true,shadow:50,dark:true,high_contrast:false};
         let (a,b,c)=(1usize as HWND,2usize as HWND,3usize as HWND);
         assert_eq!(l.pick(a,a,Some(b)),l.active);
         assert_eq!(l.pick(b,a,Some(b)),l.hover);

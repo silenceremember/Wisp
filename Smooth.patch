@@ -10,6 +10,277 @@ diff --git a/Cargo.toml b/Cargo.toml
    "Storage", "Storage_FileProperties", "Storage_Search", "Storage_Streams",
    "System", "System_Power", "UI", "UI_Composition", "UI_Composition_Desktop",
    "UI_Notifications", "UI_Notifications_Management",
+diff --git a/crates/compose/src/glass.rs b/crates/compose/src/glass.rs
+--- a/crates/compose/src/glass.rs
++++ b/crates/compose/src/glass.rs
+@@ -3,7 +3,7 @@
+ //! The shape is five numbers in one property set. Springs run on those numbers inside the
+ //! compositor, and everything else is an expression of them, so no part can lag behind another.
+ use crate::effect::Effect;
+-use crate::gfx::Gfx;
++use crate::gfx::{Gfx, Layer};
+ use smooth_motion::{Animated, Spring};
+ use smooth_shapes::color::{Color, Palette};
+ use smooth_shapes::{rect, Rect};
+@@ -41,41 +41,76 @@
+     pub backdrop: Backdrop,
+     pub shadow: CompositionNineGridBrush,
+     pub shadow_reach: f32,
++    layer: Layer,
++    corner: f32,
++    strength: f32,
++    hollow: bool,
+ }
+ 
+ impl GlassStyle {
+     pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32) -> Result<GlassStyle> {
++        Self::build(gfx, backdrop, scale, strength, false)
++    }
++
++    /// Translucent islands expose the desktop directly, so the shadow must not cover the interior.
++    pub fn build(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32, hollow: bool) -> Result<GlassStyle> {
+         let (reach, corner) = ((34.0 * scale).round(), (22.0 * scale).round());
+-        let inset = reach + corner;
+-        let n = (inset * 2.0) as u32 + 2;
+-        let px = shadow_pixels(n, reach, corner, strength);
+-        let layer = gfx.layer()?;
+-        layer.paint(n as f32, n as f32, 1.0, |p| p.raw(n, n, &px))?;
+-        layer.stretch()?;
+-        let nine = gfx.compositor.CreateNineGridBrush()?;
+-        nine.SetInsets(inset)?;
+-        nine.SetSource(layer.brush())?;
+-        Ok(GlassStyle { backdrop, shadow: nine, shadow_reach: reach })
+-    }
+-}
+-
+-fn shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32) -> Vec<u8> {
++        let shadow = gfx.compositor.CreateNineGridBrush()?;
++        shadow.SetInsets(reach + corner)?;
++        let mut style = GlassStyle { backdrop, shadow, shadow_reach: reach, layer: gfx.layer()?, corner, strength: -1.0, hollow };
++        style.set_shadow(strength)?;
++        style.layer.stretch()?;
++        style.shadow.SetSource(style.layer.brush())?;
++        Ok(style)
++    }
++
++    /// Every surface on this monitor already references the same nine-grid brush.
++    /// Repaint its existing texture only when the strength changes or the device is reset.
++    pub fn set_shadow(&mut self, strength: f32) -> Result<()> {
++        if self.strength == strength && !self.layer.stale() {
++            return Ok(());
++        }
++        let n = ((self.shadow_reach + self.corner) * 2.0) as u32 + 2;
++        let px = shadow_pixels(n, self.shadow_reach, self.corner, strength, self.hollow);
++        self.layer.paint(n as f32, n as f32, 1.0, |p| p.raw(n, n, &px))?;
++        self.strength = strength;
++        Ok(())
++    }
++}
++
++fn shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32, hollow: bool) -> Vec<u8> {
++    if strength <= 0.0 {
++        return vec![0; (n * n * 4) as usize];
++    }
+     let half = n as f32 / 2.0;
+     let edge = half - reach;
++    let shift = (reach * 0.18).round();
+     let mut out = Vec::with_capacity((n * n * 4) as usize);
+     for y in 0..n {
+         for x in 0..n {
+-            let (px, py) = ((x as f32 + 0.5 - half).abs(), (y as f32 + 0.5 - half).abs());
+-            let (qx, qy) = (px - edge + corner, py - edge + corner);
+-            let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner;
+-            // A wide soft fall-off plus a tight contact shadow.
++            let (px, py) = ((x as f32 + 0.5 - half).abs(), y as f32 + 0.5 - half);
++            let distance = |y: f32| {
++                let (qx, qy) = (px - edge + corner, y.abs() - edge + corner);
++                qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner
++            };
++            // For a hollow shadow the visual is centred. Shift only the fall-off, never its cutout.
++            let d = distance(if hollow { py - shift } else { py });
++            let coverage = if hollow { (distance(py) + 0.5).clamp(0.0, 1.0) } else { 1.0 };
+             let soft = (1.0 - (d / reach + 0.12).clamp(0.0, 1.0)).powi(3) * 0.62;
+             let tight = (1.0 - (d / (reach * 0.22)).clamp(0.0, 1.0)).powi(2) * 0.30;
+-            let a = ((soft + tight) * strength).clamp(0.0, 1.0);
++            let a = ((soft + tight) * strength).clamp(0.0, 1.0) * coverage;
+             out.extend_from_slice(&[0, 0, 0, (a * 255.0).round() as u8]);
+         }
+     }
+     out
++}
++
++/// Divide coverage across the blurred backdrop and the tint above it. Source-over gives
++/// tint + (1 - tint) * blur == opacity, including fully clear and fully opaque endpoints.
++fn island_layers(percent: u8, dark: bool) -> (f32, f32) {
++    let opacity = f32::from(percent.min(100)) / 100.0;
++    let blur = opacity * if dark { 0.56 } else { 0.42 };
++    (blur, (opacity - blur) / (1.0 - blur))
+ }
+ 
+ /// Where a piece of glass is, in physical pixels of its overlay. `ax`/`ay` say which point of it
+@@ -92,6 +127,8 @@
+     props: CompositionPropertySet,
+     backdrop: SpriteVisual,
+     tint: SpriteVisual,
++    solid: Cell<bool>,
++    island: Cell<Option<u8>>,
+     shadow: SpriteVisual,
+     rim: ShapeVisual,
+     /// Clipped to the shape; its origin is the overlay's origin.
+@@ -170,6 +207,8 @@
+             props,
+             backdrop,
+             tint,
++            solid: Cell::new(false),
++            island: Cell::new(None),
+             shadow,
+             rim,
+             content,
+@@ -201,8 +240,32 @@
+         Ok(x)
+     }
+ 
++    /// Only the two background sprites participate. Content, controls and icons keep full contrast.
++    /// An island that expands into a panel restores its normal glass on the very same visual.
++    pub fn island_opacity(&self, p: &Palette, value: Option<u8>) -> Result<()> {
++        if self.solid.get() || self.island.get() == value {
++            return Ok(());
++        }
++        let (blur, top, bottom) = match value {
++            Some(percent) => {
++                let (blur, alpha) = island_layers(percent, p.dark);
++                (blur, p.tint.0.alpha(alpha), p.tint.1.alpha(alpha))
++            }
++            None => (1.0, p.tint.0, p.tint.1),
++        };
++        let stops = self.tint.Brush()?.cast::<CompositionLinearGradientBrush>()?.ColorStops()?;
++        stops.GetAt(0)?.SetColor(ui_color(top))?;
++        stops.GetAt(1)?.SetColor(ui_color(bottom))?;
++        self.backdrop.SetOpacity(blur)?;
++        self.island.set(value);
++        Ok(())
++    }
++
+     pub fn style(&self, s: &GlassStyle, p: &Palette) -> Result<()> {
+         let c = &self.gfx.compositor;
++        self.solid.set(matches!(s.backdrop, Backdrop::Solid));
++        self.island.set(None);
++        self.backdrop.SetOpacity(1.0)?;
+         match &s.backdrop {
+             Backdrop::Live => {
+                 if let Ok(behind) = c.CreateHostBackdropBrush() {
+@@ -213,7 +276,9 @@
+                     brush.SetSourceParameter(h!("behind"), &behind)?;
+                     self.backdrop.SetBrush(&brush)?;
+                 } else {
+-                    self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?;
++                    // If host blur is unavailable, let the desktop show through the tint.
++                    let base = if s.hollow { p.solid.alpha(0.0) } else { p.solid };
++                    self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(base))?)?;
+                 }
+             }
+             Backdrop::Wallpaper(b) => self.backdrop.SetBrush(b)?,
+@@ -256,7 +321,8 @@
+ 
+         self.shadow.SetBrush(&s.shadow)?;
+         let r = s.shadow_reach;
+-        self.shadow.StartAnimation(h!("Offset"), &expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {r}, g.py - g.h * g.ay - {r} + {}, 0)", (r * 0.18).round())))?)?;
++        let offset = if s.hollow { 0.0 } else { (r * 0.18).round() };
++        self.shadow.StartAnimation(h!("Offset"), &expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {r}, g.py - g.h * g.ay - {r} + {offset}, 0)")))?)?;
+         self.shadow.StartAnimation(h!("Size"), &expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0, r * 2.0)))?)
+     }
+ 
+@@ -492,3 +558,30 @@
+ pub fn ease(c: &Compositor) -> Result<CubicBezierEasingFunction> {
+     c.CreateCubicBezierEasingFunction(Vector2 { X: 0.16, Y: 1.0 }, Vector2 { X: 0.3, Y: 1.0 })
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn island_coverage_matches_the_control() {
++        for dark in [false, true] {
++            for percent in 0..=100 {
++                let (blur, tint) = island_layers(percent, dark);
++                assert!((0.0..=1.0).contains(&blur) && (0.0..=1.0).contains(&tint));
++                let alpha = tint + (1.0 - tint) * blur;
++                assert!((alpha - f32::from(percent) / 100.0).abs() < 1e-6);
++            }
++        }
++    }
++
++    #[test]
++    fn shadow_stays_outside_the_glass() {
++        let sample = |strength, hollow, y: usize| shadow_pixels(114, 34.0, 22.0, strength, hollow)[4 * (114 * y + 57) + 3];
++        assert_eq!(sample(0.0, true, 84), 0);
++        assert_eq!(sample(2.0, true, 57), 0);
++        assert!(sample(1.0, false, 57) > 0);
++        assert_eq!(sample(1.0, true, 90), sample(1.0, false, 84));
++        assert!(sample(2.0, true, 90) > sample(1.0, true, 90));
++    }
++}
+diff --git a/crates/compose/src/painter.rs b/crates/compose/src/painter.rs
+--- a/crates/compose/src/painter.rs
++++ b/crates/compose/src/painter.rs
+@@ -296,6 +296,21 @@
+         self.arc(x, y, radius, width, 0.0, 1.0, track);
+         self.arc(x, y, radius, width, 0.0, value.clamp(0.0, 1.0), col);
+     }
++    /// Closed path with a start point followed by cubic control point triples.
++    pub fn fill_curve(&self, points: &[(f32, f32)], col: Color) {
++        let Some((&(x, y), curves)) = points.split_first() else { return };
++        let g = self.path(|s| unsafe {
++            s.BeginFigure(v2(x, y), D2D1_FIGURE_BEGIN_FILLED);
++            for segment in curves.chunks_exact(3) {
++                let point = |i: usize| v2(segment[i].0, segment[i].1);
++                s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: point(0), point2: point(1), point3: point(2) });
++            }
++            s.EndFigure(D2D1_FIGURE_END_CLOSED);
++        });
++        if let (Some(g), Some(b)) = (g, self.brush(col)) {
++            unsafe { self.dc.FillGeometry(&g, &b, None) }
++        }
++    }
+     /// A smooth line through `values` (0..=1, left to right), optionally with a soft fill below.
+     pub fn chart(&self, a: Rect, values: &[f32], width: f32, col: Color, fill: bool) {
+         if values.len() < 2 {
+diff --git a/crates/core/src/config.rs b/crates/core/src/config.rs
+--- a/crates/core/src/config.rs
++++ b/crates/core/src/config.rs
+@@ -157,6 +157,10 @@
+     pub glass: Glass,
+     /// 0.3 (clear) – 0.95 (nearly solid).
+     pub tint: f32,
++    pub bar_opacity: u8,
++    pub shadow_strength: u8,
++    pub window_shadow_strength: u8,
++    pub link_shadows: bool,
+     /// `#rrggbb`; empty follows the wallpaper.
+     pub accent: String,
+     pub font: String,
+@@ -310,6 +314,10 @@
+             theme: Theme::Auto,
+             glass: Glass::Live,
+             tint: 0.62,
++            bar_opacity: 58,
++            shadow_strength: 50,
++            window_shadow_strength: 50,
++            link_shadows: true,
+             accent: String::new(),
+             font: String::new(),
+             style: MotionStyle::Springy,
+@@ -431,6 +439,9 @@
+                 self.bar.order.insert(at.min(self.bar.order.len()), must);
+             }
+         }
++        self.look.bar_opacity=self.look.bar_opacity.min(100);
++        self.look.shadow_strength=self.look.shadow_strength.min(100);
++        self.look.window_shadow_strength=self.look.window_shadow_strength.min(100);
+         self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
+         self.bar.icon_size = if self.bar.icon_size.is_finite() { self.bar.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
+         if !matches!(self.look.accent.as_str(), "" | "windows") && Color::parse(&self.look.accent).is_none() {
 diff --git a/crates/platform/Cargo.toml b/crates/platform/Cargo.toml
 --- a/crates/platform/Cargo.toml
 +++ b/crates/platform/Cargo.toml
@@ -106,7 +377,7 @@ diff --git a/crates/platform/src/fusion.rs b/crates/platform/src/fusion.rs
 new file mode 100644
 --- /dev/null
 +++ b/crates/platform/src/fusion.rs
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,206 @@
 +//! Only WinRust handles file lookup, directory navigation and the system shortcuts below.
 +use crate::files::Hit;
 +use std::{path::Path,process::Command,sync::OnceLock};
@@ -234,6 +505,7 @@ new file mode 100644
 +    let tmp=file.with_extension(format!("{}.tmp",std::process::id()));
 +    std::fs::write(&tmp,data)?;
 +    std::fs::rename(tmp,file)?;
++    if name=="smooth.controls"{return Ok(());}
 +    // Signal only after the final file is visible. Older sessions still read it on their timer.
 +    unsafe {
 +        use windows::Win32::System::Threading::{OpenEventW,SetEvent,EVENT_MODIFY_STATE};
@@ -285,6 +557,15 @@ new file mode 100644
 +}
 +
 +/// Keep animation choices independent of the palette file used by older WinRust clients.
++pub fn preferences(values:&[u8],strength:u8){
++    if !active(){return;}
++    for (key,value) in [("smooth.controls",values.iter().map(|v|v.to_string()).collect::<Vec<_>>().join(" ")),
++                        ("smooth.shadow",strength.to_string())]{
++        if prefs(key).ok().and_then(|p|std::fs::read_to_string(p).ok()).as_ref()!=Some(&value){
++            let _=save(key,&value);
++        }
++    }
++}
 +pub fn publish_motion(speed:&str,calm:bool){
 +    if !active(){return;}
 +    let Ok(path)=prefs("smooth.motion") else{return;};
@@ -609,7 +890,32 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                  }
              }
              Tick::Weather => {
-@@ -875,6 +893,7 @@
+@@ -690,6 +708,24 @@
+                     let _ = self.to.clips.send(());
+                 }
+             }
++            Ev::Preference(key,n)=>{
++                if smooth_platform::fusion::active(){
++                    match key{
++                        0 if n<=1=>{
++                            if smooth_platform::fusion::layout(n!=0).is_ok(){self.st.master=n!=0;self.dirty|=topic::VIEW;}
++                        }
++                        80..=86=>{
++                            match smooth_platform::fusion::channel((key-80)as usize,(n<=0xffffff).then_some(n)){
++                                Ok(ch)=>{self.st.appearance=ch;self.look();self.restyle();self.dirty|=topic::VIEW;}
++                                Err(e)=>self.say("WinRustSmooth",&e.to_string()),
++                            }
++                        }
++                        1..=54 if n<=100=>self.set(|c|{let _=crate::preferences::edit(c,key,n as u8);}),
++                        _=>{}
++                    }
++                    crate::preferences::publish(&self.st.cfg,self.st.master);
++                }
++            }
+             Ev::Settings(what) => {
+                 // SPI_SETDESKWALLPAPER
+                 if what == 0x14 {
+@@ -875,6 +911,7 @@
                  }
              }
              Msg::Net(n) => {
@@ -617,7 +923,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                  if st.net != n {
                      st.net = n;
                      self.dirty |= topic::NET;
-@@ -1081,10 +1100,12 @@
+@@ -1081,10 +1118,12 @@
              Theme::Light => false,
              Theme::Auto => sys.dark,
          };
@@ -632,7 +938,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          let accent = accent.unwrap_or(self.st.accent);
          self.motion = Motion {
              style: if cfg.look.style == MotionStyle::Calm { Style::Calm } else { Style::Springy },
-@@ -1096,6 +1117,18 @@
+@@ -1096,13 +1135,26 @@
              reduced: !sys.animations,
          };
          self.st.pal = Palette::new(dark, accent, cfg.look.tint);
@@ -646,12 +952,22 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
 +            smooth_platform::fusion::publish_motion(match self.motion.speed{
 +                Speed::Relaxed=>"relaxed",Speed::Normal=>"normal",Speed::Snappy=>"snappy",
 +            }, self.motion.style==Style::Calm);
++            crate::preferences::publish(cfg,smooth_platform::fusion::master());
 +            smooth_platform::fusion::publish_palette(dark,colors.map(|c|byte(c.r)|(byte(c.g)<<8)|(byte(c.b)<<16)));
 +        }
      }
      /// Without transparency in Windows there is nothing to blur.
      fn solid(&self) -> bool {
-@@ -1199,7 +1232,7 @@
+-        !self.st.look.transparency || self.st.cfg.look.glass == Glass::Solid
++        (!self.st.look.transparency && !smooth_platform::fusion::active()) || self.st.cfg.look.glass == Glass::Solid
+     }
+     fn wallpaper_glass(&self) -> bool {
+-        self.st.cfg.look.glass == Glass::Wallpaper || (self.st.cfg.look.glass == Glass::Live && !util::win11())
++        self.st.cfg.look.glass == Glass::Wallpaper || (self.st.cfg.look.glass == Glass::Live && (!util::win11() || !self.st.look.transparency))
+     }
+     pub fn restyle(&mut self) {
+         let solid = self.solid();
+@@ -1199,7 +1251,7 @@
              keys::stop();
          }
          if on && g.replace_taskbar {
@@ -660,7 +976,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
              self.after(Tick::Cover, 500);
              // Better before there is a tray host of ours in between, but not at any price.
              taskbar::finish(Duration::from_millis(300));
-@@ -1215,7 +1248,7 @@
+@@ -1215,7 +1267,7 @@
      fn reserve(&mut self) {
          let c = &self.st.cfg;
          wins::FOLLOW.store(c.bar.hide == Hide::Covered, Relaxed);
@@ -669,7 +985,22 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          for s in &mut self.screens {
              s.reserve(&self.st, on);
          }
-@@ -1554,7 +1587,7 @@
+@@ -1464,6 +1516,14 @@
+ 
+     /// Open a panel. `from`: what it belongs to; found out when not given.
+     pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
++        if smooth_platform::fusion::active() && matches!(&what,What::Settings(Page::General))
++            && !matches!(self.panel(),Some(What::Settings(_))){
++            crate::preferences::publish(&self.st.cfg,smooth_platform::fusion::master());
++            if smooth_platform::fusion::open("ms-settings:smooth")==Some(true){
++                self.close(false);
++                return;
++            }
++        }
+         self.clear_tray_menu();
+         self.close_menu();
+         self.cancel(Tick::Unhover);
+@@ -1554,7 +1614,7 @@
                          self.after(Tick::Rescan, 0);
                      }
                      Quick::Main => {
@@ -678,7 +1009,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                      }
                      _ => {}
                  }
-@@ -1570,7 +1603,10 @@
+@@ -1570,7 +1630,10 @@
                  self.st.top.clear();
                  self.later(Tick::Stats, 0);
              }
@@ -690,7 +1021,23 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                  let c = &self.st.cfg;
                  for (f, t) in [(Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github)] {
                      self.st.drafts.insert(f, TextBox::new(t));
-@@ -2029,7 +2065,8 @@
+@@ -1929,6 +1992,15 @@
+         }
+         self.unsaved.config = true;
+         self.after(Tick::Save, 400);
++        if smooth_platform::fusion::active(){
++            crate::preferences::publish(&now,self.st.master);
++            let mut check=was.clone();
++            check.look.bar_opacity=now.look.bar_opacity;
++            check.look.shadow_strength=now.look.shadow_strength;
++            check.look.window_shadow_strength=now.look.window_shadow_strength;
++            check.look.link_shadows=now.look.link_shadows;
++            if check==now{self.dirty|=topic::VIEW;return;}
++        }
+         if was.look != now.look || was.general.language != now.general.language {
+             if was.look.font != now.look.font {
+                 self.gfx.shared.set_family(&now.look.font);
+@@ -2029,7 +2101,8 @@
          tray::stop();
          self.screens.clear();
          if !self.run.trial {
@@ -720,11 +1067,15 @@ diff --git a/crates/shell/src/input.rs b/crates/shell/src/input.rs
  use smooth_platform::{audio, clipboard, keys, util, wins};
  use std::sync::atomic::Ordering::Relaxed;
  use std::time::{Duration, Instant};
-@@ -975,6 +976,8 @@
+@@ -975,6 +976,12 @@
                  }
              }
              Key::Search => toggle(self, What::Start),
-+            Key::Bridge(0x49) => toggle(self,What::Settings(Page::General)),
++            Key::Bridge(0x49) => {
++                if smooth_platform::fusion::active() && smooth_platform::fusion::open("ms-settings:")==Some(true){
++                    self.close(false);
++                }else{toggle(self,What::Settings(Page::General));}
++            },
 +            Key::Bridge(vk) => { self.close(false); util::thread("bridge-key",move || smooth_platform::fusion::key(vk)); }
              Key::Clips => toggle(self, What::Clips),
              Key::Quick => toggle(self, What::Quick(Quick::Main)),
@@ -767,7 +1118,13 @@ diff --git a/crates/shell/src/layout.rs b/crates/shell/src/layout.rs
 diff --git a/crates/shell/src/main.rs b/crates/shell/src/main.rs
 --- a/crates/shell/src/main.rs
 +++ b/crates/shell/src/main.rs
-@@ -56,7 +56,7 @@
+@@ -1,4 +1,5 @@
+ #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
++mod preferences;
+ mod acts;
+ mod app;
+ mod clips;
+@@ -56,7 +57,7 @@
      let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
      smooth_core::i18n::set_polish(util::system_look().polish);
      match first {
@@ -776,7 +1133,7 @@ diff --git a/crates/shell/src/main.rs b/crates/shell/src/main.rs
          "--render" => {
              if let Err(e) = render::run(&args[1..]) {
                  eprintln!("{e}");
-@@ -102,7 +102,7 @@
+@@ -102,7 +103,7 @@
      if !trial {
          // A copy that did not end properly may have left the taskbar hidden.
          taskbar::give_back(PATIENCE);
@@ -788,7 +1145,50 @@ diff --git a/crates/shell/src/main.rs b/crates/shell/src/main.rs
 diff --git a/crates/shell/src/overlay.rs b/crates/shell/src/overlay.rs
 --- a/crates/shell/src/overlay.rs
 +++ b/crates/shell/src/overlay.rs
-@@ -281,7 +281,7 @@
+@@ -206,7 +206,7 @@
+             bars,
+             panels,
+             touch,
+-            style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st))?,
++            style: GlassStyle::build(gfx, Backdrop::Solid, scale, Self::shadow(st), smooth_platform::fusion::active())?,
+             wall: None,
+             lens: Lens::new(gfx)?,
+             thumbs: Thumbs::new(show),
+@@ -236,10 +236,11 @@
+         Ok(o)
+     }
+     fn shadow(st: &State) -> f32 {
+-        if st.pal.dark {
+-            1.0
++        let base = if st.pal.dark { 1.0 } else { 0.55 };
++        if smooth_platform::fusion::active() {
++            base * f32::from(st.cfg.look.shadow_strength.min(100)) / 50.0
+         } else {
+-            0.55
++            base
+         }
+     }
+     /// Pixels of the window as units of the interface.
+@@ -249,6 +250,9 @@
+ 
+     /// Glass made of a blurred picture of the wallpaper; `None` for live blur or a plain colour.
+     pub fn restyle(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>) -> Result<()> {
++        if solid || wall.is_none() {
++            self.wall = None;
++        }
+         let backdrop = match wall {
+             _ if solid => Backdrop::Solid,
+             Some(b) => {
+@@ -261,7 +265,7 @@
+             }
+             None => Backdrop::Live,
+         };
+-        self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st))?;
++        self.style = GlassStyle::build(&self.gfx, backdrop, self.scale, Self::shadow(st), smooth_platform::fusion::active())?;
+         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
+         for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+             s.redo(&cx, &self.style)?;
+@@ -281,7 +285,7 @@
      }
      /// The part of the monitor the bar needs, down to the edge: `left, top, right, bottom`.
      pub fn area(&self, st: &State) -> (i32, i32, i32, i32) {
@@ -797,6 +1197,167 @@ diff --git a/crates/shell/src/overlay.rs b/crates/shell/src/overlay.rs
          match st.cfg.bar.edge {
              Edge::Bottom => (m.x, m.y + m.h - h, m.x + m.w, m.y + m.h),
              Edge::Top => (m.x, m.y, m.x + m.w, m.y + h),
+@@ -293,6 +297,7 @@
+ 
+     /// Bring everything on this screen in line with the state.
+     pub fn refresh(&mut self, st: &State, motion: Motion, shown: &Shown, dirty: u32) -> Result<()> {
++        self.style.set_shadow(Self::shadow(st))?;
+         let sh = self.gfx.shared.clone();
+         let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
+         let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or_else(|| mine(&shown.tip)));
+diff --git a/crates/shell/src/preferences.rs b/crates/shell/src/preferences.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/shell/src/preferences.rs
+@@ -0,0 +1,148 @@
++//! Versioned snapshot of display preferences. No account names, paths or credentials.
++use smooth_core::config::*;
++pub const N:usize=55;
++pub fn read(c:&Config,master:bool)->[u8;N]{
++    [
++        master as u8,
++        c.look.bar_opacity,
++        c.look.shadow_strength,
++        c.look.link_shadows as u8,
++        if c.look.link_shadows{c.look.shadow_strength}else{c.look.window_shadow_strength},
++        Glass::ALL.iter().position(|v|*v==c.look.glass).unwrap_or(0)as u8,
++        ((c.look.tint-0.30)/0.65*100.).round() as u8,
++        Theme::ALL.iter().position(|v|*v==c.look.theme).unwrap_or(0)as u8,
++        MotionStyle::ALL.iter().position(|v|*v==c.look.style).unwrap_or(0)as u8,
++        MotionSpeed::ALL.iter().position(|v|*v==c.look.speed).unwrap_or(0)as u8,
++        Edge::ALL.iter().position(|v|*v==c.bar.edge).unwrap_or(0)as u8,
++        c.bar.all_screens as u8,
++        AppsOn::ALL.iter().position(|v|*v==c.bar.apps_on).unwrap_or(0)as u8,
++        c.bar.floating_panels as u8,
++        Hide::ALL.iter().position(|v|*v==c.bar.hide).unwrap_or(0)as u8,
++        c.bar.reserve_space as u8,
++        c.bar.magnify as u8,
++        c.bar.labels as u8,
++        c.bar.middle_click_closes as u8,
++        Size::ALL.iter().position(|v|*v==c.general.size).unwrap_or(0)as u8,
++        Clock::ALL.iter().position(|v|*v==c.general.clock).unwrap_or(0)as u8,
++        c.general.week_starts_monday as u8,
++        c.look.album_colour as u8,
++        c.look.marquee as u8,
++        c.games.step_aside as u8,
++        c.bar.order.contains(&Island::Memory)as u8,
++        c.bar.order.contains(&Island::Cpu)as u8,
++        c.bar.order.contains(&Island::Disk)as u8,
++        c.bar.order.contains(&Island::Network)as u8,
++        c.bar.order.contains(&Island::ScreenTime)as u8,
++        c.bar.order.contains(&Island::Wallpaper)as u8,
++        c.bar.order.contains(&Island::Github)as u8,
++        c.bar.order.contains(&Island::Ai)as u8,
++        DiskShows::ALL.iter().position(|v|*v==c.bar.disk).unwrap_or(0)as u8,
++        c.home.media as u8,
++        c.home.timer as u8,
++        c.home.stash as u8,
++        c.home.todo as u8,
++        c.home.notifications as u8,
++        c.home.calendar as u8,
++        [15i64,25,45,60,90].iter().position(|v|*v==c.home.focus_minutes).unwrap_or(0)as u8,
++        Engine::ALL.iter().position(|v|*v==c.search.engine).unwrap_or(0)as u8,
++        c.search.files as u8,
++        c.search.recent as u8,
++        c.search.all_apps as u8,
++        c.alerts.do_not_disturb as u8,
++        c.alerts.in_pill as u8,
++        [4u32,6,10,20].iter().position(|v|*v==c.alerts.seconds).unwrap_or(0)as u8,
++        c.alerts.codes as u8,
++        c.alerts.shots as u8,
++        c.general.win_key as u8,
++        c.general.alt_tab as u8,
++        c.general.media_keys as u8,
++        c.general.clips_key as u8,
++        Lang::ALL.iter().position(|v|*v==c.general.language).unwrap_or(0)as u8
++    ]
++}
++pub fn edit(c:&mut Config,key:u8,n:u8)->bool{
++    match key{
++        1 if n<=100=>c.look.bar_opacity=n,
++        2 if n<=100=>c.look.shadow_strength=n,
++        3 if n<=1=>c.look.link_shadows=n!=0,
++        4 if n<=100=>{c.look.link_shadows=false;c.look.window_shadow_strength=n;},
++        5=>if let Some(v)=Glass::ALL.get(n as usize){c.look.glass=*v;}else{return false},
++        6 if n<=100=>c.look.tint=0.30+0.65*(n as f32/100.),
++        7=>if let Some(v)=Theme::ALL.get(n as usize){c.look.theme=*v;}else{return false},
++        8=>if let Some(v)=MotionStyle::ALL.get(n as usize){c.look.style=*v;}else{return false},
++        9=>if let Some(v)=MotionSpeed::ALL.get(n as usize){c.look.speed=*v;}else{return false},
++        10=>if let Some(v)=Edge::ALL.get(n as usize){c.bar.edge=*v;}else{return false},
++        11 if n<=1=>c.bar.all_screens=n!=0,
++        12=>if let Some(v)=AppsOn::ALL.get(n as usize){c.bar.apps_on=*v;}else{return false},
++        13 if n<=1=>c.bar.floating_panels=n!=0,
++        14=>if let Some(v)=Hide::ALL.get(n as usize){c.bar.hide=*v;}else{return false},
++        15 if n<=1=>c.bar.reserve_space=n!=0,
++        16 if n<=1=>c.bar.magnify=n!=0,
++        17 if n<=1=>c.bar.labels=n!=0,
++        18 if n<=1=>c.bar.middle_click_closes=n!=0,
++        19=>if let Some(v)=Size::ALL.get(n as usize){c.general.size=*v;}else{return false},
++        20=>if let Some(v)=Clock::ALL.get(n as usize){c.general.clock=*v;}else{return false},
++        21 if n<=1=>c.general.week_starts_monday=n!=0,
++        22 if n<=1=>c.look.album_colour=n!=0,
++        23 if n<=1=>c.look.marquee=n!=0,
++        24 if n<=1=>c.games.step_aside=n!=0,
++        25 if n<=1=>{c.bar.order.retain(|v|*v!=Island::Memory);if n==1{c.bar.order.push(Island::Memory);}},
++        26 if n<=1=>{c.bar.order.retain(|v|*v!=Island::Cpu);if n==1{c.bar.order.push(Island::Cpu);}},
++        27 if n<=1=>{c.bar.order.retain(|v|*v!=Island::Disk);if n==1{c.bar.order.push(Island::Disk);}},
++        28 if n<=1=>{c.bar.order.retain(|v|*v!=Island::Network);if n==1{c.bar.order.push(Island::Network);}},
++        29 if n<=1=>{c.bar.order.retain(|v|*v!=Island::ScreenTime);if n==1{c.bar.order.push(Island::ScreenTime);}},
++        30 if n<=1=>{c.bar.order.retain(|v|*v!=Island::Wallpaper);if n==1{c.bar.order.push(Island::Wallpaper);}},
++        31 if n<=1=>{c.bar.order.retain(|v|*v!=Island::Github);if n==1{c.bar.order.push(Island::Github);}},
++        32 if n<=1=>{c.bar.order.retain(|v|*v!=Island::Ai);if n==1{c.bar.order.push(Island::Ai);}},
++        33=>if let Some(v)=DiskShows::ALL.get(n as usize){c.bar.disk=*v;}else{return false},
++        34 if n<=1=>c.home.media=n!=0,
++        35 if n<=1=>c.home.timer=n!=0,
++        36 if n<=1=>c.home.stash=n!=0,
++        37 if n<=1=>c.home.todo=n!=0,
++        38 if n<=1=>c.home.notifications=n!=0,
++        39 if n<=1=>c.home.calendar=n!=0,
++        40=>if let Some(v)=[15i64,25,45,60,90].get(n as usize){c.home.focus_minutes=*v;}else{return false},
++        41=>if let Some(v)=Engine::ALL.get(n as usize){c.search.engine=*v;}else{return false},
++        42 if n<=1=>c.search.files=n!=0,
++        43 if n<=1=>c.search.recent=n!=0,
++        44 if n<=1=>c.search.all_apps=n!=0,
++        45 if n<=1=>c.alerts.do_not_disturb=n!=0,
++        46 if n<=1=>c.alerts.in_pill=n!=0,
++        47=>if let Some(v)=[4u32,6,10,20].get(n as usize){c.alerts.seconds=*v;}else{return false},
++        48 if n<=1=>c.alerts.codes=n!=0,
++        49 if n<=1=>c.alerts.shots=n!=0,
++        50 if n<=1=>c.general.win_key=n!=0,
++        51 if n<=1=>c.general.alt_tab=n!=0,
++        52 if n<=1=>c.general.media_keys=n!=0,
++        53 if n<=1=>c.general.clips_key=n!=0,
++        54=>if let Some(v)=Lang::ALL.get(n as usize){c.general.language=*v;}else{return false},
++        _=>return false,
++    }
++    true
++}
++pub fn publish(c:&Config,master:bool){
++    if !smooth_platform::fusion::active(){return;}
++    let values=read(c,master);
++    smooth_platform::fusion::preferences(&values,values[4]);
++}
++#[cfg(test)]mod tests{
++    use super::*;
++    #[test]fn round_trip(){
++        let width=[2, 101, 101, 2, 101, 3, 101, 3, 2, 3, 2, 2, 3, 2, 3, 2, 2, 2, 2, 4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 5, 4, 2, 2, 2, 2, 2, 4, 2, 2, 2, 2, 2, 2, 3];
++        for key in 1..N{
++            let mut cfg=Config::default();
++            for n in 0..width[key]{
++                assert!(edit(&mut cfg,key as u8,n));
++                cfg.repair();
++                assert_eq!(read(&cfg,false)[key],n,"key {key}");
++            }
++            assert!(!edit(&mut cfg,key as u8,width[key]));
++        }
++    }
++    #[test]fn shadows_can_be_linked_or_overridden(){
++        let mut c=Config::default();
++        edit(&mut c,2,42);assert_eq!(read(&c,false)[4],42);
++        edit(&mut c,4,25);edit(&mut c,2,73);assert_eq!(read(&c,false)[4],25);
++        edit(&mut c,3,1);assert_eq!(read(&c,false)[4],73);
++    }
++}
 diff --git a/crates/shell/src/render.rs b/crates/shell/src/render.rs
 --- a/crates/shell/src/render.rs
 +++ b/crates/shell/src/render.rs
@@ -862,6 +1423,27 @@ diff --git a/crates/shell/src/render.rs b/crates/shell/src/render.rs
          online: true,
          name: "Lighthouse".into(),
          wireless: true,
+diff --git a/crates/shell/src/ribbon.in b/crates/shell/src/ribbon.in
+new file mode 100644
+--- /dev/null
++++ b/crates/shell/src/ribbon.in
+@@ -0,0 +1,16 @@
++// Generated by brand.py. Cubic path on a 32-unit grid.
++[
++    (10.75, 2.0),
++    (16.0, 2.0), (21.0, 2.0), (26.75, 2.0),
++    (28.55, 2.0), (30.0, 3.45), (30.0, 5.25),
++    (30.0, 7.05), (28.55, 8.5), (26.75, 8.5),
++    (21.0, 8.5), (16.0, 8.5), (10.75, 8.5),
++    (9.5, 8.5), (8.5, 9.5), (8.5, 10.75),
++    (8.5, 12.0), (9.5, 13.0), (10.75, 13.0),
++    (12.0, 13.0), (13.5, 13.0), (15.25, 13.0),
++    (16.1, 13.0), (16.4, 13.7), (15.85, 14.35),
++    (14.95, 15.45), (13.75, 16.85), (12.65, 18.15),
++    (12.0, 18.95), (11.35, 19.5), (10.35, 19.5),
++    (5.75, 19.5), (2.0, 15.6), (2.0, 10.75),
++    (2.0, 5.92), (5.92, 2.0), (10.75, 2.0),
++]
 diff --git a/crates/shell/src/search.rs b/crates/shell/src/search.rs
 --- a/crates/shell/src/search.rs
 +++ b/crates/shell/src/search.rs
@@ -936,6 +1518,60 @@ diff --git a/crates/shell/src/state.rs b/crates/shell/src/state.rs
              stats: Default::default(),
              cpu: Default::default(),
              traffic: Default::default(),
+diff --git a/crates/shell/src/surface.rs b/crates/shell/src/surface.rs
+--- a/crates/shell/src/surface.rs
++++ b/crates/shell/src/surface.rs
+@@ -561,13 +561,13 @@
+         }
+         Ok(())
+     }
+-    /// The mark lies on its side while Start is open.
++    /// Swap the two ribbon tones while keeping the silhouette upright.
+     pub fn turn(&mut self, cx: &Cx, on: bool) -> Result<()> {
+         if std::mem::replace(&mut self.turned, on) == on {
+             return Ok(());
+         }
+         match self.sprites.values().find(|l| l.sprite.draw == Drawn::Mark).and_then(|l| l.pic.as_ref()) {
+-            Some((_, l)) => go(&l.visual, h!("RotationAngleInDegrees"), None, if on { 90.0 } else { 0.0 }, cx.motion.panel(), Duration::ZERO),
++            Some((_, l)) => go(&l.visual, h!("RotationAngleInDegrees"), None, if on { 180.0 } else { 0.0 }, cx.motion.panel(), Duration::ZERO),
+             None => Ok(()),
+         }
+     }
+@@ -779,6 +779,10 @@
+ }
+ 
+ impl Surface {
++    fn opacity(cx: &Cx, what: &What) -> Option<u8> {
++        (matches!(what, What::Island(_)) && smooth_platform::fusion::active()).then_some(cx.st.cfg.look.bar_opacity)
++    }
++
+     /// `anchor`: the point that stays while the glass grows.
+     pub fn new(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32)) -> Result<Surface> {
+         let glass = Glass::new(cx.gfx, overlay)?;
+@@ -786,6 +790,7 @@
+             glass.over()?;
+         }
+         glass.style(style, &cx.st.pal)?;
++        glass.island_opacity(&cx.st.pal, Self::opacity(cx, what))?;
+         glass.set_anchor(anchor.0, anchor.1)?;
+         let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
+         s.glass.move_to(s.shape(cx, r), None)?;
+@@ -797,6 +802,7 @@
+     }
+     /// Show `what` at `r`. Paints only when `dirty` touches what is shown.
+     pub fn update(&mut self, cx: &Cx, what: &What, r: Rect, dirty: u32, spring: Option<Spring>) -> Result<()> {
++        self.glass.island_opacity(&cx.st.pal, Self::opacity(cx, what))?;
+         let key = views::key(cx.st, what);
+         let mut change = views::change(&self.key, &key);
+         let other = self.what != *what;
+@@ -847,6 +853,7 @@
+     /// Colours or sizes changed: start over, without a transition.
+     pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
+         self.glass.style(style, &cx.st.pal)?;
++        self.glass.island_opacity(&cx.st.pal, Self::opacity(cx, &self.what))?;
+         for (p, _) in self.old.drain(..) {
+             p.remove(&self.glass);
+         }
 diff --git a/crates/shell/src/ui.rs b/crates/shell/src/ui.rs
 --- a/crates/shell/src/ui.rs
 +++ b/crates/shell/src/ui.rs
@@ -947,6 +1583,33 @@ diff --git a/crates/shell/src/ui.rs b/crates/shell/src/ui.rs
      pub const ACCESS: char = '\u{E776}';
      pub const EDIT: char = '\u{E70F}';
      pub const KEY: char = '\u{E8D7}';
+@@ -392,14 +393,18 @@
+         Drawn::Icon(b, o) => p.image_fit(b, r, *o),
+         Drawn::Letter(n) => letter(p, c, n, r),
+         Drawn::Dot(col) => p.fill(r, r.h / 2.0, *col),
+-        // Four drops around a point.
+-        Drawn::Mark => {
+-            for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+-                let s = r.h * 0.285;
+-                let q = rect(r.cx() + if dx < 0.0 { -s - 1.0 } else { 1.0 }, r.cy() + if dy < 0.0 { -s - 1.0 } else { 1.0 }, s, s);
+-                p.fill(q, s * 0.38, if dx * dy > 0.0 { c.accent } else { c.accent.mix(c.text, 0.55) });
+-            }
+-        }
++        Drawn::Mark => brand_mark(p, c, r.center(r.w * 0.8, r.h * 0.8)),
++    }
++}
++
++/// Two halves of a ribbon. Keep the cut open against any backdrop.
++pub fn brand_mark(p: &Painter, c: &Palette, r: Rect) {
++    let unit = r.w.min(r.h) / 32.0;
++    for (scale, color) in [(unit, c.accent.mix(c.text, 0.24)), (-unit, c.accent)] {
++        let points = include!("ribbon.in").map(|(x, y): (f32, f32)| {
++            (r.cx() + (x - 16.0) * scale, r.cy() + (y - 16.0) * scale)
++        });
++        p.fill_curve(&points, color);
+     }
+ }
+ 
 diff --git a/crates/shell/src/update.rs b/crates/shell/src/update.rs
 --- a/crates/shell/src/update.rs
 +++ b/crates/shell/src/update.rs
@@ -1375,3 +2038,40 @@ diff --git a/crates/shell/src/views/settings.rs b/crates/shell/src/views/setting
  fn accent(l: &mut List) {
      let st = l.ui.st;
      let cur = st.cfg.look.accent.clone();
+diff --git a/crates/shell/src/views/welcome.rs b/crates/shell/src/views/welcome.rs
+--- a/crates/shell/src/views/welcome.rs
++++ b/crates/shell/src/views/welcome.rs
+@@ -85,11 +85,6 @@
+     ui.text(sub, a.cut_top(24.0), 13.5, 400, ui.c.dim);
+     a.cut_top(18.0);
+ }
+-/// The mark of the app: four drops around a point.
+ pub fn mark(ui: &Ui, r: Rect) {
+-    let c = ui.c;
+-    let (s, gap) = (r.w * 0.46, r.w * 0.08);
+-    for (i, col) in [c.accent, c.accent.mix(c.text, 0.55), c.accent.mix(c.text, 0.55), c.accent].into_iter().enumerate() {
+-        ui.p.fill(rect(r.x + (i % 2) as f32 * (s + gap), r.y + (i / 2) as f32 * (s + gap), s, s), s * 0.38, col);
+-    }
++    brand_mark(ui.p, &ui.c, r);
+ }
+diff --git a/crates/shell/src/win.rs b/crates/shell/src/win.rs
+--- a/crates/shell/src/win.rs
++++ b/crates/shell/src/win.rs
+@@ -36,6 +36,7 @@
+     /// The shell hook: code and window.
+     Shell(u32, isize),
+     Clipboard,
++    Preference(u8,u32),
+     Settings(u32),
+     Display,
+     /// Woke up from sleep.
+@@ -119,6 +120,9 @@
+         let (x, y) = ((l.0 & 0xffff) as i16 as i32, (l.0 >> 16 & 0xffff) as i16 as i32);
+         let [shell, explorer, call] = IDS.get();
+         match m {
++            0x8431 if w.0<=u8::MAX as usize && (0..=0x1000000).contains(&l.0)=>{
++                push(Ev::Preference(w.0 as u8,l.0 as u32));
++            }
+             WM_MOUSEMOVE => {
+                 if WATCHED.replace(me) != me {
+                     let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };

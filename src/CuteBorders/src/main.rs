@@ -59,6 +59,7 @@ pub fn hex_to_colorref(hex: &str) -> u32 {
 mod tiles;
 mod borders;
 mod tint;
+mod shadows;
 
 mod wall;
 const DEFAULT:&str=include_str!("data/config.yaml");
@@ -180,6 +181,7 @@ fn main(){
         let mut waiting=None;
         let mut last_drag=None;
         let mut tint=tint::Tint::default();
+        let mut shadows=shadows::Shadows::default();
         let mut first=true;
         let notified=wall::refresh();
 
@@ -220,6 +222,8 @@ fn main(){
                 }
                 let current_look=borders::Look::read(&root,colors);
                 if first||look!=current_look{first=false;look=current_look;borders.refresh(active,look);}
+                shadows.set_dark(look.dark);
+                shadows.refresh(look.shadow);
                 state.set_motion(look.motion);
                 for i in 0..8{
                     let key=[VK_LEFT,VK_UP,VK_RIGHT,VK_DOWN][i%4];
@@ -234,7 +238,7 @@ fn main(){
                     if (work.left,work.top,work.right,work.bottom)!=(prev.left,prev.top,prev.right,prev.bottom){prev=work;next=Some(now);}
                 }
                 let mode=if state.master{"Master"}else{"Dwindle"};
-                let status=format!("WinRustSmooth 0.10\n{mode} · 12 px\nWallpaper reload {notified}\nWork area {} {} {} {}\nTiled windows {}\nAccent {:06x} / {:08x}\nNative DWM border\nCtrl+Alt+Space {mode_key}\nHotkeys {:?}",prev.left,prev.top,prev.right,prev.bottom,state.count(),colors.0,colors.1,keys);
+                let status=format!("WinRustSmooth 0.11\n{mode} · 12 px\nWallpaper reload {notified}\nWork area {} {} {} {}\nTiled windows {}\nAccent {:06x} / {:08x}\nNative DWM border\nCtrl+Alt+Space {mode_key}\nHotkeys {:?}",prev.left,prev.top,prev.right,prev.bottom,state.count(),colors.0,colors.1,keys);
                 if report!=status{let _=std::fs::write(root.join("layout-status.txt"),&status);report=status;}
                 check=now+Duration::from_millis(950);
             }
@@ -253,7 +257,7 @@ fn main(){
                 if last_drag.is_some()||tint.moving(){
                     tint.update(last_drag,look.hover,look.motion,look.tint);
                 }
-                if state.moving(){state.advance();}
+                if state.moving(){state.advance();shadows.follow(look.shadow);}
                 if borders.moving(){borders.advance(look);}
                 if state.moving()||borders.moving()||state.drag.is_some()||tint.moving(){
                     // A lost frame notification cannot leave a transition half finished.
@@ -278,7 +282,7 @@ fn main(){
             let mut dirty=DIRTY.with(|v|v.take());
             if current!=active{dirty.insert(active);dirty.insert(current);active=current;}
             if !dirty.is_empty()&&next.is_none(){next=Some(Instant::now()+Duration::from_millis(24));}
-            for h in dirty{borders.retarget(h,active,look);}
+            for h in dirty{borders.retarget(h,active,look);shadows.sync(h,look.shadow);}
         }
         for h in hooks{UnhookWinEvent(h);}
         state.restore_corners(&[]);

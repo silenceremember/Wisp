@@ -12,6 +12,38 @@ diff --git a/app.manifest b/app.manifest
      </requestedPrivileges></security>
    </trustInfo>
    <application xmlns="urn:schemas-microsoft-com:asm.v3">
+diff --git a/app.rc b/app.rc
+--- a/app.rc
++++ b/app.rc
+@@ -1,28 +1,2 @@
+ 1 ICON "app.ico"
+ 1 24 "app.manifest"
+-
+-// window icons by style and variant (scripts/make-icons.mjs): id * 100 + variant * 10 + look
+-100 ICON "assets/icons/app/a0.ico"
+-101 ICON "assets/icons/app/a1.ico"
+-102 ICON "assets/icons/app/a2.ico"
+-103 ICON "assets/icons/app/a3.ico"
+-104 ICON "assets/icons/app/a4.ico"
+-105 ICON "assets/icons/app/a5.ico"
+-106 ICON "assets/icons/app/a6.ico"
+-107 ICON "assets/icons/app/a7.ico"
+-110 ICON "assets/icons/app/b0.ico"
+-111 ICON "assets/icons/app/b1.ico"
+-112 ICON "assets/icons/app/b2.ico"
+-113 ICON "assets/icons/app/b3.ico"
+-114 ICON "assets/icons/app/b4.ico"
+-115 ICON "assets/icons/app/b5.ico"
+-116 ICON "assets/icons/app/b6.ico"
+-117 ICON "assets/icons/app/b7.ico"
+-120 ICON "assets/icons/app/c0.ico"
+-121 ICON "assets/icons/app/c1.ico"
+-122 ICON "assets/icons/app/c2.ico"
+-123 ICON "assets/icons/app/c3.ico"
+-124 ICON "assets/icons/app/c4.ico"
+-125 ICON "assets/icons/app/c5.ico"
+-126 ICON "assets/icons/app/c6.ico"
+-127 ICON "assets/icons/app/c7.ico"
 diff --git a/Cargo.toml b/Cargo.toml
 --- a/Cargo.toml
 +++ b/Cargo.toml
@@ -24,6 +56,22 @@ diff --git a/Cargo.toml b/Cargo.toml
  windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_Security", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Environment", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Services", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
  
  [build-dependencies]
+diff --git a/common/src/icons.rs b/common/src/icons.rs
+--- a/common/src/icons.rs
++++ b/common/src/icons.rs
+@@ -56,7 +56,11 @@
+ /// Gives `hwnd` the icon of program `id` for the current style and variant. Call it once the window exists and on
+ /// every `style::msg()`; a program without these resources keeps the icon it has.
+ pub fn apply(hwnd: HWND, id: u16) {
+-    let res = resource(id);
++    apply_fixed(hwnd, resource(id));
++}
++
++/// Use a fixed resource for a branded window independent of the application's icon theme.
++pub fn apply_fixed(hwnd: HWND, res: u16) {
+     unsafe {
+         for (which, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+             let size = GetSystemMetrics(metric);
 diff --git a/common/src/style/fonts.rs b/common/src/style/fonts.rs
 --- a/common/src/style/fonts.rs
 +++ b/common/src/style/fonts.rs
@@ -1332,7 +1380,16 @@ diff --git a/plugins/rust-settings/src/draw/paint.rs b/plugins/rust-settings/src
                  glass::with_canvas(mem, |g| glass::fill_rounded_on(g, r, t.fg, k, if t.square { 0 } else { r.right - r.left }));
              }
              chrome::paint_buttons(mem, a, &t, cw, IsZoomed(hwnd) != 0, &mut ink);
-@@ -116,10 +117,10 @@
+@@ -105,6 +106,8 @@
+         }
+         let (name, sub) = if a.home {
+             (overview::title().to_string(), overview::subtitle())
++        } else if a.page == SMOOTH_PAGE {
++            (pg.title.clone(), t!("Панель, окна и курсор", "Taskbar, windows and cursor").to_string())
+         } else if a.page == SECURITY_PAGE && security::is_home() {
+             (pg.title.clone(), security::subtitle().to_string())
+         } else if a.page == TOPBAR_PAGE && topbar_opts::is_home() {
+@@ -116,10 +119,10 @@
                  _ => pg.title.clone(),
              };
              let heads: Vec<&str> = pg.rows.iter().filter_map(|r| if let Row::Header(s) = r { Some(s.as_str()) } else { None }).filter(|s| *s != pg.title && *s != name).collect();
@@ -1345,10 +1402,137 @@ diff --git a/plugins/rust-settings/src/draw/paint.rs b/plugins/rust-settings/src
          ink.body(13.5, &sub, RECT { left: l, top: p(56), right, bottom: p(78) }, t.dim, DT_LEFT);
      }
  }
+diff --git a/plugins/rust-settings/src/draw/rows/smooth.rs b/plugins/rust-settings/src/draw/rows/smooth.rs
+new file mode 100644
+--- /dev/null
++++ b/plugins/rust-settings/src/draw/rows/smooth.rs
+@@ -0,0 +1,113 @@
++//! Workspace controls use the same split diagrams, keycaps and capsule tracks as the Smooth flyout.
++
++use super::*;
++use winrust_common::style::accent_ink;
++
++/// The two halves include the padding around the drawn cells. The click handler
++/// uses the same right edge, 276 DIP cap and three-fifths limit on smaller windows.
++fn selector(inner: RECT, dpi: i32) -> RECT {
++    let p = |v: i32| v * dpi / 96;
++    let width = p(276).min((inner.right - inner.left).max(0) * 3 / 5);
++    RECT { left: inner.right - width, top: inner.top + p(5), bottom: inner.bottom - p(5), ..inner }
++}
++
++pub(super) unsafe fn scheme(mem: HDC, ink: &mut Ink, t: &Theme, inner: RECT, dpi: i32, label: &str, mode: &str) {
++    let p = |v: i32| v * dpi / 96;
++    let rd = |v: i32| if t.square { 0 } else { p(v) };
++    let rail = selector(inner, dpi);
++    let mid = (rail.left + rail.right) / 2;
++    let caption = RECT { right: rail.left - p(10), ..inner };
++    let keys = caption.right - caption.left >= p(117);
++    let title = if keys { RECT { top: inner.top + p(4), bottom: inner.top + p(26), ..caption } } else { caption };
++    ink.body(13.5, label, title, t.fg, DT_LEFT);
++    unsafe {
++        glass::with_canvas(mem, |g| {
++            if keys {
++                let mut x = caption.left;
++                for (key, w) in [("Ctrl", 34), ("Alt", 29), ("Space", 46)] {
++                    let cap = RECT { left: x, right: x + p(w), top: inner.top + p(27), bottom: inner.bottom - p(6) };
++                    glass::fill_rounded_on(g, cap, t.fg, 0.08, rd(11));
++                    ink.body(11.5, key, cap, mix(t.card, t.fg, 0.80), DT_CENTER);
++                    x = cap.right + p(4);
++                }
++            }
++            glass::fill_rounded_on(g, rail, t.fg, 0.075, rd(28));
++            let interior = inset(rail, p(3));
++            for (name, master) in [("Dwindle", false), ("Master", true)] {
++                let cell = if master { RECT { left: mid + p(2), ..interior } } else { RECT { right: mid - p(2), ..interior } };
++                let selected = name == mode;
++                let fg = if selected { accent_ink(t.accent) } else { t.fg };
++                if selected {
++                    glass::fill_rounded_on(g, cell, t.accent, 1.0, rd(22));
++                }
++                let width = cell.right - cell.left;
++                let full = width >= p(88);
++                let x = if full { cell.left + p(if width >= p(112) { 12 } else { 6 }) } else { (cell.left + cell.right - p(26)) / 2 };
++                let y = (cell.top + cell.bottom - p(20)) / 2;
++                let color = if selected { fg } else { mix(t.card, fg, 0.72) };
++                let tile = |left, top, right, bottom, d| {
++                    let r = RECT { left: x + p(left), top: y + p(top), right: x + p(right), bottom: y + p(bottom) };
++                    glass::fill_rounded_on(g, r, color, 1.0, rd(d));
++                };
++                if width < p(28) { continue; }
++                tile(0, 0, 12, 20, 5);
++                if master {
++                    for (y0, y1) in [(0, 5), (7, 13), (15, 20)] { tile(14, y0, 26, y1, 3); }
++                } else {
++                    tile(14, 0, 26, 9, 4);
++                    tile(14, 11, 19, 20, 3);
++                    tile(21, 11, 26, 20, 3);
++                }
++                if full {
++                    let area = RECT { left: x + p(29), right: cell.right - p(5), ..cell };
++                    if selected { ink.bold(12.5, name, area, fg, DT_CENTER); }
++                    else { ink.body(12.5, name, area, fg, DT_CENTER); }
++                }
++            }
++        });
++    }
++}
++
++/// The leading end of Smooth's slider is always present, even at zero. Keep
++/// the value inside that end so its ink never straddles two backgrounds.
++pub(super) unsafe fn slider(mem: HDC, ink: &mut Ink, t: &Theme, inner: RECT, dpi: i32, ends: (i32, i32), v: Option<f32>) {
++    let p = |v: i32| v * dpi / 96;
++    let (left, right) = ends;
++    let height = p(30);
++    let top = (inner.top + inner.bottom - height) / 2;
++    let rail = RECT { left, right, top, bottom: top + height };
++    let level = v.filter(|x| x.is_finite()).map(|x| x.clamp(0.0, 1.0));
++    let cap = p(36).min((right - left).max(0));
++    let radius = if t.square { 0 } else { height };
++    unsafe {
++        glass::with_canvas(mem, |g| {
++            glass::fill_rounded_on(g, rail, t.fg, 0.12, radius);
++            if let Some(at) = level {
++                let end = left + cap + ((right - left - cap) as f32 * at).round() as i32;
++                glass::fill_rounded_on(g, RECT { right: end, ..rail }, t.accent, 1.0, radius);
++            }
++        });
++    }
++    let fg = if level.is_some() { accent_ink(t.accent) } else { t.fg };
++    ink.bold(12.5, &percent_text(level), RECT { left: left + p(10), ..rail }, fg, DT_LEFT);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn diagrams_stay_on_the_right_and_leave_space_for_the_caption() {
++        for dpi in [96, 120, 144, 192] {
++            for width in [560, 680, 940, 1100, 2200] {
++                let (cl, cr) = col(width * dpi / 96, dpi);
++                let inner = RECT { left: cl + 18 * dpi / 96, right: cr - 18 * dpi / 96, top: 0, bottom: ROW_H * dpi / 96 };
++                let rail = selector(inner, dpi);
++                assert!(rail.left > inner.left && rail.right == inner.right);
++                assert!(rail.top > inner.top && rail.bottom < inner.bottom);
++                assert!((rail.right - rail.left) <= 276 * dpi / 96);
++                assert!((rail.right - rail.left) >= 76 * dpi / 96);
++            }
++        }
++    }
++}
 diff --git a/plugins/rust-settings/src/draw/rows.rs b/plugins/rust-settings/src/draw/rows.rs
 --- a/plugins/rust-settings/src/draw/rows.rs
 +++ b/plugins/rust-settings/src/draw/rows.rs
-@@ -42,7 +42,7 @@
+@@ -4,6 +4,8 @@
+ use super::values::{Value, groups, value, value_switch, value_text};
+ use super::video::walls_row;
+ use super::*;
++
++mod smooth;
+ 
+ pub(super) unsafe fn paint_rows(mem: HDC, a: &App, t: Theme, view: RECT, scroll: i32, hover: Option<usize>, ink: &mut Ink) {
+     unsafe {
+@@ -42,7 +44,7 @@
              let r = RECT { left: cl, top: y, right: cr, bottom: y + p(ROW_H) };
              let inner = RECT { left: r.left + p(18), right: r.right - p(18), ..r };
              if let Row::Header(s) = row {
@@ -1357,7 +1541,7 @@ diff --git a/plugins/rust-settings/src/draw/rows.rs b/plugins/rust-settings/src/
                  continue;
              }
              let first = i == 0 || heads[i - 1];
-@@ -72,12 +72,12 @@
+@@ -72,12 +74,12 @@
                      switch(i, inner, r, Some(*on));
                  }
                  Row::Toggle { label, key, name, on_when, default } => {
@@ -1372,6 +1556,32 @@ diff --git a/plugins/rust-settings/src/draw/rows.rs b/plugins/rust-settings/src/
                      row_label(ink, label, hint, r, lr, if v.is_some() { t.fg } else { t.dim }, t.dim, &p);
                      switch(i, inner, r, v);
                  }
+@@ -113,6 +115,7 @@
+                         glass::fill_rounded_on(g, RECT { right: bar.left + w, ..bar }, t.accent, 1.0, rd(6));
+                     });
+                 }
++                Row::Cycle(label, read, Op::Smooth(0)) => smooth::scheme(mem, ink, &t, inner, a.dpi, label, &value_text(i, *read)),
+                 Row::Cycle(label, value, op) => {
+                     let chev = !matches!(op, Op::Nop | Op::Hidden) && (listed(*op) || !matches!(op, Op::Topology));
+                     let vr = RECT { right: inner.right - if chev { p(22) } else { 0 }, ..inner };
+@@ -277,11 +280,16 @@
+                 }
+                 Row::Slider(label, dial) => {
+                     let (l, rt) = track(cw, a.dpi);
+-                    ink.body(14.5, label, RECT { right: l - p(64), ..inner }, t.fg, DT_LEFT);
+                     let v = match value(i, || Value::Level(dial.level())) {
+                         Value::Level(v) => v,
+                         _ => None,
+                     };
++                    if matches!(dial, Dial::Smooth(_)) {
++                        row_label(ink, label, hint, r, RECT { right: l - p(12), ..inner }, t.fg, t.dim, &p);
++                        smooth::slider(mem, ink, &t, inner, a.dpi, (l, rt), v);
++                        continue;
++                    }
++                    ink.body(14.5, label, RECT { right: l - p(64), ..inner }, t.fg, DT_LEFT);
+                     let colors = if matches!(dial, Dial::Bright) { glass::blue(&t) } else { glass::sound(&t) };
+                     glass::with_canvas(mem, |g| glass::slider(g, l, rt, (r.top + r.bottom) / 2, v, colors, &t, a.dpi));
+                     ink.body(14.5, &percent_text(v), RECT { left: l - p(64), right: l - p(16), ..inner }, t.dim, DT_RIGHT);
 diff --git a/plugins/rust-settings/src/glass/back.rs b/plugins/rust-settings/src/glass/back.rs
 --- a/plugins/rust-settings/src/glass/back.rs
 +++ b/plugins/rust-settings/src/glass/back.rs
@@ -1485,6 +1695,81 @@ diff --git a/plugins/rust-settings/src/glass/mod.rs b/plugins/rust-settings/src/
          let Some(at) = at else {
              fill_rounded_on(g, r, t.fg, 0.08, rd(h));
              let k = RECT { left: r.left + p(2), top: r.top + p(2), right: r.left + h - p(2), bottom: r.bottom - p(2) };
+diff --git a/plugins/rust-settings/src/handlers.rs b/plugins/rust-settings/src/handlers.rs
+--- a/plugins/rust-settings/src/handlers.rs
++++ b/plugins/rust-settings/src/handlers.rs
+@@ -125,6 +125,16 @@
+                 SetTimer(hwnd, 2, 1500, None);
+             }
+             Some(Act::Do(Op::Hidden)) => open_prompt(hwnd, Prompt::Ssid),
++            Some(Act::SelectLayout(master)) => {
++                crate::smooth::select_layout(master);
++                refresh_page(hwnd);
++            }
++            Some(Act::Do(Op::Smooth(id))) => {
++                crate::smooth::activate(id);
++                refresh_page(hwnd);
++                // Colour and Wisp changes arrive via the panel after the click returns.
++                if id >= 80 { SetTimer(hwnd, SMOOTH_TIMER, 450, None); }
++            }
+             Some(Act::Do(op)) => display_or_mute(hwnd, op),
+             Some(Act::Pick(op, row, at)) => open_pick(hwnd, op, row, at),
+             Some(Act::Slide(dial, x)) => {
+@@ -145,7 +155,7 @@
+                 }
+                 sidebar::Nav::Search => sidebar::focus_search(hwnd),
+                 sidebar::Nav::Item(i) => sidebar::open(hwnd, i),
+-                sidebar::Nav::User => goto(hwnd, PAGE_KEYS.len() - 1),
++                sidebar::Nav::User => goto(hwnd, ABOUT_PAGE),
+             },
+             Some(Act::Cmd(cmd)) => {
+                 let label = APP.with_borrow(|a| row_at_scrolled(a, rc.right, (lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32).and_then(|i| match a.pages.get(a.page)?.rows.get(i)? {
+@@ -258,8 +268,15 @@
+             VK_RETURN if APP.with_borrow(|a| a.pending > 0) => finish_confirm(hwnd, true),
+             k @ (VK_TAB | VK_RETURN | VK_SPACE | VK_LEFT | VK_RIGHT) => _ = keys::press(hwnd, k),
+             k @ (VK_UP | VK_DOWN) => {
+-                let to = APP.with_borrow(|a| if a.home { a.page } else { step_page(a.page, a.pages.len(), k == VK_UP, page_visible) });
++                let to = APP.with_borrow(|a| if a.home { SMOOTH_PAGE } else { step_page(a.page, a.pages.len(), k == VK_UP, page_visible) });
+                 goto(hwnd, to);
++                let mut rc: RECT = std::mem::zeroed();
++                GetClientRect(hwnd, &mut rc);
++                APP.with_borrow_mut(|a| {
++                    if let Some(i) = sidebar::page_order(a.pages.len()).filter(|&p| page_visible(p)).position(|p| p == to) {
++                        a.nav_scroll = sidebar::scroll_to(i, a.nav_scroll, rc.bottom * 96 / a.dpi.max(1));
++                    }
++                });
+                 InvalidateRect(hwnd, null(), 0);
+             }
+             // a page without a working wheel: Page Up / Page Down scroll it, Home / End go to its ends
+@@ -276,11 +293,11 @@
+ }
+ 
+ fn step_page(cur: usize, len: usize, up: bool, visible: impl Fn(usize) -> bool) -> usize {
+-    if len == 0 { return cur; }
+-    let mut i = cur.min(len - 1);
+-    while let Some(n) = if up { i.checked_sub(1) } else { (i + 1 < len).then_some(i + 1) } {
+-        if visible(n) { return n; }
+-        i = n;
++    let mut order = sidebar::page_order(len).filter(|&i| visible(i));
++    let mut prev = cur;
++    while let Some(i) = order.next() {
++        if i == cur { return if up { prev } else { order.next().unwrap_or(cur) }; }
++        prev = i;
+     }
+     cur
+ }
+@@ -291,6 +308,8 @@
+     let vis = |i| page_visible_with(i, false);
+     assert_eq!(step_page(WALL_PAGE, PAGE_KEYS.len(), false, vis), MENU_PAGE);
+     assert_eq!(step_page(MENU_PAGE, PAGE_KEYS.len(), true, vis), WALL_PAGE);
+-    assert_eq!(step_page(0, PAGE_KEYS.len(), true, vis), 0);
+-    assert_eq!(step_page(PAGE_KEYS.len() - 1, PAGE_KEYS.len(), false, vis), PAGE_KEYS.len() - 1);
+-}
++    assert_eq!(step_page(0, PAGE_KEYS.len(), true, vis), SMOOTH_PAGE);
++    assert_eq!(step_page(SMOOTH_PAGE, PAGE_KEYS.len(), true, vis), SMOOTH_PAGE);
++    assert_eq!(step_page(SMOOTH_PAGE, PAGE_KEYS.len(), false, vis), 0);
++    assert_eq!(step_page(ABOUT_PAGE, PAGE_KEYS.len(), false, vis), ABOUT_PAGE);
++}
 diff --git a/plugins/rust-settings/src/hotspot.rs b/plugins/rust-settings/src/hotspot.rs
 --- a/plugins/rust-settings/src/hotspot.rs
 +++ b/plugins/rust-settings/src/hotspot.rs
@@ -1527,6 +1812,161 @@ diff --git a/plugins/rust-settings/src/hotspot.rs b/plugins/rust-settings/src/ho
              None => t!("Нет подключения к интернету для раздачи", "No internet connection to share", ar: "لا يوجد اتصال إنترنت لمشاركته", ja: "共有できるインターネット接続がありません", pt: "Sem conexão com a internet para compartilhar", zh: "没有可共享的互联网连接", es: "No hay conexión a internet para compartir", de: "Keine Internetverbindung zum Teilen", fr: "Aucune connexion Internet à partager", tr: "Paylaşılacak internet bağlantısı yok", tw: "沒有可分享的網際網路連線", uk: "Немає підключення до інтернету для роздачі").into(),
          };
          read(note);
+diff --git a/plugins/rust-settings/src/input/mod.rs b/plugins/rust-settings/src/input/mod.rs
+--- a/plugins/rust-settings/src/input/mod.rs
++++ b/plugins/rust-settings/src/input/mod.rs
+@@ -9,6 +9,16 @@
+ fn over_rows(cw: i32, dpi: i32, x: i32) -> bool {
+     let (l, r) = col(cw, dpi);
+     x >= l && x < r
++}
++
++/// Shared with the painter so the separator is also the exact hit-test boundary.
++pub(crate) fn layout_segment(cw: i32, dpi: i32) -> (i32, i32, i32) {
++    let p = |v: i32| v * dpi / 96;
++    let (cl, cr) = col(cw, dpi);
++    let right = cr - p(18);
++    let width = p(276).min((right - cl - p(18)).max(0) * 3 / 5);
++    let left = right - width;
++    (left, (left + right) / 2, right)
+ }
+ 
+ /// The row under client y (device px), None above the rows or past the last one.
+@@ -52,6 +62,14 @@
+             r => r,
+         };
+         match row {
++            Row::Cycle(_, _, Op::Smooth(0)) => {
++                let (left, mid, right) = layout_segment(cw, a.dpi);
++                Some(if (left..right).contains(&x) {
++                    Act::SelectLayout(x >= mid)
++                } else {
++                    Act::Do(Op::Smooth(0))
++                })
++            }
+             Row::Cycle(_, _, op) if listed(*op) => {
+                 let ((left, right), top) = (col(cw, a.dpi), p(ROWS_TOP + ROW_H * idx as i32) - p(a.scroll));
+                 Some(Act::Pick(*op, idx, RECT { left, top, right: right - p(12), bottom: top + p(ROW_H) - p(8) }))
+@@ -200,6 +218,32 @@
+     use super::*;
+ 
+     #[test]
++    fn layout_segments_and_row_actions_are_distinct_at_each_scale() {
++        for dpi in [96, 120, 144, 192] {
++            let p = |v: i32| v * dpi / 96;
++            let mut pages = pages_for(|_| false);
++            pages[SMOOTH_PAGE].rows = vec![
++                Row::Hint(Box::new(Row::Cycle("Layout".into(), String::new, Op::Smooth(0))), String::new()),
++                Row::Slider("Shadow".into(), Dial::Smooth(2)),
++            ];
++            let previous = APP.replace(App { pages, page: SMOOTH_PAGE, dpi, ..App::default() });
++            for cw in [p(660), p(1010)] {
++                let (left, mid, right) = layout_segment(cw, dpi);
++                let at = |x| click(x, p(ROWS_TOP + ROW_H / 2), cw, p(720));
++                assert!(matches!(at(left - 1), Some(Act::Do(Op::Smooth(0)))));
++                assert!(matches!(at(left), Some(Act::SelectLayout(false))));
++                assert!(matches!(at(mid - 1), Some(Act::SelectLayout(false))));
++                assert!(matches!(at(mid), Some(Act::SelectLayout(true))));
++                assert!(matches!(at(right - 1), Some(Act::SelectLayout(true))));
++                assert!(matches!(at(right), Some(Act::Do(Op::Smooth(0)))));
++                let (l, r) = track(cw, dpi);
++                assert!(matches!(click((l + r) / 2, p(ROWS_TOP + ROW_H + ROW_H / 2), cw, p(720)), Some(Act::Slide(Dial::Smooth(2), _))));
++            }
++            APP.replace(previous);
++        }
++    }
++
++    #[test]
+     fn the_side_margins_are_not_rows() {
+         let (cw, dpi) = (940, 96);
+         let (l, r) = col(cw, dpi);
+diff --git a/plugins/rust-settings/src/keys.rs b/plugins/rust-settings/src/keys.rs
+--- a/plugins/rust-settings/src/keys.rs
++++ b/plugins/rust-settings/src/keys.rs
+@@ -85,17 +85,31 @@
+             a.scroll = reveal(a.scroll, log(r.top), log(r.bottom), log(rc.bottom)).min(view_max(a, rc.right, rc.bottom));
+             (a.hover, a.keyed) = (Some(i), Some(i));
+             let part = a.home.then(|| overview::parts(rc.right, a.dpi, a.scroll * a.dpi / 96).get(i).copied()).flatten();
+-            let dial = match (part, a.pages.get(a.page).and_then(|p| p.rows.get(i))) {
++            let row = a.pages.get(a.page).and_then(|p| p.rows.get(i)).map(|row| match row {
++                Row::Hint(inner, _) => inner.as_ref(),
++                row => row,
++            });
++            let layout = !a.home && a.page == SMOOTH_PAGE && matches!(row, Some(Row::Cycle(_, _, Op::Smooth(0))));
++            let dial = match (part, row) {
+                 (Some((overview::Part::Bright, _)), _) => Some(Dial::Bright),
+                 (Some((overview::Part::Vol, _)), _) => Some(Dial::Sound(audio::Src::Out)),
+                 (None, Some(Row::Slider(_, d))) => Some(*d),
+                 _ => None,
+             };
+-            Some((i, part, dial, place(a, rc.right, i, a.scroll * a.dpi / 96)?))
++            Some((i, part, dial, layout, place(a, rc.right, i, a.scroll * a.dpi / 96)?))
+         });
+-        let Some((i, part, dial, r)) = at else { return false };
++        let Some((i, part, dial, layout, r)) = at else { return false };
+         let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+         match (k, dial, part) {
++            (VK_LEFT | VK_RIGHT | VK_RETURN | VK_SPACE, _, _) if layout => {
++                // A synthetic click at the centre could select the left segment in narrow windows.
++                if matches!(k, VK_LEFT | VK_RIGHT) {
++                    crate::smooth::select_layout(k == VK_RIGHT);
++                } else {
++                    crate::smooth::activate(0);
++                }
++                refresh_page(hwnd);
++            }
+             (VK_LEFT | VK_RIGHT, Some(dial), _) => {
+                 if let Some(v) = dial.level() {
+                     dial.set((v + if k == VK_LEFT { -0.05 } else { 0.05 }).clamp(0.0, 1.0));
+diff --git a/plugins/rust-settings/src/main.rs b/plugins/rust-settings/src/main.rs
+--- a/plugins/rust-settings/src/main.rs
++++ b/plugins/rust-settings/src/main.rs
+@@ -67,6 +67,7 @@
+ use draw::*;
+ use input::*;
+ use prompts::*;
++mod smooth;
+ mod state;
+ mod types;
+ mod wndproc;
+@@ -127,16 +128,25 @@
+     let arg1 = args.get(1).map(String::as_str);
+     let start = start_page(arg1);
+     let class = wide("WinRustSettings");
+-    // Only a plain launch (the taskbar gear or Win+I) reuses a window. A page or update URI still runs its own action.
+-    let _home_instance = if start.is_none() {
++    // The overview and the Smooth shortcut share a window. Other URIs retain their own actions.
++    let _home_instance = if start.is_none() || start == Some(SMOOTH_PAGE) {
+         use std::os::windows::io::{FromRawHandle, OwnedHandle};
+         let name = wide(r"Local\WinRust.Settings.Home");
+         unsafe {
+             let h = windows_sys::Win32::System::Threading::CreateMutexW(null(), 0, name.as_ptr());
+             let starting = !h.is_null() && GetLastError() == ERROR_ALREADY_EXISTS;
+             let guard = (!h.is_null()).then(|| OwnedHandle::from_raw_handle(h));
+-            let old = FindWindowW(class.as_ptr(), null());
++            let mut old = FindWindowW(class.as_ptr(), null());
++            if starting && start == Some(SMOOTH_PAGE) {
++                // The first process may still be constructing the window.
++                for _ in 0..50 {
++                    if !old.is_null() { break; }
++                    std::thread::sleep(std::time::Duration::from_millis(20));
++                    old = FindWindowW(class.as_ptr(), null());
++                }
++            }
+             if !old.is_null() {
++                if start == Some(SMOOTH_PAGE) { PostMessageW(old, WM_OPEN_SMOOTH, 0, 0); }
+                 if IsIconic(old) != 0 { ShowWindowAsync(old, SW_RESTORE); }
+                 SetForegroundWindow(GetLastActivePopup(old));
+                 return;
+@@ -285,6 +295,8 @@
+     fn every_page_has_its_keys() {
+         assert_eq!(pages().len(), PAGE_KEYS.len());
+         assert_eq!(page_for("ms-settings:network-status"), 3);
++        assert_eq!(start_page(Some("ms-settings:smooth")), Some(SMOOTH_PAGE));
++        assert!(!listed(Op::Smooth(0)));
+     }
+ 
+     #[test]
 diff --git a/plugins/rust-settings/src/overview/layout.rs b/plugins/rust-settings/src/overview/layout.rs
 --- a/plugins/rust-settings/src/overview/layout.rs
 +++ b/plugins/rust-settings/src/overview/layout.rs
@@ -1880,6 +2320,48 @@ diff --git a/plugins/rust-settings/src/overview/state.rs b/plugins/rust-settings
              volume: audio::volume(audio::Src::Out),
              out: audio::default_name(false),
              secure: security::all_good(),
+diff --git a/plugins/rust-settings/src/rows/mod.rs b/plugins/rust-settings/src/rows/mod.rs
+--- a/plugins/rust-settings/src/rows/mod.rs
++++ b/plugins/rust-settings/src/rows/mod.rs
+@@ -37,7 +37,7 @@
+         let asked = std::cell::RefCell::new(vec![]);
+         pages::pages_for(|page| { asked.borrow_mut().push(page); false });
+         let asked = asked.into_inner();
+-        assert!(asked.is_sorted_by(|a, b| a < b) && asked.last() == Some(&ABOUT_PAGE), "{asked:?}");
++        assert_eq!(asked, (0..PAGE_KEYS.len()).collect::<Vec<_>>());
+     }
+ 
+     #[test]
+diff --git a/plugins/rust-settings/src/rows/pages.rs b/plugins/rust-settings/src/rows/pages.rs
+--- a/plugins/rust-settings/src/rows/pages.rs
++++ b/plugins/rust-settings/src/rows/pages.rs
+@@ -170,12 +170,13 @@
+                 rows
+             }),
+         },
++        Page { title: "Smooth".into(), rows: rows(SMOOTH_PAGE, &crate::smooth::rows) },
+     ]
+ }
+ 
+-/// The topbar is installed: only it reads the list of displays without a taskbar and exposes its page.
++/// WinRustSmooth always uses Smooth, even if a standalone Topbar binary is still on disk.
+ pub(crate) fn topbar_installed() -> bool {
+-    std::path::PathBuf::from(std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into())).join(r"topbar\topbar.exe").is_file()
++    false
+ }
+ 
+ pub(crate) fn page_visible_with(page: usize, has_topbar: bool) -> bool {
+diff --git a/plugins/rust-settings/src/rows/system.rs b/plugins/rust-settings/src/rows/system.rs
+--- a/plugins/rust-settings/src/rows/system.rs
++++ b/plugins/rust-settings/src/rows/system.rs
+@@ -157,6 +157,7 @@
+         WU_PAGE => Some(wu_rows()),
+         DEFAULT_APPS_PAGE => Some(default_apps::rows()),
+         TOPBAR_PAGE => Some(topbar_opts::rows()),
++        SMOOTH_PAGE => Some(crate::smooth::rows()),
+         MENU_PAGE => Some(menu_rows()),
+         SECURITY_PAGE => Some(security::rows()),
+         SHORTCUTS_PAGE => Some(shortcuts_rows()),
 diff --git a/plugins/rust-settings/src/sharing.rs b/plugins/rust-settings/src/sharing.rs
 new file mode 100644
 --- /dev/null
@@ -1923,7 +2405,32 @@ new file mode 100644
 diff --git a/plugins/rust-settings/src/sidebar.rs b/plugins/rust-settings/src/sidebar.rs
 --- a/plugins/rust-settings/src/sidebar.rs
 +++ b/plugins/rust-settings/src/sidebar.rs
-@@ -193,12 +193,16 @@
+@@ -19,10 +19,14 @@
+     User,
+ }
+ 
++pub(super) fn page_order(len: usize) -> impl Iterator<Item = usize> {
++    (SMOOTH_PAGE < len).then_some(SMOOTH_PAGE).into_iter().chain((0..len).filter(|&i| i != SMOOTH_PAGE))
++}
++
+ /// The lines for `query`: every visible page when it is empty, else what the search finds.
+ pub(super) fn entries_with(pages: &[Page], query: &str, visible: impl Fn(usize) -> bool) -> Vec<find::Hit> {
+     if query.trim().is_empty() {
+-        return (0..pages.len()).filter(|&i| visible(i)).map(|page| find::Hit { page, section: String::new(), name: String::new() }).collect();
++        return page_order(pages.len()).filter(|&i| visible(i)).map(|page| find::Hit { page, section: String::new(), name: String::new() }).collect();
+     }
+     find::hits_with(pages, query, visible)
+ }
+@@ -96,7 +100,7 @@
+ }
+ 
+ /// The scroll position (logical px) nearest to `scroll` that shows line `i` whole in a client area `ch` high.
+-fn scroll_to(i: usize, scroll: i32, ch: i32) -> i32 {
++pub(super) fn scroll_to(i: usize, scroll: i32, ch: i32) -> i32 {
+     let top = NAV_H * i as i32;
+     scroll.max(NAV_TOP + top + NAV_H + 6 + FOOT - ch).min(top)
+ }
+@@ -193,12 +197,16 @@
          glass::with_canvas(mem, |g| {
              glass::card(g, lg, t, rd(24));
              if a.home {
@@ -1942,7 +2449,7 @@ diff --git a/plugins/rust-settings/src/sidebar.rs b/plugins/rust-settings/src/si
              glass::field(g, sp, t, rd(30), hot(Nav::Search));
              if searching {
                  let r = RECT { left: sp.left + 1, top: sp.top + 1, right: sp.right - 1, bottom: sp.bottom - 1 };
-@@ -207,7 +211,7 @@
+@@ -207,7 +215,7 @@
              glass::fill_rounded_on(g, RECT { left: p(16), top: foot, right: p(SIDE - 16), bottom: foot + 1 }, t.fg, 0.13, 0);
              glass::field(g, us, t, rd(16), hot(Nav::User));
          });
@@ -1951,7 +2458,7 @@ diff --git a/plugins/rust-settings/src/sidebar.rs b/plugins/rust-settings/src/si
          let tx = lg.left + p(52);
          ink.bold(14.0, t!("Параметры", "Settings", ar: "الإعدادات", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定", ko: "설정", uk: "Параметри"), RECT { left: tx, top: lg.top + p(9), right: lg.right - p(8), bottom: lg.top + p(29) }, t.fg, DT_LEFT);
          ink.body(12.0, t!("Обзор системы", "System overview", ar: "نظرة عامة على النظام", ja: "システムの概要", pt: "Visão geral do sistema", zh: "系统概览", cs: "Přehled systému", es: "Resumen del sistema", de: "Systemübersicht", fr: "Vue d’ensemble", tr: "Sisteme genel bakış", tw: "系統概觀", ko: "시스템 개요", uk: "Огляд системи"), RECT { left: tx, top: lg.top + p(28), right: lg.right - p(8), bottom: lg.top + p(47) }, t.dim, DT_LEFT);
-@@ -218,8 +222,8 @@
+@@ -218,8 +226,8 @@
          }
          let user = user_name();
          let face = RECT { left: us.left + p(6), top: us.top + p(5), right: us.left + p(28), bottom: us.top + p(27) };
@@ -1962,7 +2469,7 @@ diff --git a/plugins/rust-settings/src/sidebar.rs b/plugins/rust-settings/src/si
          ink.body(13.5, &user, RECT { left: face.right + p(9), right: us.right - p(10), ..us }, t.fg, DT_LEFT);
  
          // the list, cut at its top and at the user's strip
-@@ -246,7 +250,7 @@
+@@ -246,7 +254,7 @@
              let r = row(i);
              let (glyph, color) = ICONS[e.page];
              let on = current(e);
@@ -1971,10 +2478,320 @@ diff --git a/plugins/rust-settings/src/sidebar.rs b/plugins/rust-settings/src/si
              let room = badges.iter().find(|b| b.0 == i).map_or(0, |b| b.2 + p(6));
              ink.body(13.5, &line_text(e, &list, &a.pages), RECT { left: r.left + p(36), right: r.right - p(8) - room, ..r }, if on || t.square { t.fg } else { mix(t.dim, t.fg, 0.8) }, DT_LEFT);
          }
+@@ -303,6 +311,18 @@
+     }
+ 
+     #[test]
++    fn smooth_precedes_display_and_is_searchable_without_the_old_taskbar() {
++        let mut p = pages();
++        p[SMOOTH_PAGE].rows = vec![Row::Slider("Shadows".into(), Dial::Smooth(0))];
++        let list = entries(&p, "");
++        assert_eq!((list[0].page, list[1].page, list.last().unwrap().page), (SMOOTH_PAGE, 0, ABOUT_PAGE));
++        assert_eq!(list.len(), PAGE_KEYS.len() - 1);
++        assert!(!list.iter().any(|hit| hit.page == TOPBAR_PAGE));
++        assert_eq!(entries(&p, "smooth")[0].page, SMOOTH_PAGE);
++        assert_eq!(entries(&p, "shadows")[0].page, SMOOTH_PAGE);
++    }
++
++    #[test]
+     fn a_picked_line_is_scrolled_into_view_only_when_it_is_outside() {
+         assert_eq!((scroll_to(2, 0, 700), scroll_to(1, 500, 700)), (0, NAV_H));
+         assert_eq!(scroll_to(19, 0, 500), max_scroll(20, 500));
+diff --git a/plugins/rust-settings/src/smooth.rs b/plugins/rust-settings/src/smooth.rs
+new file mode 100644
+--- /dev/null
++++ b/plugins/rust-settings/src/smooth.rs
+@@ -0,0 +1,124 @@
++//! The native Windows settings view owns no second copy of config.toml.
++//! Only bounded values cross the bridge. Smooth applies the changes through App::set.
++use crate::{Dial, Op, Row};
++use std::{cell::RefCell, path::PathBuf, time::{Duration,Instant}};
++use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW,PostMessageW};
++const SIZE:usize=55;
++const WIDTH:[u8;SIZE]=include!("smooth_choices.in");
++const PREF:u32=0x8431;
++#[derive(Default)]
++struct Cache{values:Option<[u8;SIZE]>,until:Option<Instant>}
++thread_local!{static CACHE:RefCell<Cache>=RefCell::new(Cache::default());}
++fn read(file:&str)->Option<String>{
++    let root=PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("WinRustSmooth");
++    std::fs::read_to_string(root.join(file)).ok()
++}
++fn parse(data:&str)->Option<[u8;SIZE]>{
++    let v:[u8;SIZE]=data.split_whitespace().map(str::parse::<u8>).collect::<Result<Vec<_>,_>>().ok()?.try_into().ok()?;
++    v.iter().zip(WIDTH).all(|(x,width)|*x<width).then_some(v)
++}
++fn value(id:u8)->Option<u8>{
++    CACHE.with_borrow_mut(|c|{
++        let now=Instant::now();
++        if c.until.is_none_or(|until|now>=until){
++            c.values=read("smooth.controls").and_then(|s|parse(&s));
++            if let Some(v)=c.values.as_mut(){
++                if let Some(layout)=read("layout.mode"){v[0]=(layout.trim()=="Master") as u8;}
++            }
++            c.until=Some(now+Duration::from_millis(160));
++        }
++        c.values.as_ref()?.get(usize::from(id)).copied()
++    })
++}
++fn send(id:u8,n:u32)->bool{
++    let class:Vec<u16>="SmoothShellHost\0".encode_utf16().collect();
++    unsafe{
++        let h=FindWindowW(class.as_ptr(),std::ptr::null());
++        !h.is_null()&&PostMessageW(h,PREF,id as usize,n as isize)!=0
++    }
++}
++fn write(id:u8,v:u8){
++    if WIDTH.get(id as usize).is_none_or(|w|v>=*w)||value(id).is_none()||!send(id,u32::from(v)){return;}
++    CACHE.with_borrow_mut(|c|{
++        if let Some(a)=c.values.as_mut(){
++            a[id as usize]=v;
++            if id==4{a[3]=0;}
++            if a[3]!=0{a[4]=a[2];}
++        }
++        c.until=Some(Instant::now()+Duration::from_millis(350));
++    })
++}
++pub(crate) fn level(id:u8)->Option<f32>{value(id).map(|v|f32::from(v)/100.)}
++pub(crate) fn set(id:u8,v:f32){
++    if v.is_finite(){write(id,(v.clamp(0.,1.)*100.).round()as u8);}
++}
++pub(crate) fn select_layout(master:bool){write(0,master as u8);}
++fn toggle(id:u8)->Option<bool>{value(id).map(|v|v!=0)}
++fn choice(id:u8,names:&[&str])->String{
++    value(id).and_then(|i|names.get(i as usize)).copied().unwrap_or_default().into()
++}
++fn colors()->Option<[u32;8]>{
++    let a:[u32;8]=read("appearance.ini")?.split_whitespace().map(str::parse::<u32>).collect::<Result<Vec<_>,_>>().ok()?.try_into().ok()?;
++    (a[0]<64&&a[7]<2&&a[1..7].iter().all(|c|*c<=0xffffff)).then_some(a)
++}
++fn channel(id:usize)->String{
++    if let Some(a)=colors(){
++        if a[0]&(1<<id)!=0{return format!("{:06X}",a[id+1].swap_bytes()>>8);}
++    }
++    "Windows".into()
++}
++pub(crate) fn activate(id:u8){
++    match id{
++        0..=54=>if let Some(v)=value(id){write(id,(v+1)%WIDTH[id as usize]);},
++        80..=85=>{
++            let i=usize::from(id-80);
++            if let Some(a)=colors(){
++                let hwnd=crate::MAIN.load(std::sync::atomic::Ordering::Relaxed)as _;
++                if let Some(bgr)=crate::sys::pick_color(hwnd,a[1+i]){
++                    send(id,bgr.swap_bytes()>>8);
++                }
++            }
++        }
++        86=>{send(86,0);}
++        90..=95=>{
++            let k=id-90;
++            if colors().is_some_and(|a|a[0]&(1<<k)!=0){send(80+k,0x1000000);}else{activate(80+k);}
++        }
++        _=>{}
++    }
++}
++pub(crate) fn rows()->Vec<Row>{
++    let mut list:Vec<Row>=include!("smooth_rows.in");
++    if value(0).is_none(){
++        list.insert(0,Row::Info("Smooth".into(),t!("Панель не подключена","Panel unavailable").into()));
++    }
++    let mut style=vec![Row::Header(t!("Общий акцент и курсор Wisp","Accent and Wisp cursor").into())];
++    macro_rules! channelrow {
++        ($i:literal,$ru:literal,$en:literal)=>{
++            style.push(Row::Cycle(t!($ru,$en).into(),||channel($i),Op::Smooth(80+$i)));
++            style.push(Row::Switch(format!("{}   {}",t!($ru,$en),t!("Цвет Windows","Windows colour")),
++                ||colors().map(|v|v[0]&(1<<$i)==0),Op::Smooth(90+$i)));
++        };
++    }
++    channelrow!(0,"Панель","Taskbar");
++    channelrow!(1,"Рамки","Borders");
++    channelrow!(2,"Установщик","Installer");
++    channelrow!(3,"Заливка Wisp","Wisp fill");
++    channelrow!(4,"Контур Wisp","Wisp outline");
++    channelrow!(5,"Индикатор Wisp","Wisp spinner");
++    style.push(Row::Switch(t!("Обратное вращение Wisp","Reverse Wisp rotation").into(),||colors().map(|v|v[7]!=0),Op::Smooth(86)));
++    let at=list.iter().position(|r|matches!(r,Row::Header(h) if h==t!("Панель","Taskbar"))).unwrap_or(list.len());
++    list.splice(at..at,style);
++    list
++}
++#[cfg(test)]mod tests{
++    use super::*;
++    #[test]fn snapshot_bounds(){
++        let encode=|v:[u8;SIZE]|v.iter().map(u8::to_string).collect::<Vec<_>>().join(" ");
++        let valid=WIDTH.map(|n|n-1);assert_eq!(parse(&encode(valid)),Some(valid));
++        assert!(parse("0 0 0").is_none());
++        for i in 0..SIZE{let mut bad=valid;bad[i]+=1;assert!(parse(&encode(bad)).is_none());}
++    }
++}
++
++
+diff --git a/plugins/rust-settings/src/smooth_choices.in b/plugins/rust-settings/src/smooth_choices.in
+new file mode 100644
+--- /dev/null
++++ b/plugins/rust-settings/src/smooth_choices.in
+@@ -0,0 +1 @@
++[2, 101, 101, 2, 101, 3, 101, 3, 2, 3, 2, 2, 3, 2, 3, 2, 2, 2, 2, 4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 5, 4, 2, 2, 2, 2, 2, 4, 2, 2, 2, 2, 2, 2, 3]
+diff --git a/plugins/rust-settings/src/smooth_rows.in b/plugins/rust-settings/src/smooth_rows.in
+new file mode 100644
+--- /dev/null
++++ b/plugins/rust-settings/src/smooth_rows.in
+@@ -0,0 +1,65 @@
++vec![
++    Row::Header(t!("Рабочее пространство", "Workspace").into()),
++    Row::Cycle(t!("Раскладка окон", "Window layout").into(),||choice(0,&["Dwindle", "Master"]),Op::Smooth(0)),
++    Row::Slider(t!("Непрозрачность панели", "Bar opacity").into(),Dial::Smooth(1)),
++    Row::Slider(t!("Тени панели", "Panel shadows").into(),Dial::Smooth(2)),
++    Row::Switch(t!("Одинаковые тени окон и панели", "Match window shadows to panel").into(),||toggle(3),Op::Smooth(3)),
++    Row::Slider(t!("Тени окон", "Window shadows").into(),Dial::Smooth(4)),
++    Row::Header(t!("Оформление", "Appearance").into()),
++    Row::Cycle(t!("Стекло", "Glass").into(),||choice(5,&[t!("Живое", "Live"), t!("Обои", "Wallpaper"), t!("Сплошной", "Solid")]),Op::Smooth(5)),
++    Row::Slider(t!("Затемнение меню", "Menu tint").into(),Dial::Smooth(6)),
++    Row::Cycle(t!("Тема", "Theme").into(),||choice(7,&[t!("Тёмная", "Dark"), t!("Светлая", "Light"), t!("Авто", "Auto")]),Op::Smooth(7)),
++    Row::Cycle(t!("Характер движения", "Motion").into(),||choice(8,&[t!("Пружина", "Springy"), t!("Спокойно", "Calm")]),Op::Smooth(8)),
++    Row::Cycle(t!("Скорость", "Speed").into(),||choice(9,&[t!("Обычная", "Normal"), t!("Медленная", "Relaxed"), t!("Быстрая", "Snappy")]),Op::Smooth(9)),
++    Row::Header(t!("Панель", "Taskbar").into()),
++    Row::Cycle(t!("Положение панели", "Position").into(),||choice(10,&[t!("Снизу", "Bottom"), t!("Сверху", "Top")]),Op::Smooth(10)),
++    Row::Switch(t!("На всех мониторах", "Show on all displays").into(),||toggle(11),Op::Smooth(11)),
++    Row::Cycle(t!("Окна мониторов", "Apps on each display").into(),||choice(12,&[t!("Все", "Everywhere"), t!("Общие на главном", "Main and own"), t!("Только свои", "Own")]),Op::Smooth(12)),
++    Row::Switch(t!("Отдельные меню", "Floating panels").into(),||toggle(13),Op::Smooth(13)),
++    Row::Cycle(t!("Скрывать панель", "Hide the bar").into(),||choice(14,&[t!("Никогда", "Never"), t!("При перекрытии", "Covered"), t!("Всегда", "Always")]),Op::Smooth(14)),
++    Row::Switch(t!("Оставить место под панель", "Reserve space for the bar").into(),||toggle(15),Op::Smooth(15)),
++    Row::Switch(t!("Увеличение значков", "Magnify icons").into(),||toggle(16),Op::Smooth(16)),
++    Row::Switch(t!("Подписи при наведении", "Names on hover").into(),||toggle(17),Op::Smooth(17)),
++    Row::Switch(t!("Закрывать средней кнопкой", "Middle click to close").into(),||toggle(18),Op::Smooth(18)),
++    Row::Cycle(t!("Размер интерфейса", "Interface size").into(),||choice(19,&[t!("Обычный", "Normal"), t!("Маленький", "Small"), t!("Крупный", "Large"), t!("Больше", "Larger")]),Op::Smooth(19)),
++    Row::Cycle(t!("Формат времени", "Clock").into(),||choice(20,&[t!("Авто", "Auto"), t!("24 ч", "24 h"), t!("12 ч", "12 h")]),Op::Smooth(20)),
++    Row::Switch(t!("Неделя с понедельника", "Week starts on Monday").into(),||toggle(21),Op::Smooth(21)),
++    Row::Switch(t!("Цвет обложки альбома", "Album cover colour").into(),||toggle(22),Op::Smooth(22)),
++    Row::Switch(t!("Прокрутка длинных названий", "Scroll long titles").into(),||toggle(23),Op::Smooth(23)),
++    Row::Switch(t!("Не мешать играм", "Step aside for games").into(),||toggle(24),Op::Smooth(24)),
++    Row::Header(t!("Островки", "Islands").into()),
++    Row::Switch(t!("Память", "Memory").into(),||toggle(25),Op::Smooth(25)),
++    Row::Switch(t!("Процессор", "Processor").into(),||toggle(26),Op::Smooth(26)),
++    Row::Switch(t!("Диски", "Disks").into(),||toggle(27),Op::Smooth(27)),
++    Row::Switch(t!("Сеть", "Network").into(),||toggle(28),Op::Smooth(28)),
++    Row::Switch(t!("Экранное время", "Screen time").into(),||toggle(29),Op::Smooth(29)),
++    Row::Switch(t!("Обои", "Wallpaper").into(),||toggle(30),Op::Smooth(30)),
++    Row::Switch(t!("GitHub", "GitHub").into(),||toggle(31),Op::Smooth(31)),
++    Row::Switch(t!("Лимиты ИИ", "AI limits").into(),||toggle(32),Op::Smooth(32)),
++    Row::Cycle(t!("Индикатор диска", "Disk indicator").into(),||choice(33,&[t!("Свободно", "Free space"), t!("Активность", "Activity")]),Op::Smooth(33)),
++    Row::Header(t!("Главное меню", "Home").into()),
++    Row::Switch(t!("Музыка", "Music").into(),||toggle(34),Op::Smooth(34)),
++    Row::Switch(t!("Таймер и фокус", "Timer and focus").into(),||toggle(35),Op::Smooth(35)),
++    Row::Switch(t!("Буфер обмена", "Clipboard panel").into(),||toggle(36),Op::Smooth(36)),
++    Row::Switch(t!("Задачи", "Tasks").into(),||toggle(37),Op::Smooth(37)),
++    Row::Switch(t!("Уведомления", "Notifications").into(),||toggle(38),Op::Smooth(38)),
++    Row::Switch(t!("Календарь", "Calendar").into(),||toggle(39),Op::Smooth(39)),
++    Row::Cycle(t!("Длительность фокуса", "Focus length").into(),||choice(40,&[t!("15 мин", "15 min"), t!("25 мин", "25 min"), t!("45 мин", "45 min"), t!("60 мин", "60 min"), t!("90 мин", "90 min")]),Op::Smooth(40)),
++    Row::Header(t!("Поиск", "Search").into()),
++    Row::Cycle(t!("Поисковая система", "Search engine").into(),||choice(41,&["Google", "DuckDuckGo", "Bing", "Brave"]),Op::Smooth(41)),
++    Row::Switch(t!("Поиск файлов", "Find files").into(),||toggle(42),Op::Smooth(42)),
++    Row::Switch(t!("Недавние файлы", "Recent files").into(),||toggle(43),Op::Smooth(43)),
++    Row::Switch(t!("Все приложения", "Show all apps").into(),||toggle(44),Op::Smooth(44)),
++    Row::Header(t!("Уведомления", "Notifications").into()),
++    Row::Switch(t!("Не беспокоить", "Do not disturb").into(),||toggle(45),Op::Smooth(45)),
++    Row::Switch(t!("Показ на панели", "Show in pill").into(),||toggle(46),Op::Smooth(46)),
++    Row::Cycle(t!("Время показа", "Show for").into(),||choice(47,&[t!("4 с", "4 s"), t!("6 с", "6 s"), t!("10 с", "10 s"), t!("20 с", "20 s")]),Op::Smooth(47)),
++    Row::Switch(t!("Коды подтверждения", "Offer login codes").into(),||toggle(48),Op::Smooth(48)),
++    Row::Switch(t!("Снимки экрана", "Screenshots").into(),||toggle(49),Op::Smooth(49)),
++    Row::Header(t!("Клавиатура и язык", "Keyboard and language").into()),
++    Row::Switch(t!("Клавиша Windows", "Windows key").into(),||toggle(50),Op::Smooth(50)),
++    Row::Switch(t!("Переключатель окон", "Window switcher").into(),||toggle(51),Op::Smooth(51)),
++    Row::Switch(t!("Клавиши громкости", "Volume keys").into(),||toggle(52),Op::Smooth(52)),
++    Row::Switch(t!("Горячая клавиша буфера", "Clipboard shortcut").into(),||toggle(53),Op::Smooth(53)),
++    Row::Cycle(t!("Язык Smooth", "Smooth language").into(),||choice(54,&[t!("Авто", "Auto"), "English", "Polski"]),Op::Smooth(54)),
++]
+diff --git a/plugins/rust-settings/src/state.rs b/plugins/rust-settings/src/state.rs
+--- a/plugins/rust-settings/src/state.rs
++++ b/plugins/rust-settings/src/state.rs
+@@ -49,7 +49,7 @@
+ thread_local! { pub(crate) static APP: RefCell<App> = RefCell::new(App::default()) }
+ 
+ /// Words that select each page, in the order of `pages()`.
+-pub(crate) const PAGE_KEYS: [&[&str]; 16] = [&["display"], &["sound"], &["power", "battery", "storage"], &["network", "wifi", "ethernet"], &["bluetooth", "airplane"], &["apps"], &["defaultapps", "default"], &["update"], &["personal", "color", "theme"], &["wallpaper"], &["topbar", "taskbar", "barsettings"], &["contextmenu", "rightclick"], &["security", "defender"], &["shortcut", "hotkey", "keyboard"], &["winrust", "updater"], &["about"]];
++pub(crate) const PAGE_KEYS: [&[&str]; 17] = [&["display"], &["sound"], &["power", "battery", "storage"], &["network", "wifi", "ethernet"], &["bluetooth", "airplane"], &["apps"], &["defaultapps", "default"], &["update"], &["personal", "color", "theme"], &["wallpaper"], &["topbar", "taskbar", "barsettings"], &["contextmenu", "rightclick"], &["security", "defender"], &["shortcut", "hotkey", "keyboard"], &["winrust", "updater"], &["about"], &["smooth"]];
+ 
+ pub(crate) const NET_PAGE: usize = 3;
+ pub(crate) const BT_PAGE: usize = 4;
+@@ -64,6 +64,8 @@
+ pub(crate) const SHORTCUTS_PAGE: usize = 13;
+ pub(crate) const WINRUST_UPDATE_PAGE: usize = 14;
+ pub(crate) const ABOUT_PAGE: usize = 15;
++pub(crate) const SMOOTH_PAGE: usize = 16;
++pub(crate) const WM_OPEN_SMOOTH: u32 = 0x8000 + 42;
+ 
+ thread_local! { pub(crate) static EXPANDED: RefCell<Option<String>> = const { RefCell::new(None) } } // the adapter whose details show
+ thread_local! { pub(crate) static RADIO: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) } }
+@@ -81,7 +83,7 @@
+ pub(crate) static APP_ORDER: std::sync::Mutex<AppOrder> = std::sync::Mutex::new(AppOrder::Name);
+ 
+ /// Icon and tile colour of each page, in the order of `pages()` (the coloured squares of macOS' System Settings).
+-pub(crate) const ICONS: [(&str, u32); 16] = [
++pub(crate) const ICONS: [(&str, u32); PAGE_KEYS.len()] = [
+     ("\u{E7F4}", rgb(10, 132, 255)),
+     ("\u{E767}", rgb(255, 55, 95)),
+     ("\u{E7E8}", rgb(48, 209, 88)),
+@@ -98,6 +100,7 @@
+     ("\u{E765}", rgb(50, 173, 230)),
+     ("\u{E896}", rgb(118, 185, 0)),
+     ("\u{E946}", rgb(142, 142, 147)),
++    ("\u{ECA5}", rgb(126, 164, 248)),
+ ];
+ 
+ pub(crate) const ROW_H: i32 = 52;
+@@ -108,6 +111,7 @@
+ pub(crate) const SIDE: i32 = 244; // the sidebar
+ 
+ pub(crate) const FILL_TIMER: usize = 6;
++pub(crate) const SMOOTH_TIMER: usize = 7;
+ pub(crate) const MSG_TIMER: usize = 5;
+ pub(crate) const MSG_MS: u32 = 2500;
+ 
 diff --git a/plugins/rust-settings/src/types.rs b/plugins/rust-settings/src/types.rs
 --- a/plugins/rust-settings/src/types.rs
 +++ b/plugins/rust-settings/src/types.rs
-@@ -255,6 +255,7 @@
+@@ -11,7 +11,7 @@
+     Progress(String, u8),
+     /// A click does `Op`; the value shown is read live.
+     Cycle(String, fn() -> String, Op),
+-    /// The volume of the speakers, the microphone or one app, or the display's brightness.
++    /// A continuous control, e.g. audio volume, brightness or a Smooth preference.
+     Slider(String, Dial),
+     /// A row that does `Cmd` on a click; the value is shown dim on the right.
+     Item(String, String, Cmd),
+@@ -49,6 +49,7 @@
+ pub(crate) enum Dial {
+     Sound(audio::Src),
+     Bright,
++    Smooth(u8),
+ }
+ 
+ impl Dial {
+@@ -56,12 +57,14 @@
+         match self {
+             Dial::Sound(src) => audio::volume(src),
+             Dial::Bright => bright::level(),
++            Dial::Smooth(id) => crate::smooth::level(id),
+         }
+     }
+     pub(crate) fn set(self, v: f32) {
+         match self {
+             Dial::Sound(src) => audio::set_volume(src, v),
+             Dial::Bright => bright::set(v),
++            Dial::Smooth(id) => crate::smooth::set(id, v),
+         }
+         if self == Dial::Sound(audio::Src::Out) {
+             overview::set_volume(v);
+@@ -86,6 +89,7 @@
+ 
+ #[derive(Clone, Copy)]
+ pub(crate) enum Op {
++    Smooth(u8),
+     Res,
+     Hz,
+     Mute,
+@@ -255,6 +259,7 @@
      pub(crate) fg: u32,
      pub(crate) dim: u32,
      pub(crate) off: u32,
@@ -1982,6 +2799,50 @@ diff --git a/plugins/rust-settings/src/types.rs b/plugins/rust-settings/src/type
      pub(crate) square: bool,
      pub(crate) glass: bool, // translucent cards over the aurora, see glass.rs
      pub(crate) light: bool,
+@@ -286,6 +291,7 @@
+     Track(i32),
+     Flip(&'static str, &'static str, u32),
+     Do(Op),
++    SelectLayout(bool),
+     Pick(Op, usize, RECT), // open the list of values of the row at this index and place
+     Slide(Dial, i32),
+     Cmd(Cmd),
+diff --git a/plugins/rust-settings/src/wndproc.rs b/plugins/rust-settings/src/wndproc.rs
+--- a/plugins/rust-settings/src/wndproc.rs
++++ b/plugins/rust-settings/src/wndproc.rs
+@@ -44,6 +44,15 @@
+             return 0;
+         }
+         match msg {
++            WM_OPEN_SMOOTH => {
++                if APP.with_borrow(|a| a.pending == 0 && a.prompt.is_none() && a.drag.is_none() && a.arr.is_none()) {
++                    sidebar::close_search(hwnd);
++                    goto(hwnd, SMOOTH_PAGE);
++                    SetFocus(hwnd);
++                    InvalidateRect(hwnd, null(), 0);
++                }
++                0
++            }
+             WM_PAINT => {
+                 paint(hwnd);
+                 0
+@@ -147,8 +156,15 @@
+                 0
+             }
+             // one page a tick: input and painting go on in between
++            WM_TIMER if wp == SMOOTH_TIMER => {
++                KillTimer(hwnd, SMOOTH_TIMER);
++                if APP.with_borrow(|a| !a.home && a.page == SMOOTH_PAGE) {
++                    refresh_page(hwnd);
++                }
++                0
++            }
+             WM_TIMER if wp == FILL_TIMER => {
+-                let next = APP.with_borrow(|a| (0..a.pages.len()).find(|&i| a.pages[i].rows.is_empty() && !matches!(i, APPS_PAGE | DEFAULT_APPS_PAGE) && !a.filled.contains(&i)));
++                let next = APP.with_borrow(|a| sidebar::page_order(a.pages.len()).find(|&i| page_visible(i) && a.pages[i].rows.is_empty() && !matches!(i, APPS_PAGE | DEFAULT_APPS_PAGE) && !a.filled.contains(&i)));
+                 match next {
+                     Some(i) => {
+                         APP.with_borrow_mut(|a| a.filled.push(i)); // one that stays empty is not asked again
 diff --git a/plugins/wintools/build.rs b/plugins/wintools/build.rs
 --- a/plugins/wintools/build.rs
 +++ b/plugins/wintools/build.rs
@@ -2358,7 +3219,7 @@ new file mode 100644
 +    Ok(())
 +}
 +pub fn save_sources(hwnd:HWND){
-+    let p=env::current_exe().unwrap().with_file_name("WinRustSmooth-0.9.zip");
++    let p=env::current_exe().unwrap().with_file_name("WinRustSmooth-0.11.zip");
 +    let msg=if p.exists() && !matches_file(&p,bytes("Sources.zip")) {"Файл с таким именем уже существует.".into()}
 +        else {put(&p,bytes("Sources.zip")).map(|_|p.display().to_string()).unwrap_or_else(|e|e)};
 +    unsafe{MessageBoxW(hwnd,wide(&msg).as_ptr(),wide("WinRustSmooth").as_ptr(),MB_OK);}
@@ -2820,16 +3681,17 @@ diff --git a/src/main.rs b/src/main.rs
          AdjustWindowRect(&mut r, style, 0);
 -        let title = wide("WinRust");
 -        let hwnd = CreateWindowExW(0, cls.as_ptr(), title.as_ptr(), style | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, null_mut(), null_mut(), hi, null());
-+        let title = wide("WinRustSmooth");
-+        let hwnd = CreateWindowExW(WS_EX_APPWINDOW, cls.as_ptr(), title.as_ptr(), style | WS_VISIBLE,
-+            (GetSystemMetrics(SM_CXSCREEN)-r.right+r.left)/2,(GetSystemMetrics(SM_CYSCREEN)-r.bottom+r.top)/2, r.right - r.left, r.bottom - r.top, null_mut(), null_mut(), hi, null());
-         winrust_common::icons::apply(hwnd, 1);
+-        winrust_common::icons::apply(hwnd, 1);
 -        let h = hwnd as isize;
 -        thread::spawn(move || {
 -            if update::look_for_update().is_some() {
 -                InvalidateRect(h as HWND, null(), 0);
 -            }
 -        });
++        let title = wide("WinRustSmooth");
++        let hwnd = CreateWindowExW(WS_EX_APPWINDOW, cls.as_ptr(), title.as_ptr(), style | WS_VISIBLE,
++            (GetSystemMetrics(SM_CXSCREEN)-r.right+r.left)/2,(GetSystemMetrics(SM_CYSCREEN)-r.bottom+r.top)/2, r.right - r.left, r.bottom - r.top, null_mut(), null_mut(), hi, null());
++        winrust_common::icons::apply_fixed(hwnd, 1);
 +        DwmSetWindowAttribute(hwnd,33,&2i32 as *const i32 as *const _,4);
 +        DwmSetWindowAttribute(hwnd,34,&0xFFFFFFFEu32 as *const u32 as *const _,4);
 +        ui::motion::start(hwnd);
@@ -3349,7 +4211,7 @@ diff --git a/src/ui/desk.rs b/src/ui/desk.rs
 +    let lilac=cursor::accent();
 +    let rose=rgb(247,149,144);
 +    glass::backdrop(ui,lilac,false);
-+    for b in [[26.,29.,37.,55.],[40.,29.,52.,40.],[40.,43.,52.,55.]]{ui.shape(b,4.,argb(lilac,255));}
++    ui.brand_mark(39., 42., 30., lilac);
 +    ui.text("WinRustSmooth",[64.,18.,316.,66.],19.,600,TEXT,left);
 +    let updating=s.upd&&s.page==0;
 +    let count=if updating{picked().len()}else if s.page==0{rows().filter(|&i|s.look(i).on).count()}else{rows().filter(|&i|INSTALLED[i].load(Relaxed)).count()};
@@ -3519,7 +4381,34 @@ diff --git a/src/ui/draw.rs b/src/ui/draw.rs
  
  pub(crate) fn wide(s: &str) -> Vec<u16> {
      s.encode_utf16().chain([0]).collect()
-@@ -88,6 +88,14 @@
+@@ -30,6 +30,26 @@
+     pub(crate) s: f32,
+ }
+ impl Ui {
++    /// Draw both halves directly at the target DPI, with a transparent diagonal cut.
++    pub(crate) unsafe fn brand_mark(&self, cx: f32, cy: f32, size: f32, accent: u32) {
++        use windows_sys::Win32::Graphics::GdiPlus::GdipAddPathBeziers;
++        let unit = size / 32.0;
++        for (scale, color) in [(unit, lerp(accent, TEXT, 0.24)), (-unit, accent)] {
++            let points = include!("ribbon.in").map(|(x, y): (f32, f32)| PointF {
++                X: (cx + (x - 16.0) * scale) * self.s,
++                Y: (cy + (y - 16.0) * scale) * self.s,
++            });
++            let mut path = null_mut::<GpPath>();
++            let mut brush = null_mut::<GpSolidFill>();
++            GdipCreatePath(FillModeAlternate, &mut path);
++            GdipAddPathBeziers(path, points.as_ptr(), points.len() as i32);
++            GdipClosePathFigure(path);
++            GdipCreateSolidFill(argb(color, 255), &mut brush);
++            GdipFillPath(self.g, brush as *mut GpBrush, path);
++            GdipDeleteBrush(brush as *mut GpBrush);
++            GdipDeletePath(path);
++        }
++    }
+     pub(crate) fn px(&self, v: f32) -> i32 {
+         (v * self.s).round() as i32
+     }
+@@ -88,6 +108,14 @@
          CreateFontW(-self.px(size), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, wide(face).as_ptr())
      }
      pub(crate) unsafe fn text_in(&self, s: &str, b: Box4, size: f32, weight: i32, color: u32, flags: u32, face: &str) {
@@ -3534,7 +4423,7 @@ diff --git a/src/ui/draw.rs b/src/ui/draw.rs
          let f = self.font(size, weight, face);
          let of = SelectObject(self.dc, f);
          SetTextColor(self.dc, color);
-@@ -98,11 +106,11 @@
+@@ -98,11 +126,11 @@
          DeleteObject(f);
      }
      pub(crate) unsafe fn text(&self, s: &str, b: Box4, size: f32, weight: i32, color: u32, flags: u32) {
@@ -3548,7 +4437,7 @@ diff --git a/src/ui/draw.rs b/src/ui/draw.rs
          let of = SelectObject(self.dc, f);
          let mut r: RECT = zeroed();
          DrawTextW(self.dc, wide(s).as_ptr(), -1, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-@@ -117,25 +125,26 @@
+@@ -117,25 +145,26 @@
  /// A button: `kind` 0 = primary (accent), 1 = secondary (outlined), 2 = danger (red), 3 = disabled.
  pub(crate) unsafe fn button(ui: &Ui, b: Box4, label: &str, kind: u8, hot: bool) {
      let (fill, line, fg, wt) = match kind {
@@ -3589,7 +4478,7 @@ diff --git a/src/ui/draw.rs b/src/ui/draw.rs
  }
  
  /// The colour of a component's picture.
-@@ -143,14 +152,14 @@
+@@ -143,14 +172,14 @@
      match name {
          "rust-search" => rgb(10, 132, 255),
          "rtaskmgr-win32" => rgb(48, 209, 88),
@@ -4700,6 +5589,27 @@ new file mode 100644
 +        stamp(u,role,x+50.5,y+28.5);
 +    }
 +}
+diff --git a/src/ui/ribbon.in b/src/ui/ribbon.in
+new file mode 100644
+--- /dev/null
++++ b/src/ui/ribbon.in
+@@ -0,0 +1,16 @@
++// Generated by brand.py. Cubic path on a 32-unit grid.
++[
++    (10.75, 2.0),
++    (16.0, 2.0), (21.0, 2.0), (26.75, 2.0),
++    (28.55, 2.0), (30.0, 3.45), (30.0, 5.25),
++    (30.0, 7.05), (28.55, 8.5), (26.75, 8.5),
++    (21.0, 8.5), (16.0, 8.5), (10.75, 8.5),
++    (9.5, 8.5), (8.5, 9.5), (8.5, 10.75),
++    (8.5, 12.0), (9.5, 13.0), (10.75, 13.0),
++    (12.0, 13.0), (13.5, 13.0), (15.25, 13.0),
++    (16.1, 13.0), (16.4, 13.7), (15.85, 14.35),
++    (14.95, 15.45), (13.75, 16.85), (12.65, 18.15),
++    (12.0, 18.95), (11.35, 19.5), (10.35, 19.5),
++    (5.75, 19.5), (2.0, 15.6), (2.0, 10.75),
++    (2.0, 5.92), (5.92, 2.0), (10.75, 2.0),
++]
 diff --git a/src/ui/state.rs b/src/ui/state.rs
 --- a/src/ui/state.rs
 +++ b/src/ui/state.rs
@@ -4858,6 +5768,18 @@ new file mode 100644
 +        runs.clear();
 +    });
 +}
+diff --git a/src/updater_ui/window.rs b/src/updater_ui/window.rs
+--- a/src/updater_ui/window.rs
++++ b/src/updater_ui/window.rs
+@@ -165,7 +165,7 @@
+         let mut r = RECT { left: 0, top: 0, right: (UW_W * s) as i32, bottom: (UW_H * s) as i32 };
+         AdjustWindowRect(&mut r, style, 0);
+         let hwnd = CreateWindowExW(0, cls.as_ptr(), wide("WinRust Updater").as_ptr(), style | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, null_mut(), null_mut(), hi, null());
+-        winrust_common::icons::apply(hwnd, 1);
++        winrust_common::icons::apply_fixed(hwnd, 1);
+         DwmSetWindowAttribute(hwnd, 20, &1i32 as *const i32 as *const _, 4);
+         DwmSetWindowAttribute(hwnd, 35, &rgb(24, 24, 24) as *const u32 as *const _, 4);
+         #[cfg(debug_assertions)]
 diff --git a/src/upstream.rs b/src/upstream.rs
 new file mode 100644
 --- /dev/null
