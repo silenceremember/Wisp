@@ -238,7 +238,7 @@ fn main(){
                     if (work.left,work.top,work.right,work.bottom)!=(prev.left,prev.top,prev.right,prev.bottom){prev=work;next=Some(now);}
                 }
                 let mode=if state.master{"Master"}else{"Dwindle"};
-                let status=format!("WinRustSmooth 0.11\n{mode} · 12 px\nWallpaper reload {notified}\nWork area {} {} {} {}\nTiled windows {}\nAccent {:06x} / {:08x}\nNative DWM border\nCtrl+Alt+Space {mode_key}\nHotkeys {:?}",prev.left,prev.top,prev.right,prev.bottom,state.count(),colors.0,colors.1,keys);
+                let status=format!("WinRustSmooth 0.11.1\n{mode} · 12 px\nWallpaper reload {notified}\nWork area {} {} {} {}\nTiled windows {}\nAccent {:06x} / {:08x}\nNative DWM border\nCtrl+Alt+Space {mode_key}\nHotkeys {:?}",prev.left,prev.top,prev.right,prev.bottom,state.count(),colors.0,colors.1,keys);
                 if report!=status{let _=std::fs::write(root.join("layout-status.txt"),&status);report=status;}
                 check=now+Duration::from_millis(950);
             }

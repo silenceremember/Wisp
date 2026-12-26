@@ -1521,6 +1521,15 @@ diff --git a/crates/shell/src/state.rs b/crates/shell/src/state.rs
 diff --git a/crates/shell/src/surface.rs b/crates/shell/src/surface.rs
 --- a/crates/shell/src/surface.rs
 +++ b/crates/shell/src/surface.rs
+@@ -480,7 +480,7 @@
+                     }
+                     if fresh {
+                         // It stands on the edge of the screen; the mark turns around its middle.
+-                        let ground = if s.draw == Drawn::Mark { r.h / 2.0 } else { self.ground(cx, r.h) };
++                        let ground = if matches!(s.draw, Drawn::Mark(..)) { r.h / 2.0 } else { self.ground(cx, r.h) };
+                         l.visual.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: ground, Z: 0.0 })?;
+                     }
+                     if fresh && s.magnify {
 @@ -561,13 +561,13 @@
          }
          Ok(())
@@ -1531,8 +1540,9 @@ diff --git a/crates/shell/src/surface.rs b/crates/shell/src/surface.rs
          if std::mem::replace(&mut self.turned, on) == on {
              return Ok(());
          }
-         match self.sprites.values().find(|l| l.sprite.draw == Drawn::Mark).and_then(|l| l.pic.as_ref()) {
+-        match self.sprites.values().find(|l| l.sprite.draw == Drawn::Mark).and_then(|l| l.pic.as_ref()) {
 -            Some((_, l)) => go(&l.visual, h!("RotationAngleInDegrees"), None, if on { 90.0 } else { 0.0 }, cx.motion.panel(), Duration::ZERO),
++        match self.sprites.values().find(|l| matches!(l.sprite.draw, Drawn::Mark(..))).and_then(|l| l.pic.as_ref()) {
 +            Some((_, l)) => go(&l.visual, h!("RotationAngleInDegrees"), None, if on { 180.0 } else { 0.0 }, cx.motion.panel(), Duration::ZERO),
              None => Ok(()),
          }
@@ -1583,7 +1593,25 @@ diff --git a/crates/shell/src/ui.rs b/crates/shell/src/ui.rs
      pub const ACCESS: char = '\u{E776}';
      pub const EDIT: char = '\u{E70F}';
      pub const KEY: char = '\u{E8D7}';
-@@ -392,14 +393,18 @@
+@@ -139,7 +140,7 @@
+     Letter(String),
+     Dot(Color),
+     /// The mark of Start.
+-    Mark,
++    Mark(Color, Color),
+ }
+ impl PartialEq for Drawn {
+     fn eq(&self, o: &Self) -> bool {
+@@ -147,7 +148,7 @@
+             (Drawn::Icon(a, x), Drawn::Icon(b, y)) => Rc::ptr_eq(a, b) && x == y,
+             (Drawn::Letter(a), Drawn::Letter(b)) => a == b,
+             (Drawn::Dot(a), Drawn::Dot(b)) => a == b,
+-            (Drawn::Mark, Drawn::Mark) => true,
++            (Drawn::Mark(a, t), Drawn::Mark(b, u)) => a == b && t == u,
+             _ => false,
+         }
+     }
+@@ -392,14 +393,52 @@
          Drawn::Icon(b, o) => p.image_fit(b, r, *o),
          Drawn::Letter(n) => letter(p, c, n, r),
          Drawn::Dot(col) => p.fill(r, r.h / 2.0, *col),
@@ -1595,7 +1623,41 @@ diff --git a/crates/shell/src/ui.rs b/crates/shell/src/ui.rs
 -                p.fill(q, s * 0.38, if dx * dy > 0.0 { c.accent } else { c.accent.mix(c.text, 0.55) });
 -            }
 -        }
-+        Drawn::Mark => brand_mark(p, c, r.center(r.w * 0.8, r.h * 0.8)),
++        Drawn::Mark(accent, ink) => start_mark(p, *accent, *ink, r),
++    }
++}
++
++/// Start has its own silhouette. Each pane is reflected from the inside
++/// corner to keep the cross centred even when the compositor magnifies it.
++fn start_mark(p: &Painter, accent: Color, ink: Color, r: Rect) {
++    // Leave a transparent gutter. A slight change in tone follows the light
++    // on the glass. The two palette colours are also the sprite cache key.
++    let span = r.w.min(r.h) * 0.41;
++    let gap = (span * 0.102).max(0.5 / p.scale).min(span);
++    let side = span - gap;
++    if side <= 0.0 { return; }
++    // Cubic quarter circles. Larger outside corners soften the silhouette
++    // without opening a hole in the middle of the mark.
++    const K: f32 = 0.5522848;
++    let inner = 0.14;
++    let edge = 0.24;
++    let outer = 0.39;
++    let shape = [
++        (inner, 0.0),
++        (inner, 0.0), (1.0 - edge, 0.0), (1.0 - edge, 0.0),
++        (1.0 - edge * (1.0 - K), 0.0), (1.0, edge * (1.0 - K)), (1.0, edge),
++        (1.0, edge), (1.0, 1.0 - outer), (1.0, 1.0 - outer),
++        (1.0, 1.0 - outer * (1.0 - K)), (1.0 - outer * (1.0 - K), 1.0), (1.0 - outer, 1.0),
++        (1.0 - outer, 1.0), (edge, 1.0), (edge, 1.0),
++        (edge * (1.0 - K), 1.0), (0.0, 1.0 - edge * (1.0 - K)), (0.0, 1.0 - edge),
++        (0.0, 1.0 - edge), (0.0, inner), (0.0, inner),
++        (0.0, inner * (1.0 - K)), (inner * (1.0 - K), 0.0), (inner, 0.0),
++    ];
++    for (sx, sy, tint) in [(-1.0, -1.0, 0.29), (1.0, -1.0, 0.13), (-1.0, 1.0, 0.13), (1.0, 1.0, 0.0)] {
++        let points = shape.map(|(x, y)| {
++            (r.cx() + sx * (gap + side * x), r.cy() + sy * (gap + side * y))
++        });
++        p.fill_curve(&points, accent.mix(ink, tint));
 +    }
 +}
 +
@@ -1717,6 +1779,15 @@ diff --git a/crates/shell/src/views/bar.rs b/crates/shell/src/views/bar.rs
              return;
          }
          _ => {}
+@@ -456,7 +472,7 @@
+     f.gap(5.0);
+     f.add(SLOT, |ui, r| {
+         let a = r.center(36.0, 32.0);
+-        ui.out.sprites.push(Sprite { key: START.into(), r: a.center(icon, icon), draw: Drawn::Mark, magnify: true });
++        ui.out.sprites.push(Sprite { key: START.into(), r: a.center(icon, icon), draw: Drawn::Mark(c.accent, c.text), magnify: true });
+         let s = ui.spot(a, tr("Start"), 11.0, Act::Toggle(What::Start));
+         s.alt = Act::Open(What::Menu(Menu::Power));
+         s.pic = Some(START.into());
 diff --git a/crates/shell/src/views/mod.rs b/crates/shell/src/views/mod.rs
 --- a/crates/shell/src/views/mod.rs
 +++ b/crates/shell/src/views/mod.rs
