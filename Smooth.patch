@@ -519,11 +519,15 @@ diff --git a/crates/shell/src/acts.rs b/crates/shell/src/acts.rs
 diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
 --- a/crates/shell/src/app.rs
 +++ b/crates/shell/src/app.rs
-@@ -512,6 +512,12 @@
+@@ -512,6 +512,16 @@
      fn tick(&mut self, t: Tick) {
          match t {
              Tick::Minute => {
-+                self.st.changes = smooth_platform::fusion::changes();
++                let changes = smooth_platform::fusion::changes();
++                if self.st.changes != changes {
++                    self.st.changes = changes;
++                    self.dirty |= topic::UPDATE;
++                }
 +                if smooth_platform::fusion::active(){
 +                    let was=self.st.pal.accent;
 +                    self.look();
@@ -532,7 +536,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                  self.st.now = util::local_now();
                  self.dirty |= topic::CLOCK | topic::AGENDA;
                  self.power();
-@@ -566,7 +572,7 @@
+@@ -566,7 +576,7 @@
                  self.look_around();
                  self.after(Tick::Look, 2000);
              }
@@ -541,7 +545,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
              Tick::Tip => self.show_tip(),
              Tick::Unhover => {
                  if self.soft {
-@@ -604,6 +610,14 @@
+@@ -604,6 +614,14 @@
                  if matches!(self.panel(), Some(What::Quick(Quick::Wifi | Quick::Bluetooth))) {
                      let _ = self.to.net.send(net::Cmd::Scan);
                      self.after(Tick::Rescan, 10_000);
@@ -556,7 +560,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                  }
              }
              Tick::Weather => {
-@@ -875,6 +889,7 @@
+@@ -875,6 +893,7 @@
                  }
              }
              Msg::Net(n) => {
@@ -564,7 +568,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                  if st.net != n {
                      st.net = n;
                      self.dirty |= topic::NET;
-@@ -1081,10 +1096,12 @@
+@@ -1081,10 +1100,12 @@
              Theme::Light => false,
              Theme::Auto => sys.dark,
          };
@@ -579,7 +583,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          let accent = accent.unwrap_or(self.st.accent);
          self.motion = Motion {
              style: if cfg.look.style == MotionStyle::Calm { Style::Calm } else { Style::Springy },
-@@ -1199,7 +1216,7 @@
+@@ -1199,7 +1220,7 @@
              keys::stop();
          }
          if on && g.replace_taskbar {
@@ -588,7 +592,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
              self.after(Tick::Cover, 500);
              // Better before there is a tray host of ours in between, but not at any price.
              taskbar::finish(Duration::from_millis(300));
-@@ -1215,7 +1232,7 @@
+@@ -1215,7 +1236,7 @@
      fn reserve(&mut self) {
          let c = &self.st.cfg;
          wins::FOLLOW.store(c.bar.hide == Hide::Covered, Relaxed);
@@ -597,7 +601,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
          for s in &mut self.screens {
              s.reserve(&self.st, on);
          }
-@@ -1554,7 +1571,7 @@
+@@ -1554,7 +1575,7 @@
                          self.after(Tick::Rescan, 0);
                      }
                      Quick::Main => {
@@ -606,7 +610,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                      }
                      _ => {}
                  }
-@@ -1570,7 +1587,10 @@
+@@ -1570,7 +1591,10 @@
                  self.st.top.clear();
                  self.later(Tick::Stats, 0);
              }
@@ -618,7 +622,7 @@ diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
                  let c = &self.st.cfg;
                  for (f, t) in [(Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github)] {
                      self.st.drafts.insert(f, TextBox::new(t));
-@@ -2029,7 +2049,8 @@
+@@ -2029,7 +2053,8 @@
          tray::stop();
          self.screens.clear();
          if !self.run.trial {
@@ -704,11 +708,12 @@ diff --git a/crates/shell/src/main.rs b/crates/shell/src/main.rs
 diff --git a/crates/shell/src/render.rs b/crates/shell/src/render.rs
 --- a/crates/shell/src/render.rs
 +++ b/crates/shell/src/render.rs
-@@ -83,6 +83,11 @@
+@@ -83,6 +83,12 @@
      let island = |s: &str| Island::ALL.iter().copied().find(|i| format!("{i:?}").to_lowercase() == s);
      Some(vec![match name {
          "bar" => return Some(vec![]),
-+        "bar-hotspot" | "status-hotspot" | "status-off" => {
++        "bar-hotspot" | "status-hotspot" | "status-off" | "status-compact" => {
++            if name == "status-compact" { st.weather = None; }
 +            if name != "status-off" { st.net.sharing = os::net::Hotspot::On; }
 +            if name == "bar-hotspot" { return Some(vec![]); }
 +            What::Island(Island::Status)
@@ -716,7 +721,27 @@ diff --git a/crates/shell/src/render.rs b/crates/shell/src/render.rs
          "home" => What::Home,
          "month" => {
              st.month = true;
-@@ -185,6 +190,20 @@
+@@ -152,7 +158,12 @@
+         }
+         "carried" => What::Carried(61),
+         "quick" => What::Quick(Quick::Main),
+-        "tray-quick" | "tray-pins" | "tray-bar" => {
++        "quick-offline" => {
++            st.changes = Some((56, true));
++            What::Quick(Quick::Main)
++        }
++        "tray-quick" | "tray-updates" | "tray-pins" | "tray-bar" => {
++            if name == "tray-updates" { st.changes = Some((56, false)); }
+             for (id, label) in [
+                 ("Microsoft.Windows.Explorer", "Explorer"),
+                 (r"C:\Windows\System32\notepad.exe", "Notepad"),
+@@ -180,11 +191,25 @@
+                     st.code = None;
+                     return Some(vec![]);
+                 }
+-                "tray-quick" => What::Quick(Quick::Main),
++                "tray-quick" | "tray-updates" => What::Quick(Quick::Main),
+                 _ => What::Quick(Quick::Tray),
              }
          }
          "wifi" => What::Quick(Quick::Wifi),
@@ -737,7 +762,7 @@ diff --git a/crates/shell/src/render.rs b/crates/shell/src/render.rs
          "bluetooth" => What::Quick(Quick::Bluetooth),
          "mixer" | "mixer-empty" => {
              st.mixer = true;
-@@ -585,6 +604,7 @@
+@@ -585,6 +610,7 @@
      let wifi = |s: &str, signal, secure, known, connected| os::net::Wifi { ssid: s.into(), signal, secure, known, connected, profile: String::new() };
      let bt = |n: &str, connected, battery| os::net::Bluetooth { name: n.into(), connected, battery };
      st.net = os::net::Net {
@@ -852,49 +877,93 @@ diff --git a/crates/shell/src/update.rs b/crates/shell/src/update.rs
 diff --git a/crates/shell/src/views/bar.rs b/crates/shell/src/views/bar.rs
 --- a/crates/shell/src/views/bar.rs
 +++ b/crates/shell/src/views/bar.rs
-@@ -277,11 +277,38 @@
+@@ -263,13 +263,14 @@
+         Island::Apps => return apps(f, st, ctx),
+         Island::Tray => return tray(f, st, ctx),
+         Island::Status => {
+-            f.gap(6.0);
++            const SIZE: f32 = 15.0;
++            const GAP: f32 = 8.0;
+             let chunk = |f: &mut Flow, label: &str, detail: String, act: Act, draw: &mut dyn FnMut(&mut Flow)| {
+                 let from = f.x;
+                 // The clickable area goes under what is drawn, so reserve it first.
+-                f.gap(9.0);
++                f.gap(GAP / 2.0);
+                 draw(f);
+-                f.gap(9.0);
++                f.gap(GAP / 2.0);
+                 let r = rect(from, 4.0, f.x - from, f.h - 8.0);
+                 if let Some(ui) = &mut f.ui {
+                     let s = ui.spot(r, label, 16.0, act);
+@@ -277,6 +278,7 @@
                      s.detail = detail;
                  }
              };
-+            if let Some((n,offline))=st.changes {
-+                let label=if n>0 {n.to_string()} else if offline {"Git".into()} else {"Git".into()};
-+                let color=if n>0 {c.accent} else if offline {c.warn} else {c.dim};
-+                let hint=if offline {"Повторить проверку GitHub"}else{"Обновления WinRustSmooth"};
-+                let w=if n>999 {82.0} else {63.0};
-+                f.add(w, |ui,r| {
-+                    let a=r.center(w-2.,30.);
-+                    ui.p.fill(a,15.,color.alpha(if n>0 {0.19}else{0.095}));
-+                    ui.p.icon(if offline {'\u{E774}'}else{'\u{E895}'},rect(a.x+8.,a.y+7.,16.,16.),14.,color);
-+                    ui.text(&label,rect(a.x+24.,a.y,a.w-28.,a.h),12.,600,color);
-+                    let s=ui.spot(a,hint,15.,Act::GitUpdates);
-+                    s.tip=Some(hint.into());
-+                    s.detail=format!("{}  {}",hint,n);
-+                });
-+                f.gap(4.);
-+            }
++            f.gap(11.0);
              if let Some(w) = &st.weather {
                  chunk(f, tr("Weather"), degrees(st, w.temp), Act::Toggle(What::Weather), &mut |f| {
                      f.text(sky_glyph(w.sky, w.day), 14.0, 400, c.text);
-                     f.gap(5.0);
+@@ -284,6 +286,19 @@
                      f.text(&degrees(st, w.temp), 13.0, 600, c.text);
-+                });
-+            }
+                 });
+             }
 +            if st.net.sharing == smooth_platform::net::Hotspot::On {
-+                f.add(32.0, |ui, r| {
-+                    let button = r.center(32.0, 32.0);
-+                    ui.p.fill(button, 16.0, c.accent.alpha(0.18));
-+                    ui.p.icon(g::HOTSPOT, button, 16.0, c.accent);
-+                    let spot = ui.spot(button, "Hotspot", 16.0, Act::Toggle(What::Quick(Quick::Wifi)));
++                let from = f.x;
++                f.gap(GAP / 2.0);
++                f.icon(g::HOTSPOT, SIZE, c.accent);
++                f.gap(GAP / 2.0);
++                if let Some(ui) = &mut f.ui {
++                    let hit = rect(from, 4.0, f.x - from, f.h - 8.0);
++                    let spot = ui.spot(hit, "Hotspot", hit.w / 2.0, Act::Toggle(What::Quick(Quick::Wifi)));
 +                    spot.tip = Some("Hotspot is on".into());
 +                    spot.detail = "Sharing internet over Wi-Fi".into();
 +                    spot.alt = Act::Url("ms-settings:network-status".into());
-                 });
-             }
++                }
++            }
              let now = format!("{}, {}", if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name }, percent(st.sound.volume));
+             chunk(f, tr("Quick settings"), now, Act::Toggle(What::Quick(Quick::Main)), &mut |f| {
+                 if !st.in_use.microphone.is_empty() {
+@@ -294,23 +309,24 @@
+                     f.icon(g::CAMERA, 13.0, c.good);
+                     f.gap(7.0);
+                 }
+-                f.icon(net_glyph(st), 15.0, if st.net.online { c.text } else { c.dim });
+-                f.gap(8.0);
+-                f.icon(volume_glyph(st), 15.0, if st.sound.muted { c.dim } else { c.text });
++                f.icon(net_glyph(st), SIZE, if st.net.online { c.text } else { c.dim });
++                f.gap(GAP);
++                f.icon(volume_glyph(st), SIZE, if st.sound.muted { c.dim } else { c.text });
+                 if let Some(b) = &st.battery {
+-                    f.gap(8.0);
++                    f.gap(GAP);
+                     f.icon(battery_glyph(b), 17.0, if b.percent <= 10 && !b.plugged { c.bad } else { c.text });
+                     f.gap(3.0);
+                     f.sized(&format!("{}%", b.percent), "88%", 12.5, 400, c.dim);
+                 }
+             });
++            f.gap(8.0);
+             let now = smooth_core::i18n::long_date(day) + ", " + &st.clock(minutes(st.now));
+             chunk(f, tr("Home"), now, Act::Toggle(What::Home), &mut |f| {
+                 f.text(&format!("{} {}", weekday_short(day.weekday()), day.d), 13.0, 400, c.dim);
+                 f.gap(7.0);
+                 f.sized(&st.clock(minutes(st.now)), &st.clock(20 * 60), 13.5, 600, c.text);
+             });
+-            f.gap(6.0);
++            f.gap(11.0);
+             return;
+         }
+         _ => {}
 diff --git a/crates/shell/src/views/mod.rs b/crates/shell/src/views/mod.rs
 --- a/crates/shell/src/views/mod.rs
 +++ b/crates/shell/src/views/mod.rs
-@@ -97,7 +97,7 @@
+@@ -91,13 +91,13 @@
+         What::Shot => PILL | LISTS | ICONS | VIEW,
+         What::Update => UPDATE | VIEW,
+         What::Switcher => VIEW | ICONS | EDIT,
+-        What::Quick(_) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER,
++        What::Quick(_) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER | UPDATE,
+         What::Weather => WEATHER,
+         What::Windows(_) => APPS | ICONS | PLAYERS | MEDIA,
          What::Carried(_) => APPS | ICONS,
          What::Menu(_) => VIEW,
          What::Tip(_) => 0,
@@ -926,7 +995,42 @@ diff --git a/crates/shell/src/views/quick.rs b/crates/shell/src/views/quick.rs
          Quick::Tray => (PAD * 2.0 + 48.0 + tray(st).len().max(1) as f32 * 46.0).min(500.0),
          Quick::Sound => (PAD * 2.0 + 48.0 + 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)).min(620.0),
          Quick::Power => PAD * 2.0 + 48.0 + if st.battery.is_some() { 76.0 } else { 0.0 } + if st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 } + 28.0 + st.plans.len() as f32 * 42.0 + 44.0,
-@@ -148,19 +152,16 @@
+@@ -143,24 +147,51 @@
+     }
+ }
+ 
++fn updates(ui: &mut Ui, foot: &mut Rect) {
++    let Some((count, offline)) = ui.st.changes else { return };
++    let c = ui.c;
++    let ink = if offline { c.warn } else if count > 0 { c.accent } else { c.dim };
++    let label = if offline { "Retry" } else { "Updates" };
++    let value = count.to_string();
++    let text_w = ui.p.measure(label, 12.0, 600).ceil() + 1.0;
++    let badge = if count == 0 { 0.0 } else { (ui.p.measure(&value, 11.5, 600).ceil() + 12.0).clamp(22.0, 48.0) };
++    let w = 10.0 + 16.0 + 6.0 + text_w + if badge > 0.0 { 6.0 + badge + 5.0 } else { 12.0 };
++    foot.cut_right(6.0);
++    let area = foot.cut_right(w).center(w, 30.0);
++    foot.cut_right(6.0);
++    ui.p.fill(area, 15.0, if offline || count > 0 { ink.alpha(0.16) } else { c.track });
++    let mut line = area;
++    line.cut_left(10.0);
++    ui.p.icon(if offline { '\u{E774}' } else { '\u{E895}' }, line.cut_left(16.0), 14.0, ink);
++    line.cut_left(6.0);
++    ui.center(label, line.cut_left(text_w), 12.0, 600, c.text);
++    if badge > 0.0 {
++        line.cut_left(6.0);
++        let pill = line.cut_left(badge).center(badge, 20.0);
++        ui.p.fill(pill, 10.0, c.accent);
++        ui.center(&value, pill, 11.5, 600, c.on_accent);
++    }
++    let tip = if offline { "Retry GitHub check" } else { "Check GitHub for updates" };
++    let button = ui.spot(area, tip, 15.0, Act::GitUpdates);
++    button.detail = format!("{count} new commits");
++    button.tip = Some(tip.into());
++}
++
+ fn main(ui: &mut Ui, mut a: Rect) {
+     let (st, c) = (ui.st, ui.c);
      let n = &st.net;
      let row = a.cut_top(62.0).columns(2, 8.0);
      let name = if n.name.is_empty() { tr("Not connected") } else { &n.name };
@@ -954,7 +1058,20 @@ diff --git a/crates/shell/src/views/quick.rs b/crates/shell/src/views/quick.rs
          ),
      }
      let bt = n.bluetooth.unwrap_or(false);
-@@ -269,13 +270,54 @@
+@@ -230,10 +261,11 @@
+     ui.icon_button(foot.cut_right(36.0), g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power)));
+     ui.icon_button(foot.cut_right(36.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General)));
+     ui.icon_button(foot.cut_right(36.0), g::LOCK, tr("Lock"), Act::Session(Session::Lock));
++    updates(ui, &mut foot);
+     if let Some(b) = &st.battery {
+         ui.p.icon(battery_glyph(b), foot.cut_left(24.0), 18.0, c.text);
+         foot.cut_left(6.0);
+-        let left = b.minutes.map(|m| format!(" · {}", smooth_core::date::span(m as i64 * 60))).unwrap_or_default();
++        let left = b.minutes.map(|m| format!("   {}", smooth_core::date::span(m as i64 * 60))).unwrap_or_default();
+         ui.text(&format!("{}%{left}", b.percent), foot, 12.5, 400, c.dim);
+     } else if let Some(m) = st.in_use.microphone.first() {
+         ui.p.icon(g::MIC, foot.cut_left(20.0), 14.0, c.warn);
+@@ -269,13 +301,54 @@
      }
  }
  
@@ -1012,7 +1129,7 @@ diff --git a/crates/shell/src/views/quick.rs b/crates/shell/src/views/quick.rs
      if !on {
          ui.empty(a, g::WIFI[0], tr("Wi-Fi is off"), "");
      } else if st.net.blocked {
-@@ -469,6 +511,20 @@
+@@ -469,6 +542,20 @@
      use super::*;
  
      #[test]
