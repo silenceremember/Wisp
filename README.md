@@ -8,6 +8,12 @@ Choose **Install** to add Wisp Mocha to your account. Use **Apply** to save chan
 
 [Download the cursor files](https://github.com/silenceremember/Wisp/releases/latest/download/Wisp.zip) for manual setup in Mouse Properties.
 
+## Screenshots
+
+![Cursors showing all 17 Windows pointers against a dark background](screenshots/cursors.png)
+
+![Colours with the mint preset selected and pointer previews on dark and light backgrounds](screenshots/colours.png)
+
 ## Build
 
 Run `cargo build --release --locked` on Windows with Rust and a Windows resource compiler.
