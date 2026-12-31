@@ -167,7 +167,6 @@ unsafe fn click(hwnd: HWND, id: usize) {
             cursor::adjust(hwnd, 7);
             Ok("")
         }
-        preview::APPLY => cursor::apply_windows().map(|_| "Windows accent updated"),
         SWATCH..=REVERSE | TRANSPARENT => {
             let channel = match id {
                 REVERSE => 6,

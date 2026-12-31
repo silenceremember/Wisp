@@ -52,7 +52,7 @@ pub fn get_text(k: &str, n: &str) -> Option<String> {
 pub fn get_dword(k: &str, n: &str) -> Option<u32> {
     Some(u32::from_le_bytes(read(k, n, REG_DWORD)?.try_into().ok()?))
 }
-pub fn set_value(k: &str, n: &str, ty: u32, b: &[u8]) -> Result<(), u32> {
+fn set_value(k: &str, n: &str, ty: u32, b: &[u8]) -> Result<(), u32> {
     let mut h = null_mut();
     unsafe {
         let rc = RegCreateKeyExW(

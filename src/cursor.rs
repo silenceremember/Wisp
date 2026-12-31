@@ -114,16 +114,10 @@ pub fn system() -> u32 {
     SYSTEM.load(Relaxed)
 }
 pub fn sample() {
-    use crate::accent::{ramp, windows_palette};
-    if let Some(c) =
-        reg::get_dword(r"HKCU\Software\Microsoft\Windows\DWM", "AccentColor").map(|v| v & 0xffffff)
-    {
+    if let Some(c) = crate::accent::windows_colour() {
         SYSTEM.store(c, Relaxed);
     }
-    let tones = windows_palette().unwrap_or_else(|| ramp(system(), None));
-    *TONES.lock().unwrap() = std::array::from_fn(|i| {
-        u32::from_le_bytes([tones[i * 4], tones[i * 4 + 1], tones[i * 4 + 2], 0])
-    });
+    *TONES.lock().unwrap() = crate::accent::palette(system());
 }
 pub fn tones() -> [u32; 7] {
     *TONES.lock().unwrap()
@@ -142,14 +136,6 @@ pub fn follow() {
 }
 pub fn choose(c: u32) {
     SHARED.store(c & 0xffffff, Relaxed);
-}
-pub fn apply_windows() -> Result<(), String> {
-    if !linked() {
-        crate::accent::apply(shared())?;
-        sample();
-        follow();
-    }
-    Ok(())
 }
 pub fn manual(i: usize) -> bool {
     CHOICE.lock().unwrap()[0] & pointer::slot(i).0 != 0

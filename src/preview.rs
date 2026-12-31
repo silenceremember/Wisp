@@ -15,7 +15,6 @@ const _: () = assert!(
 );
 pub const PRESET: usize = 80;
 pub const CUSTOM: usize = 90;
-pub const APPLY: usize = 91;
 // COLORREF. Keep in the same order as the native Settings swatches.
 pub const COLOURS: [u32; 10] = [
     0xf7a6cb, 0xfab489, 0xecc774, 0xd5e294, 0xa1e3a6, 0xafe2f9, 0x87b3fa, 0xa88bf3, 0xe7c2f5,
@@ -23,7 +22,6 @@ pub const COLOURS: [u32; 10] = [
 ];
 const FOLLOW_BOX: Box4 = [49., 151., 315., 203.];
 const CUSTOM_BOX: Box4 = [49., 359., 315., 400.];
-const APPLY_BOX: Box4 = [49., 409., 315., 450.];
 fn swatch(i: usize) -> Box4 {
     let x = 49. + 55. * (i % 5) as f32;
     let y = 244. + 54. * (i / 5) as f32;
@@ -278,9 +276,6 @@ pub fn hit(inside: impl Fn(Box4) -> bool) -> Option<usize> {
         if inside_left(CUSTOM_BOX) {
             return Some(CUSTOM);
         }
-        if !cursor::linked() && inside_left(APPLY_BOX) {
-            return Some(APPLY);
-        }
         for i in 0..CHANNELS.len() {
             let (_, edit, link) = motion::colour_row(i);
             if inside(edit) {
@@ -516,23 +511,10 @@ pub unsafe fn board(u: &Ui, hot: Option<usize>) {
         if !follow && !COLOURS.contains(&base) {
             u.shape(left_panel([274., 369., 295., 390.]), 7., argb(base, 255));
         }
-        if follow {
-            button(u, left_panel(APPLY_BOX), "Following Windows", 3, false);
-        } else {
-            u.gel(left_panel(APPLY_BOX), 20., base, motion::warmth(APPLY));
-            u.text(
-                "Apply to Windows",
-                left_panel(APPLY_BOX),
-                13.5,
-                600,
-                motion::contrast(base),
-                mid,
-            );
-        }
         for j in 0..2 {
             let x = 49. + 137. * j as f32;
             u.shape(
-                left_panel([x, 467., x + 129., 550.]),
+                left_panel([x, 417., x + 129., 550.]),
                 18.,
                 argb(
                     if j == 0 {
@@ -543,7 +525,7 @@ pub unsafe fn board(u: &Ui, hot: Option<usize>) {
                     255,
                 ),
             );
-            face(u, x + 64.5, 508.5 + (height() - WIN_H) / 2.);
+            face(u, x + 64.5, 483.5 + (height() - WIN_H) / 2.);
         }
         for (i, name) in [
             "Pointer fill",
